@@ -1,47 +1,52 @@
-// ─── Copilot Orchestrator ────────────────────────────────────────────────────
+import type { Role } from "../../shared/security.js";
 
-export interface CopilotRequest {
-  userId: string;
-  sessionToken: string;
+// ─── Chat ─────────────────────────────────────────────────────────────────
+
+export interface ChatRequest {
   message: string;
-}
-
-export interface CopilotResponse {
-  answer: string;
-  citations?: Citation[];
-  toolResult?: ToolResult;
 }
 
 export interface Citation {
   documentName: string;
   chunkId: string;
+  chunkIndex: number;
 }
 
-// ─── RAG Pipeline ────────────────────────────────────────────────────────────
+export interface ChatResponse {
+  answer: string;
+  citations: Citation[];
+  toolResult?: ToolResult;
+  /** Retrieved context, used by the asynchronous evaluation pass. */
+  contexts?: string[];
+}
+
+// ─── Ingestion and retrieval ──────────────────────────────────────────────
 
 export interface IngestRequest {
   fileBuffer: Buffer;
-  fileName: string;       // .pdf or .txt
-  permissions: string[];  // user/role IDs allowed to see this doc
-}
-
-export interface RetrieveRequest {
-  query: string;
-  userId: string;
-  topK: number;           // always 5
-}
-
-export interface Chunk {
-  id: string;
-  documentName: string;
-  text: string;
-  embedding: number[];
+  /** Determines the parser; must end in .pdf, .txt or .md. */
+  fileName: string;
+  /** Identities permitted to retrieve this document (user IDs, roles, "default"). */
   permissions: string[];
 }
 
-// ─── Tool Executor ───────────────────────────────────────────────────────────
+export interface DocumentChunk {
+  id: string;
+  documentName: string;
+  chunkIndex: number;
+  text: string;
+  permissions: string[];
+}
 
-export type ToolName = "send_email" | "write_db_record";
+export interface RetrievedChunk extends DocumentChunk {
+  /** Reciprocal Rank Fusion score; higher is more relevant. */
+  score: number;
+}
+
+// ─── Tools ────────────────────────────────────────────────────────────────
+
+export const TOOL_NAMES = ["send_email", "write_db_record"] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
 
 export interface ToolCall {
   tool: ToolName;
@@ -50,15 +55,17 @@ export interface ToolCall {
 }
 
 export interface ToolResult {
+  tool: ToolName;
   success: boolean;
   message: string;
 }
 
-// ─── Memory Store ────────────────────────────────────────────────────────────
+// ─── Memory ───────────────────────────────────────────────────────────────
 
 export interface UserMemory {
   userId: string;
-  role: string;
+  role: Role | string;
   preferences: Record<string, string>;
-  recentInteractions: string[];  // last N summaries
+  /** Most recent interaction summaries, oldest first. */
+  recentInteractions: string[];
 }

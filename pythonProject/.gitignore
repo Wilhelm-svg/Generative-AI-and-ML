@@ -93,6 +93,20 @@ postgres_data/
 redis_data/
 
 # ═══════════════════════════════════════════════════════════════════════════
+# Runtime Data & Test Artifacts
+# ═══════════════════════════════════════════════════════════════════════════
+# Local fallback store for the copilot's write_db_record tool, and the
+# throwaway directory its test suite writes into.
+data/
+test-output/
+
+# Compiled output of the shared library (built per-service into dist/)
+shared/*.js
+shared/*.d.ts
+shared/*.js.map
+shared/*.d.ts.map
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Kiro IDE Files (May contain personal workspace data)
 # ═══════════════════════════════════════════════════════════════════════════
 .kiro/

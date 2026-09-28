@@ -81,7 +81,7 @@ This platform provides a unified, production-grade architecture where five speci
 6. **Hybrid Retrieval** → Runs parallel queries:
    - **Vector search**: Cosine similarity on 768-dim embeddings (pgvector)
    - **Keyword search**: BM25 full-text search on PostgreSQL `tsvector`
-7. **RRF Reranking** → Merges results using Reciprocal Rank Fusion, returns top 5 chunks
+7. **RRF Reranking** → Merges results using Reciprocal Rank Fusion, returns top 5 chunks. The vector leg applies a cosine-distance ceiling, so when nothing is close enough the service returns no context and declines to answer instead of building a confident answer from unrelated chunks
 8. **LLM Generation** → Groq API (llama-3.3-70b-versatile) generates answer with citations
 9. **Observability** → Logs latency (ms), tokens (in/out), cost ($) to `request_logs` table
 10. **Async Evaluation** → Background job runs LLM-as-judge for groundedness, hallucination detection
@@ -108,7 +108,7 @@ This platform provides a unified, production-grade architecture where five speci
 | Service | Model | Why This Model | Trade-offs Considered |
 |---------|-------|----------------|----------------------|
 | **All LLM tasks** | llama-3.3-70b-versatile (Groq) | Free tier with 70B parameters for complex reasoning, 128k context window, 500 tokens/sec throughput | Considered GPT-4 ($0.03/1k tokens) but Groq's free tier enables unlimited experimentation; production would use paid tier or self-hosted |
-| **Embeddings** | sentence-transformers/all-MiniLM-L6-v2 (local) | 768-dim, <100ms latency, no API costs, good English performance | Considered OpenAI ada-002 ($0.0001/1k tokens) but local model eliminates API dependency and data privacy concerns |
+| **Embeddings** | Pluggable 768-dim provider, with a deterministic local fallback | The `document_chunks.embedding` column is `vector(768)`, so any 768-dim model works: point `EMBEDDINGS_BASE_URL` at any OpenAI-compatible `/embeddings` endpoint (Ollama, LM Studio, vLLM, Nomic, OpenAI). With none configured the service uses a dependency-free lexical embedder so it stays runnable offline | Considered bundling sentence-transformers, but that pulls a large ONNX runtime into a Node service. Note the fallback matches on wording, not meaning: configure a real provider for semantic retrieval |
 | **Transcription** | Whisper-base (local) | State-of-the-art speech recognition, runs offline, 74M parameters | Considered Whisper API ($0.006/min) but local execution provides data privacy and zero marginal cost; GPU would improve speed 10x |
 | **Churn Prediction** | Stacked Ensemble (XGBoost + LightGBM + RF) | 94% accuracy, calibrated probabilities, explainable features via SHAP | Considered neural network but ensemble provides better calibration and feature importance without black-box complexity |
 
@@ -210,6 +210,14 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 
 ## 4. Evaluation & Results
 
+> **On these numbers.** The figures below come from local development runs on
+> small hand-built samples, not from a held-out benchmark, and they were measured
+> with a semantic embeddings provider configured. Treat them as indicative rather
+> than as published results. The evaluation harness itself is real and runs on
+> every `/chat` response (`shared/evaluation.ts`, LLM-as-judge on
+> `llama-3.1-8b-instant`); live scores for your own corpus are available from
+> `GET /eval` and `GET /status`.
+
 ### RAG Evaluation Metrics
 
 Evaluated on 50 queries against company policy documents:
@@ -310,13 +318,33 @@ GROQ_API_KEY=your_groq_api_key_here
 DATABASE_URL=postgresql://user:pass@localhost:5432/ai_platform
 REDIS_URL=redis://localhost:6379
 
+# Strongly recommended (Enterprise Copilot JWT signing key).
+# If unset, an ephemeral key is generated at startup: tokens are still fully
+# signed and verified, but they do not survive a restart and replicas will not
+# accept each other's. Generate one with:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+JWT_SECRET=your_32_byte_hex_secret
+
+# Optional (semantic embeddings; any OpenAI-compatible 768-dim endpoint).
+# Without this the copilot falls back to a local lexical embedder.
+EMBEDDINGS_BASE_URL=http://localhost:11434/v1
+EMBEDDINGS_MODEL=nomic-embed-text-v1.5
+EMBEDDINGS_API_KEY=
+
 # Optional (for email features)
 RESEND_API_KEY=your_resend_key_here
 EMAIL_RECIPIENT=your_email@example.com
 
 # Optional (for ticket routing)
 TICKET_WEBHOOK_URL=https://your-webhook-url.com
+
+# Optional. The Redis rate limiter fails CLOSED by default: if Redis is
+# unreachable, requests are rejected rather than silently becoming unlimited.
+# Set to true for local development without Redis.
+RATE_LIMIT_FAIL_OPEN=false
 ```
+
+See `.env.example` for the complete list.
 
 ### Quick Start
 

@@ -1,17 +1,17 @@
 {
+  "//": "Type-checking only. Each service compiles these sources itself as part of its own build, which is why there is no outDir here.",
   "compilerOptions": {
     "target": "ES2022",
-    "module": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "lib": ["ES2022"],
-    "moduleResolution": "node",
-    "esModuleInterop": true,
     "strict": true,
+    "noImplicitOverride": true,
+    "forceConsistentCasingInFileNames": true,
+    "esModuleInterop": true,
     "skipLibCheck": true,
-    "resolveJsonModule": true,
-    "outDir": "./dist",
-    "rootDir": ".",
-    "declaration": true
+    "noEmit": true
   },
   "include": ["*.ts"],
-  "exclude": ["node_modules", "dist", "**/*.test.ts"]
+  "exclude": ["node_modules"]
 }

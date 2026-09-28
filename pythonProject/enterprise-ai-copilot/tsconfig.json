@@ -7,12 +7,22 @@
     "outDir": "./dist",
     "rootDir": "..",
     "strict": true,
+    "noImplicitOverride": true,
+    "forceConsistentCasingInFileNames": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true
   },
-  "include": ["src/**/*", "../shared/**/*"],
-  "exclude": ["node_modules", "dist", "**/*.test.ts", "**/*.test.tsx", "**/vitest.config.ts"]
+  "//": "shared/ modules are listed individually so that the library's own tests and vitest config are not pulled into this project's build.",
+  "include": [
+    "src/**/*.ts",
+    "../shared/db.ts",
+    "../shared/evaluation.ts",
+    "../shared/llmops.ts",
+    "../shared/observability.ts",
+    "../shared/security.ts"
+  ],
+  "exclude": ["node_modules", "dist", "src/**/*.test.ts"]
 }

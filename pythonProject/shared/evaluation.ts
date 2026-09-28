@@ -12,7 +12,7 @@ const GROQ_BASE = "https://api.groq.com/openai/v1";
 async function llmJudge(prompt: string, apiKey: string): Promise<string> {
   const res = await fetch(`${GROQ_BASE}/chat/completions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
       model: "llama-3.1-8b-instant", // Use small model for evaluation (cost-aware)
       messages: [{ role: "user", content: prompt }],
@@ -21,7 +21,7 @@ async function llmJudge(prompt: string, apiKey: string): Promise<string> {
     }),
   });
   if (!res.ok) throw new Error(`LLM judge failed: ${res.status}`);
-  const data = await res.json() as { choices: { message: { content: string } }[] };
+  const data = (await res.json()) as { choices: { message: { content: string } }[] };
   return data.choices[0].message.content.trim();
 }
 
@@ -32,7 +32,7 @@ export async function scoreGroundedness(
   question: string,
   answer: string,
   context: string,
-  apiKey: string
+  apiKey: string,
 ): Promise<{ score: number; reasoning: string }> {
   const prompt = `You are an evaluation judge. Score the groundedness of an answer.
 
@@ -50,8 +50,14 @@ Respond with JSON only: {"score": 0.0-1.0, "reasoning": "brief explanation"}`;
 
   try {
     const raw = await llmJudge(prompt, apiKey);
-    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as { score?: number; reasoning?: string };
-    return { score: Math.min(1, Math.max(0, parsed.score ?? 0.5)), reasoning: parsed.reasoning ?? "" };
+    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as {
+      score?: number;
+      reasoning?: string;
+    };
+    return {
+      score: Math.min(1, Math.max(0, parsed.score ?? 0.5)),
+      reasoning: parsed.reasoning ?? "",
+    };
   } catch {
     return { score: 0.5, reasoning: "Evaluation failed" };
   }
@@ -63,7 +69,7 @@ Respond with JSON only: {"score": 0.0-1.0, "reasoning": "brief explanation"}`;
 export async function scoreAnswerRelevance(
   question: string,
   answer: string,
-  apiKey: string
+  apiKey: string,
 ): Promise<{ score: number; reasoning: string }> {
   const prompt = `You are an evaluation judge. Score how relevant this answer is to the question.
 
@@ -79,8 +85,14 @@ Respond with JSON only: {"score": 0.0-1.0, "reasoning": "brief explanation"}`;
 
   try {
     const raw = await llmJudge(prompt, apiKey);
-    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as { score?: number; reasoning?: string };
-    return { score: Math.min(1, Math.max(0, parsed.score ?? 0.5)), reasoning: parsed.reasoning ?? "" };
+    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as {
+      score?: number;
+      reasoning?: string;
+    };
+    return {
+      score: Math.min(1, Math.max(0, parsed.score ?? 0.5)),
+      reasoning: parsed.reasoning ?? "",
+    };
   } catch {
     return { score: 0.5, reasoning: "Evaluation failed" };
   }
@@ -91,7 +103,7 @@ Respond with JSON only: {"score": 0.0-1.0, "reasoning": "brief explanation"}`;
 export async function detectHallucination(
   answer: string,
   context: string,
-  apiKey: string
+  apiKey: string,
 ): Promise<{ hallucinated: boolean; confidence: number; reasoning: string }> {
   const prompt = `You are a fact-checking judge. Determine if this answer contains hallucinations.
 
@@ -107,7 +119,11 @@ Respond with JSON only: {"hallucinated": true/false, "confidence": 0.0-1.0, "rea
 
   try {
     const raw = await llmJudge(prompt, apiKey);
-    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as { hallucinated?: boolean; confidence?: number; reasoning?: string };
+    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as {
+      hallucinated?: boolean;
+      confidence?: number;
+      reasoning?: string;
+    };
     return {
       hallucinated: parsed.hallucinated ?? false,
       confidence: Math.min(1, Math.max(0, parsed.confidence ?? 0.5)),
@@ -122,14 +138,14 @@ Respond with JSON only: {"hallucinated": true/false, "confidence": 0.0-1.0, "rea
 
 export function precisionAtK(retrieved: string[], relevant: string[], k: number): number {
   const topK = retrieved.slice(0, k);
-  const hits = topK.filter(id => relevant.includes(id)).length;
+  const hits = topK.filter((id) => relevant.includes(id)).length;
   return hits / k;
 }
 
 export function recallAtK(retrieved: string[], relevant: string[], k: number): number {
   if (relevant.length === 0) return 0;
   const topK = retrieved.slice(0, k);
-  const hits = topK.filter(id => relevant.includes(id)).length;
+  const hits = topK.filter((id) => relevant.includes(id)).length;
   return hits / relevant.length;
 }
 
@@ -151,7 +167,7 @@ export async function evaluateRAG(
   question: string,
   answer: string,
   context: string,
-  apiKey: string
+  apiKey: string,
 ): Promise<RAGEvalResult> {
   const [groundedness, relevance, hallucination] = await Promise.all([
     scoreGroundedness(question, answer, context, apiKey),
@@ -180,29 +196,42 @@ export async function saveEvalResult(
   query: string,
   response: string,
   result: Partial<RAGEvalResult>,
-  queryId?: string
+  queryId?: string,
 ): Promise<void> {
   try {
     const db = await getDbAsync();
     await db.query(
-      `INSERT INTO eval_results (project, eval_type, query_id, query, response, groundedness, groundedness_score, answer_relevance, hallucination, judge_reasoning)
-       VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)`,
+      `INSERT INTO eval_results
+         (project, eval_type, query_id, query, response, groundedness, answer_relevance, hallucination, judge_reasoning)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [
-        project, evalType, queryId ?? null, query, response,
+        project,
+        evalType,
+        queryId ?? null,
+        query,
+        response,
         result.groundedness ?? null,
         result.answerRelevance ?? null,
         result.hallucinated ?? null,
         JSON.stringify(result.reasoning ?? {}),
-      ]
+      ],
     );
-  } catch (e) {
-    console.error("[eval] Failed to save eval result:", e);
+  } catch (error) {
+    console.error("[eval] Failed to save eval result:", (error as Error).message);
   }
 }
 
 // ── Get Evaluation Summary ────────────────────────────────────────────────
 
-export async function getEvalSummary(project: string) {
+export interface EvalSummary {
+  total_evals: number;
+  avg_groundedness: string | null;
+  avg_answer_relevance: string | null;
+  hallucination_count: number;
+  hallucination_rate_pct: string | null;
+}
+
+export async function getEvalSummary(project: string): Promise<EvalSummary> {
   const db = await getDbAsync();
   const result = await db.query(
     `SELECT
@@ -213,7 +242,7 @@ export async function getEvalSummary(project: string) {
        ROUND(100.0 * COUNT(*) FILTER (WHERE hallucination) / NULLIF(COUNT(*),0), 1) AS hallucination_rate_pct
      FROM eval_results
      WHERE project = $1`,
-    [project]
+    [project],
   );
-  return result.rows[0];
+  return result.rows[0] as EvalSummary;
 }

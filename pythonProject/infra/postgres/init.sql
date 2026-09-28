@@ -1,32 +1,39 @@
 -- AI Platform Database Schema
--- PostgreSQL with pgvector extension
+-- PostgreSQL 16 with the pgvector extension.
+--
+-- This script is applied automatically by docker-compose on first boot
+-- (mounted into /docker-entrypoint-initdb.d). Every statement is idempotent,
+-- so it is also safe to run by hand against an existing database:
+--
+--   psql "$DATABASE_URL" -f infra/postgres/init.sql
 
--- Enable pgvector extension
 CREATE EXTENSION IF NOT EXISTS vector;
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- SHARED INFRASTRUCTURE TABLES
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Request logs for observability (all projects)
+-- Per-request telemetry written by shared/observability.ts (all projects).
 CREATE TABLE IF NOT EXISTS request_logs (
   id SERIAL PRIMARY KEY,
   project TEXT NOT NULL,
   endpoint TEXT NOT NULL,
   user_id TEXT,
   latency_ms INTEGER NOT NULL,
-  tokens_in INTEGER DEFAULT 0,
-  tokens_out INTEGER DEFAULT 0,
-  cost_usd NUMERIC(10,6) DEFAULT 0,
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  cost_usd NUMERIC(10,6) NOT NULL DEFAULT 0,
+  model TEXT,
   status TEXT NOT NULL CHECK (status IN ('success', 'error')),
   error_msg TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_request_logs_project_created ON request_logs(project, created_at DESC);
-CREATE INDEX idx_request_logs_user ON request_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_request_logs_project_created ON request_logs(project, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_user ON request_logs(user_id);
 
--- Prompt versions for LLMOps
+-- Prompt versions for LLMOps (shared/llmops.ts). One active row per
+-- (project, name); older versions are retained for comparison.
 CREATE TABLE IF NOT EXISTS prompt_versions (
   id SERIAL PRIMARY KEY,
   project TEXT NOT NULL,
@@ -34,14 +41,14 @@ CREATE TABLE IF NOT EXISTS prompt_versions (
   version INTEGER NOT NULL,
   content TEXT NOT NULL,
   model TEXT NOT NULL,
-  is_active BOOLEAN DEFAULT TRUE,
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  UNIQUE(project, name, version)
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (project, name, version)
 );
 
-CREATE INDEX idx_prompt_versions_active ON prompt_versions(project, name, is_active);
+CREATE INDEX IF NOT EXISTS idx_prompt_versions_active ON prompt_versions(project, name, is_active);
 
--- Evaluation results (RAG metrics)
+-- LLM-as-judge evaluation results (shared/evaluation.ts).
 CREATE TABLE IF NOT EXISTS eval_results (
   id SERIAL PRIMARY KEY,
   project TEXT NOT NULL,
@@ -50,16 +57,16 @@ CREATE TABLE IF NOT EXISTS eval_results (
   query TEXT NOT NULL,
   response TEXT NOT NULL,
   groundedness NUMERIC(4,3),
-  groundedness_score NUMERIC(4,3),
   answer_relevance NUMERIC(4,3),
   hallucination BOOLEAN,
   judge_reasoning JSONB,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_eval_results_project ON eval_results(project, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_eval_results_project ON eval_results(project, created_at DESC);
 
--- Security events
+-- Blocked prompt injections, rate-limit trips and moderation hits
+-- (shared/security.ts). Inputs are stored as a truncated SHA-256 hash only.
 CREATE TABLE IF NOT EXISTS security_events (
   id SERIAL PRIMARY KEY,
   project TEXT NOT NULL,
@@ -67,50 +74,90 @@ CREATE TABLE IF NOT EXISTS security_events (
   user_id TEXT NOT NULL,
   input_hash TEXT NOT NULL,
   reason TEXT NOT NULL,
-  severity TEXT DEFAULT 'medium' CHECK (severity IN ('low', 'medium', 'high', 'critical')),
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  severity TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_security_events_project ON security_events(project, created_at DESC);
-CREATE INDEX idx_security_events_severity ON security_events(severity, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_security_events_project ON security_events(project, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_security_events_severity ON security_events(severity, created_at DESC);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- PROJECT 1: ENTERPRISE AI COPILOT
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Document chunks with embeddings (pgvector)
-CREATE TABLE IF NOT EXISTS document_chunks (
-  id SERIAL PRIMARY KEY,
-  document_id TEXT NOT NULL,
-  chunk_index INTEGER NOT NULL,
+-- One row per ingested file. `permissions` holds the user IDs and role names
+-- allowed to retrieve this document; it is denormalised onto document_chunks
+-- so retrieval can filter without a join.
+CREATE TABLE IF NOT EXISTS documents (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
   content TEXT NOT NULL,
-  embedding vector(768),
-  metadata JSONB DEFAULT '{}',
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  UNIQUE(document_id, chunk_index)
+  permissions TEXT[] NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_document_chunks_doc ON document_chunks(document_id);
-CREATE INDEX idx_document_chunks_embedding ON document_chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
+CREATE INDEX IF NOT EXISTS idx_documents_name ON documents(name);
+CREATE INDEX IF NOT EXISTS idx_documents_permissions ON documents USING GIN (permissions);
 
--- User memory (key-value store for last 10 interactions)
+-- Chunked document text with its 768-dimension embedding.
+CREATE TABLE IF NOT EXISTS document_chunks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  document_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  doc_name TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  chunk_text TEXT NOT NULL,
+  embedding vector(768) NOT NULL,
+  permissions TEXT[] NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (document_id, chunk_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_chunks_doc ON document_chunks(document_id);
+
+-- Vector leg of hybrid retrieval: HNSW cosine index. HNSW is preferred over
+-- ivfflat here because it needs no training step and stays accurate on the
+-- small-to-medium corpora this service targets (<1M chunks).
+CREATE INDEX IF NOT EXISTS idx_document_chunks_embedding
+  ON document_chunks USING hnsw (embedding vector_cosine_ops);
+
+-- Keyword leg of hybrid retrieval: full-text search over chunk_text.
+CREATE INDEX IF NOT EXISTS idx_document_chunks_fts
+  ON document_chunks USING GIN (to_tsvector('english', chunk_text));
+
+-- Permission filter. Queries use `permissions @> ARRAY[$1]` so this is usable.
+CREATE INDEX IF NOT EXISTS idx_document_chunks_permissions
+  ON document_chunks USING GIN (permissions);
+
+-- Per-user conversational memory (last N interactions, see src/memory.ts).
 CREATE TABLE IF NOT EXISTS user_memory_kv (
   id SERIAL PRIMARY KEY,
   user_id TEXT NOT NULL,
   key TEXT NOT NULL,
-  value JSONB NOT NULL,
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW(),
-  UNIQUE(user_id, key)
+  value TEXT NOT NULL,
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, key)
 );
 
-CREATE INDEX idx_user_memory_user ON user_memory_kv(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_memory_kv_user ON user_memory_kv(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_memory_kv_expires
+  ON user_memory_kv(expires_at) WHERE expires_at IS NOT NULL;
+
+-- Destination for the `write_db_record` tool (src/tools.ts).
+CREATE TABLE IF NOT EXISTS copilot_records (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id TEXT,
+  data JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_copilot_records_created ON copilot_records(created_at DESC);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- PROJECT 2: AI PLANNING AGENT
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Agent execution runs
 CREATE TABLE IF NOT EXISTS agent_runs (
   id SERIAL PRIMARY KEY,
   run_id TEXT UNIQUE NOT NULL,
@@ -119,18 +166,17 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   steps JSONB DEFAULT '[]',
   result JSONB,
   error_msg TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   completed_at TIMESTAMPTZ
 );
 
-CREATE INDEX idx_agent_runs_status ON agent_runs(status, created_at DESC);
-CREATE INDEX idx_agent_runs_run_id ON agent_runs(run_id);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_run_id ON agent_runs(run_id);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- PROJECT 3: AI AUTOMATION SYSTEM
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Job queue and processing
 CREATE TABLE IF NOT EXISTS jobs (
   id SERIAL PRIMARY KEY,
   job_id TEXT UNIQUE NOT NULL,
@@ -139,21 +185,20 @@ CREATE TABLE IF NOT EXISTS jobs (
   status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
   result JSONB,
   error_msg TEXT,
-  attempts INTEGER DEFAULT 0,
-  created_at TIMESTAMPTZ DEFAULT NOW(),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   started_at TIMESTAMPTZ,
   completed_at TIMESTAMPTZ
 );
 
-CREATE INDEX idx_jobs_status ON jobs(status, created_at);
-CREATE INDEX idx_jobs_pipeline ON jobs(pipeline, created_at DESC);
-CREATE INDEX idx_jobs_job_id ON jobs(job_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_pipeline ON jobs(pipeline, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_job_id ON jobs(job_id);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- PROJECT 4: MULTIMODAL INTELLIGENCE APP
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Video processing sessions
 CREATE TABLE IF NOT EXISTS video_sessions (
   id SERIAL PRIMARY KEY,
   session_id TEXT UNIQUE NOT NULL,
@@ -164,18 +209,17 @@ CREATE TABLE IF NOT EXISTS video_sessions (
   metadata JSONB DEFAULT '{}',
   status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
   error_msg TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   completed_at TIMESTAMPTZ
 );
 
-CREATE INDEX idx_video_sessions_session_id ON video_sessions(session_id);
-CREATE INDEX idx_video_sessions_status ON video_sessions(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_video_sessions_session_id ON video_sessions(session_id);
+CREATE INDEX IF NOT EXISTS idx_video_sessions_status ON video_sessions(status, created_at DESC);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- PROJECT 5: AI DECISION SYSTEM
 -- ══════════════════════════════════════════════════════════════════════════
 
--- ML predictions
 CREATE TABLE IF NOT EXISTS predictions (
   id SERIAL PRIMARY KEY,
   prediction_id TEXT UNIQUE NOT NULL,
@@ -185,26 +229,32 @@ CREATE TABLE IF NOT EXISTS predictions (
   top_features JSONB,
   recommendation TEXT,
   model_version TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_predictions_prediction_id ON predictions(prediction_id);
-CREATE INDEX idx_predictions_created ON predictions(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_predictions_prediction_id ON predictions(prediction_id);
+CREATE INDEX IF NOT EXISTS idx_predictions_created ON predictions(created_at DESC);
 
 -- ══════════════════════════════════════════════════════════════════════════
--- INITIAL DATA / SEED
+-- SEED DATA
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Insert a test prompt version for each project
+-- Baseline prompt versions. Services read the active prompt at startup via
+-- llmops.getActivePrompt() and register their built-in default if none exists,
+-- so these rows are a convenience rather than a requirement.
 INSERT INTO prompt_versions (project, name, version, content, model, is_active) VALUES
-  ('enterprise-ai-copilot', 'system', 1, 'You are a helpful AI assistant with access to a knowledge base. Always cite your sources.', 'llama-3.3-70b-versatile', TRUE),
-  ('ai-planning-agent', 'planner', 1, 'You are a planning agent. Break down complex tasks into 2-4 executable steps. Return JSON only.', 'llama-3.3-70b-versatile', TRUE),
-  ('ai-automation-system', 'classifier', 1, 'You are a classification agent. Analyze the input and return structured JSON with category and confidence.', 'llama-3.3-70b-versatile', TRUE)
+  ('enterprise-ai-copilot', 'rag-system', 1,
+   'You are an enterprise AI assistant. Answer the question using only the provided document context. Cite the documents you used. If the context does not contain the answer, say so plainly rather than guessing.',
+   'llama-3.3-70b-versatile', TRUE),
+  ('ai-planning-agent', 'planner', 1,
+   'You are a planning agent. Break down complex tasks into 2-4 executable steps. Return JSON only.',
+   'llama-3.3-70b-versatile', TRUE),
+  ('ai-automation-system', 'classifier', 1,
+   'You are a classification agent. Analyze the input and return structured JSON with category and confidence.',
+   'llama-3.3-70b-versatile', TRUE)
 ON CONFLICT (project, name, version) DO NOTHING;
 
--- Log successful initialization
 DO $$
 BEGIN
-  RAISE NOTICE 'AI Platform database initialized successfully';
-  RAISE NOTICE 'Tables created: request_logs, prompt_versions, eval_results, security_events, document_chunks, user_memory_kv, agent_runs, jobs, video_sessions, predictions';
+  RAISE NOTICE 'AI Platform database initialised.';
 END $$;

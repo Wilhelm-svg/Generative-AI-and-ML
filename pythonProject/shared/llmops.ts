@@ -1,148 +1,257 @@
 /**
- * LLMOps — Prompt versioning, experiment tracking, cost-aware model routing
+ * LLMOps — prompt versioning, cost-aware model routing, retry and circuit breaking.
  */
 
-import { getDbAsync } from "./db.js";
+import { getDbAsync, type Row } from "./db.js";
 
-// ── Prompt Versioning ─────────────────────────────────────────────────────
+// ── Prompt versioning ─────────────────────────────────────────────────────
 
+/**
+ * Store a new version of a named prompt and mark it active, superseding the
+ * previous active version. Returns the new version number.
+ */
 export async function savePromptVersion(
   project: string,
   name: string,
   content: string,
-  model: string
+  model: string,
 ): Promise<number> {
   const db = await getDbAsync();
-  // Deactivate previous versions
-  await db.query(
-    `UPDATE prompt_versions SET is_active = FALSE WHERE project = $1 AND name = $2`,
-    [project, name]
-  );
-  // Get next version number
+  await db.query(`UPDATE prompt_versions SET is_active = FALSE WHERE project = $1 AND name = $2`, [
+    project,
+    name,
+  ]);
   const versionResult = await db.query(
-    `SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM prompt_versions WHERE project = $1 AND name = $2`,
-    [project, name]
+    `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+     FROM prompt_versions WHERE project = $1 AND name = $2`,
+    [project, name],
   );
-  const version = versionResult.rows[0].next_version as number;
+  const version = Number((versionResult.rows[0] as Row).next_version);
   await db.query(
-    `INSERT INTO prompt_versions (project, name, version, content, model, is_active) VALUES ($1,$2,$3,$4,$5,TRUE)`,
-    [project, name, version, content, model]
+    `INSERT INTO prompt_versions (project, name, version, content, model, is_active)
+     VALUES ($1,$2,$3,$4,$5,TRUE)`,
+    [project, name, version, content, model],
   );
   return version;
 }
 
-export async function getActivePrompt(project: string, name: string): Promise<{ content: string; model: string; version: number } | null> {
+export interface PromptVersion {
+  content: string;
+  model: string;
+  version: number;
+}
+
+export async function getActivePrompt(
+  project: string,
+  name: string,
+): Promise<PromptVersion | null> {
   const db = await getDbAsync();
   const result = await db.query(
-    `SELECT content, model, version FROM prompt_versions WHERE project = $1 AND name = $2 AND is_active = TRUE LIMIT 1`,
-    [project, name]
+    `SELECT content, model, version FROM prompt_versions
+     WHERE project = $1 AND name = $2 AND is_active = TRUE
+     ORDER BY version DESC LIMIT 1`,
+    [project, name],
   );
-  if (!result.rows[0]) return null;
-  const row = result.rows[0];
+  const row = result.rows[0] as Row | undefined;
+  if (!row) return null;
   return {
-    content: row.content as string,
-    model: row.model as string,
-    version: row.version as number,
+    content: String(row.content),
+    model: String(row.model),
+    version: Number(row.version),
   };
 }
-// ── Cost-Aware Model Routing ──────────────────────────────────────────────
+
+/**
+ * Resolve the prompt to use: the active version from the database, or the
+ * supplied default (which is then registered as version 1 so that the prompt
+ * in use is always recorded).
+ */
+export async function resolvePrompt(
+  project: string,
+  name: string,
+  defaultContent: string,
+  model: string,
+): Promise<PromptVersion> {
+  const active = await getActivePrompt(project, name);
+  if (active) return active;
+  const version = await savePromptVersion(project, name, defaultContent, model);
+  return { content: defaultContent, model, version };
+}
+
+// ── Cost-aware model routing ──────────────────────────────────────────────
 
 export type ModelTier = "fast" | "balanced" | "powerful";
 
 const MODEL_TIERS: Record<ModelTier, string> = {
-  fast:      "llama-3.1-8b-instant",      // ~$0.05/1M tokens — for eval, simple tasks
-  balanced:  "llama-3.3-70b-versatile",   // ~$0.59/1M tokens — default
-  powerful:  "llama-3.3-70b-versatile",   // same for now; swap to GPT-4 if needed
+  fast: "llama-3.1-8b-instant", // evaluation and simple classification
+  balanced: "llama-3.3-70b-versatile", // default for user-facing generation
+  powerful: "llama-3.3-70b-versatile", // reserved for a larger model
 };
+
+export function modelForTier(tier: ModelTier): string {
+  return MODEL_TIERS[tier];
+}
 
 export function selectModel(
   taskComplexity: "low" | "medium" | "high",
-  budgetConstraint: "tight" | "normal" | "unlimited" = "normal"
+  budgetConstraint: "tight" | "normal" | "unlimited" = "normal",
 ): string {
-  if (budgetConstraint === "tight" || taskComplexity === "low") {
-    return MODEL_TIERS.fast;
-  }
-  if (taskComplexity === "high" && budgetConstraint === "unlimited") {
-    return MODEL_TIERS.powerful;
-  }
+  if (budgetConstraint === "tight" || taskComplexity === "low") return MODEL_TIERS.fast;
+  if (taskComplexity === "high" && budgetConstraint === "unlimited") return MODEL_TIERS.powerful;
   return MODEL_TIERS.balanced;
 }
 
-// ── Retry with Exponential Backoff ────────────────────────────────────────
+// ── Retry with exponential backoff and jitter ─────────────────────────────
 
-export async function withRetry<T>(
-  fn: () => Promise<T>,
-  options: { maxAttempts?: number; baseDelayMs?: number; label?: string } = {}
-): Promise<T> {
-  const { maxAttempts = 3, baseDelayMs = 500, label = "operation" } = options;
+export interface RetryOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  label?: string;
+  /**
+   * Decide whether an error is worth retrying. Defaults to retrying everything.
+   * Supply this to avoid burning attempts on permanent failures such as 401.
+   */
+  shouldRetry?: (error: unknown) => boolean;
+  /** Injected for tests so backoff does not consume real time. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
+  const {
+    maxAttempts = 3,
+    baseDelayMs = 500,
+    label = "operation",
+    shouldRetry = () => true,
+    sleep = defaultSleep,
+  } = options;
+
+  let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       return await fn();
-    } catch (err) {
-      const isLast = attempt === maxAttempts;
-      const isRateLimit = (err as { status?: number }).status === 429;
+    } catch (error) {
+      lastError = error;
 
-      if (isLast) {
-        console.error(`[retry] ${label} failed after ${maxAttempts} attempts:`, (err as Error).message);
-        throw err;
+      if (!shouldRetry(error)) {
+        throw error;
+      }
+      if (attempt === maxAttempts) {
+        console.error(
+          `[retry] ${label} failed after ${maxAttempts} attempts: ${(error as Error).message}`,
+        );
+        throw error;
       }
 
-      const delay = isRateLimit
-        ? baseDelayMs * Math.pow(2, attempt) + Math.random() * 1000
-        : baseDelayMs * Math.pow(2, attempt - 1);
-
-      console.warn(`[retry] ${label} attempt ${attempt} failed, retrying in ${Math.round(delay)}ms...`);
-      await new Promise(r => setTimeout(r, delay));
+      // Exponential backoff with full jitter, which avoids synchronised
+      // retries across concurrent callers hitting the same upstream.
+      const backoff = baseDelayMs * 2 ** (attempt - 1);
+      const delay = Math.round(backoff / 2 + Math.random() * (backoff / 2));
+      console.warn(
+        `[retry] ${label} attempt ${attempt}/${maxAttempts} failed, retrying in ${delay}ms`,
+      );
+      await sleep(delay);
     }
   }
-  throw new Error("Unreachable");
+
+  throw lastError;
 }
 
-// ── Circuit Breaker ───────────────────────────────────────────────────────
+// ── Circuit breaker ───────────────────────────────────────────────────────
 
-interface CircuitState {
-  failures: number;
-  lastFailure: number;
-  state: "closed" | "open" | "half-open";
+export type CircuitState = "closed" | "open" | "half-open";
+
+/** Thrown when a breaker rejects a call without attempting it. */
+export class CircuitOpenError extends Error {
+  constructor(
+    readonly circuit: string,
+    readonly retryInSeconds: number,
+  ) {
+    super(
+      `Circuit breaker '${circuit}' is open — upstream unavailable, retry in ~${retryInSeconds}s`,
+    );
+    this.name = "CircuitOpenError";
+  }
 }
 
-const circuits = new Map<string, CircuitState>();
+interface Circuit {
+  consecutiveFailures: number;
+  openedAt: number;
+  state: CircuitState;
+}
 
-export function circuitBreaker<T>(
+const circuits = new Map<string, Circuit>();
+
+export interface CircuitBreakerOptions {
+  /** Consecutive failures required to open the circuit. */
+  failureThreshold?: number;
+  /** How long to stay open before allowing a trial request. */
+  resetTimeoutMs?: number;
+}
+
+/**
+ * Stop hammering a failing dependency.
+ *
+ * The counter tracks *consecutive* failures — any success resets it — so a
+ * handful of unrelated errors spread over a long period will not trip the
+ * breaker. Once open, calls fail immediately until the reset timeout elapses,
+ * at which point a single trial request decides whether to close again.
+ */
+export async function circuitBreaker<T>(
   name: string,
   fn: () => Promise<T>,
-  options: { failureThreshold?: number; resetTimeoutMs?: number } = {}
+  options: CircuitBreakerOptions = {},
 ): Promise<T> {
   const { failureThreshold = 5, resetTimeoutMs = 30_000 } = options;
-  const circuit = circuits.get(name) ?? { failures: 0, lastFailure: 0, state: "closed" as const };
+  const circuit: Circuit = circuits.get(name) ?? {
+    consecutiveFailures: 0,
+    openedAt: 0,
+    state: "closed",
+  };
+  circuits.set(name, circuit);
 
   if (circuit.state === "open") {
-    if (Date.now() - circuit.lastFailure > resetTimeoutMs) {
-      circuit.state = "half-open";
-    } else {
-      return Promise.reject(new Error(`Circuit breaker '${name}' is OPEN — service unavailable`));
+    if (Date.now() - circuit.openedAt < resetTimeoutMs) {
+      throw new CircuitOpenError(
+        name,
+        Math.ceil((resetTimeoutMs - (Date.now() - circuit.openedAt)) / 1000),
+      );
     }
+    circuit.state = "half-open";
+    console.warn(`[circuit-breaker] '${name}' half-open — allowing a trial request`);
   }
 
-  return fn().then(
-    (result) => {
-      if (circuit.state === "half-open") {
-        circuit.state = "closed";
-        circuit.failures = 0;
-      }
-      circuits.set(name, circuit);
-      return result;
-    },
-    (err) => {
-      circuit.failures++;
-      circuit.lastFailure = Date.now();
-      if (circuit.failures >= failureThreshold) {
-        circuit.state = "open";
-        console.error(`[circuit-breaker] '${name}' OPENED after ${circuit.failures} failures`);
-      }
-      circuits.set(name, circuit);
-      throw err;
+  try {
+    const result = await fn();
+    if (circuit.state === "half-open") {
+      console.info(`[circuit-breaker] '${name}' closed — upstream recovered`);
     }
-  );
+    circuit.state = "closed";
+    circuit.consecutiveFailures = 0;
+    return result;
+  } catch (error) {
+    circuit.consecutiveFailures += 1;
+    if (circuit.state === "half-open" || circuit.consecutiveFailures >= failureThreshold) {
+      circuit.state = "open";
+      circuit.openedAt = Date.now();
+      console.error(
+        `[circuit-breaker] '${name}' opened after ${circuit.consecutiveFailures} consecutive failures`,
+      );
+    }
+    throw error;
+  }
+}
+
+/** Current breaker state, for health endpoints and tests. */
+export function circuitState(name: string): CircuitState {
+  return circuits.get(name)?.state ?? "closed";
+}
+
+/** Reset one breaker, or all of them when no name is given. */
+export function resetCircuit(name?: string): void {
+  if (name === undefined) circuits.clear();
+  else circuits.delete(name);
 }

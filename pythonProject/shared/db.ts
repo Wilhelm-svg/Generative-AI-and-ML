@@ -2,20 +2,22 @@
  * Shared PostgreSQL connection pool (pgvector-enabled)
  */
 
-import pg from 'pg';
+import pg from "pg";
 
 const { Pool } = pg;
 
 let pool: pg.Pool | null = null;
 
-export interface DbPool {
-  query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
-  end(): Promise<void>;
-  on(event: string, listener: (...args: any[]) => void): void;
-  connect(): Promise<any>;
-}
+/**
+ * Row shape returned by every query in this codebase.
+ *
+ * `pg` types rows as `any`, which silently disables type checking at the point
+ * where untrusted external data enters the process — the worst possible place
+ * to lose it. Callers get `unknown` fields and must convert explicitly.
+ */
+export type Row = Record<string, unknown>;
 
-async function createPool(): Promise<pg.Pool> {
+function createPool(): pg.Pool {
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL environment variable not set");
 
@@ -41,16 +43,20 @@ export function getDb(): pg.Pool {
   return pool;
 }
 
-export async function getDbAsync(): Promise<pg.Pool> {
-  if (!pool) {
-    pool = await createPool();
-  }
-  return pool;
+/**
+ * Returns a Promise rather than being `async` because pool creation is
+ * synchronous, but the call signature stays awaitable so callers do not need to
+ * know that — and so the pool could later become genuinely asynchronous without
+ * a breaking change.
+ */
+export function getDbAsync(): Promise<pg.Pool> {
+  pool ??= createPool();
+  return Promise.resolve(pool);
 }
 
 export async function initDb(): Promise<void> {
   if (!pool) {
-    pool = await createPool();
+    pool = createPool();
     // Test the connection on startup
     try {
       await pool.query("SELECT 1");
@@ -75,18 +81,20 @@ export async function closeDb(): Promise<void> {
  * If the function throws, the transaction is rolled back.
  */
 export async function transaction<T>(
-  fn: (client: { query: (text: string, values?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> }) => Promise<T>
+  fn: (client: {
+    query: (text: string, values?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
+  }) => Promise<T>,
 ): Promise<T> {
   const db = await getDbAsync();
   const client = await db.connect();
-  
+
   try {
-    await client.query('BEGIN');
+    await client.query("BEGIN");
     const result = await fn(client);
-    await client.query('COMMIT');
+    await client.query("COMMIT");
     return result;
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();

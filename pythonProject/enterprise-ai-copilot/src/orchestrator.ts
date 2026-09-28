@@ -1,142 +1,197 @@
-import type { CopilotRequest, CopilotResponse, Citation } from "./types.js";
-import { hybridRetrieve } from "./vectordb.js";
-import { executeToolCall, type UserPermissions } from "./tools.js";
-import type { MemoryStore } from "./memory.js";
-import type { TokenPayload } from "./auth.js";
-import { groqChatWithUsage } from "./groq.js";
-import { logRequest } from "../../shared/observability.js";
+/**
+ * Chat orchestration: memory → routing → (tool | RAG) → memory update.
+ *
+ * Retrieval failures are not swallowed. Returning "nothing found" when the
+ * database is unreachable makes an outage look like an empty corpus, which is
+ * the single most misleading thing this service could do; a genuine failure
+ * surfaces as 503 instead.
+ */
 
-// ─── Deps ─────────────────────────────────────────────────────────────────────
+import type { ObservabilityContext } from "../../shared/observability.js";
+import type { TokenPayload } from "./auth.js";
+import type { Embedder } from "./embeddings.js";
+import { HttpError } from "./errors.js";
+import type { MemoryStore } from "./memory.js";
+import { executeToolCall, type UserPermissions } from "./tools.js";
+import { DEFAULT_TOP_K, hybridRetrieve } from "./vectordb.js";
+import type { ChatRequest, ChatResponse, Citation, RetrievedChunk, ToolName } from "./types.js";
+
+/** Returned when retrieval finds nothing, instead of inventing an answer. */
+export const NO_CONTEXT_ANSWER =
+  "I don't have any indexed documents that cover that. Ingest the relevant document and ask again.";
+
+export interface GenerationResult {
+  content: string;
+  tokensIn: number;
+  tokensOut: number;
+  model: string;
+}
 
 export interface OrchestratorDeps {
   memoryStore: MemoryStore;
-  embedFn: (text: string) => Promise<number[]>;
-  llmFn: (prompt: string) => Promise<string>;
-  groqApiKey?: string; // for token tracking
+  embedder: Embedder;
+  /** Injected so the orchestrator can be tested without a live model. */
+  generate(systemPrompt: string, userPrompt: string): Promise<GenerationResult>;
+  systemPrompt: string;
+  topK?: number;
 }
 
-// ─── Tool detection ───────────────────────────────────────────────────────────
+/**
+ * Identities a caller may read documents as: themselves, their role, and the
+ * shared bucket. Ingestion writes these same values into `permissions`.
+ */
+export function principalsFor(token: TokenPayload): string[] {
+  return [token.userId, token.role, "default"];
+}
 
-function detectToolIntent(message: string): {
-  isTool: true;
-  tool: "send_email" | "write_db_record";
-  params: Record<string, unknown>;
-} | { isTool: false } {
+// ── Tool routing ──────────────────────────────────────────────────────────
+
+type ToolIntent = { tool: ToolName; params: Record<string, unknown> } | null;
+
+const EMAIL_IN_TEXT = /\b([^\s@]+@[^\s@]+\.[a-z]{2,})\b/i;
+
+/**
+ * Keyword routing to a tool.
+ *
+ * Deliberately conservative: an email request without a parseable recipient
+ * falls through to RAG rather than failing, and the caller's phrasing is never
+ * treated as a tool call unless an explicit trigger is present.
+ */
+export function detectToolIntent(message: string): ToolIntent {
   const lower = message.toLowerCase();
-  if (lower.includes("send email") || lower.includes("email to") || lower.includes("send a message")) {
-    const toMatch = message.match(/(?:to|email)\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
-    if (!toMatch?.[1]) {
-      return { isTool: false }; // no valid recipient found — fall through to RAG
-    }
-    const subjectMatch = message.match(/(?:about|subject:|re:)\s+([^,.\n]+)/i);
-    const subject = subjectMatch?.[1]?.trim() ?? "Message from AI Copilot";
-    // Build a proper email body from the message intent
-    const body = `Dear recipient,\n\n${message}\n\nThis message was sent via the AI Copilot platform.\n\nBest regards,\nAI Copilot`;
+
+  const wantsEmail =
+    lower.includes("send email") || lower.includes("email to") || lower.includes("send an email");
+  if (wantsEmail) {
+    const recipient = message.match(EMAIL_IN_TEXT)?.[1];
+    if (!recipient) return null;
+
+    const subject = message.match(/(?:about|subject:|re:)\s+([^,.\n]+)/i)?.[1]?.trim();
     return {
-      isTool: true,
       tool: "send_email",
       params: {
-        to: toMatch[1],
-        subject,
-        body,
+        to: recipient,
+        subject: subject ?? "Message from AI Copilot",
+        body: `${message}\n\n— Sent via the Enterprise AI Copilot`,
       },
     };
   }
-  if (lower.includes("write record") || lower.includes("save to database") || lower.includes("store this")) {
-    return {
-      isTool: true,
-      tool: "write_db_record",
-      params: { content: message, timestamp: new Date().toISOString() },
-    };
+
+  const wantsRecord =
+    lower.includes("write record") ||
+    lower.includes("save to database") ||
+    lower.includes("store this");
+  if (wantsRecord) {
+    return { tool: "write_db_record", params: { content: message } };
   }
-  return { isTool: false };
+
+  return null;
 }
 
-// ─── Orchestrator ─────────────────────────────────────────────────────────────
+// ── Prompt assembly ───────────────────────────────────────────────────────
 
-export async function handleRequest(
-  req: CopilotRequest,
+function buildPrompt(message: string, chunks: RetrievedChunk[], memoryContext: string): string {
+  const context = chunks
+    .map((chunk, index) => `[${index + 1}] (${chunk.documentName}) ${chunk.text}`)
+    .join("\n\n");
+
+  return [
+    memoryContext ? `Context about this user:\n${memoryContext}` : "",
+    `Numbered document excerpts:\n${context}`,
+    `Question: ${message}`,
+    "Answer using only the excerpts above and cite them by their numbers.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+// ── Orchestration ─────────────────────────────────────────────────────────
+
+export async function handleChat(
+  request: ChatRequest,
   deps: OrchestratorDeps,
-  tokenPayload: TokenPayload
-): Promise<CopilotResponse> {
-  const { memoryStore, embedFn, llmFn } = deps;
-
-  // Per-request permissions derived from the validated token
-  const userPermissions: UserPermissions = {
-    userId: tokenPayload.userId,
-    allowedTools: tokenPayload.allowedTools as ("send_email" | "write_db_record")[],
+  token: TokenPayload,
+  observability?: ObservabilityContext,
+): Promise<ChatResponse> {
+  const permissions: UserPermissions = {
+    userId: token.userId,
+    allowedTools: token.allowedTools,
   };
 
-  // 1. Load user memory
-  const memory = await memoryStore.getMemory(tokenPayload.userId);
+  const memory = await deps.memoryStore.getMemory(token.userId);
   const memoryContext = memory
-    ? `User role: ${memory.role}\nRecent interactions: ${memory.recentInteractions.slice(-5).join("; ")}`
+    ? `Role: ${memory.role}. Recent questions: ${memory.recentInteractions.slice(-5).join("; ")}`
     : "";
 
-  let response: CopilotResponse;
+  const response = await route(request, deps, token, permissions, memoryContext, observability);
 
-  // 2. Route: tool or RAG
-  const intent = detectToolIntent(req.message);
-
-  if (intent.isTool) {
-    // 3. Tool path — use per-request userId from token
-    const toolResult = await executeToolCall(
-      { tool: intent.tool, params: intent.params, userId: tokenPayload.userId },
-      userPermissions
-    );
-    response = { answer: toolResult.message, toolResult };
-  } else {
-    // 4. RAG path — query pgvector with hybrid search
-    let retrieved: import("./types.js").Chunk[] = [];
-    try {
-      retrieved = await hybridRetrieve(req.message, tokenPayload.userId, embedFn);
-    } catch (e) {
-      console.warn("[orchestrator] hybridRetrieve failed (DB unavailable?), returning empty:", e);
-    }
-
-    if (retrieved.length === 0) {
-      response = { answer: "No relevant content was found for your query." };
-    } else {
-      const context = retrieved.map((c) => c.text).join("\n\n");
-      const prompt = [
-        memoryContext ? `Context about user:\n${memoryContext}` : "",
-        `Relevant documents:\n${context}`,
-        `User question: ${req.message}`,
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-
-      let answer: string;
-      if (deps.groqApiKey) {
-        const result = await groqChatWithUsage(
-          "You are a helpful enterprise AI assistant. Answer questions based on the provided document context. Be concise and accurate.",
-          prompt,
-          deps.groqApiKey
-        );
-        answer = result.content;
-        logRequest({
-          project: "enterprise-ai-copilot",
-          endpoint: "/chat/rag",
-          userId: tokenPayload.userId,
-          latencyMs: 0,
-          tokensIn: result.tokensIn,
-          tokensOut: result.tokensOut,
-          model: result.model,
-          status: "success",
-        }).catch(() => {});
-      } else {
-        answer = await llmFn(prompt);
-      }
-      const citations: Citation[] = retrieved.map((c) => ({
-        documentName: c.documentName,
-        chunkId: c.id,
-      }));
-      response = { answer, citations };
-    }
-  }
-
-  // 5. Update memory after each turn (using token userId, not req.userId)
-  await memoryStore.appendInteraction(tokenPayload.userId, req.message);
+  // Record the turn after answering, so a generation failure is not remembered
+  // as though it had been handled.
+  await deps.memoryStore.appendInteraction(token.userId, request.message, token.role);
 
   return response;
+}
+
+async function route(
+  request: ChatRequest,
+  deps: OrchestratorDeps,
+  token: TokenPayload,
+  permissions: UserPermissions,
+  memoryContext: string,
+  observability?: ObservabilityContext,
+): Promise<ChatResponse> {
+  const intent = detectToolIntent(request.message);
+
+  if (intent) {
+    const toolResult = await executeToolCall(
+      { tool: intent.tool, params: intent.params, userId: token.userId },
+      permissions,
+    );
+    return { answer: toolResult.message, citations: [], toolResult };
+  }
+
+  let chunks: RetrievedChunk[];
+  try {
+    chunks = await hybridRetrieve(
+      request.message,
+      principalsFor(token),
+      deps.embedder,
+      deps.topK ?? DEFAULT_TOP_K,
+    );
+  } catch (error) {
+    throw new HttpError(
+      503,
+      "retrieval_unavailable",
+      `Document retrieval failed: ${(error as Error).message}`,
+    );
+  }
+
+  if (chunks.length === 0) {
+    return { answer: NO_CONTEXT_ANSWER, citations: [], contexts: [] };
+  }
+
+  const generation = await deps.generate(
+    deps.systemPrompt,
+    buildPrompt(request.message, chunks, memoryContext),
+  );
+
+  // Usage is reported to the wrapping observability span rather than logged
+  // separately, so request_logs holds exactly one row per request.
+  observability?.setUsage({
+    tokensIn: generation.tokensIn,
+    tokensOut: generation.tokensOut,
+    model: generation.model,
+  });
+
+  const citations: Citation[] = chunks.map((chunk) => ({
+    documentName: chunk.documentName,
+    chunkId: chunk.id,
+    chunkIndex: chunk.chunkIndex,
+  }));
+
+  return {
+    answer: generation.content,
+    citations,
+    contexts: chunks.map((chunk) => chunk.text),
+  };
 }

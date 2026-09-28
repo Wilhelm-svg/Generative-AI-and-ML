@@ -1,42 +1,79 @@
-import { describe, it, expect } from "vitest";
-import { executeToolCall } from "./tools.js";
-import type { UserPermissions } from "./tools.js";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { executeToolCall, type UserPermissions } from "./tools.js";
 
-const perms: UserPermissions = { userId: "u1", allowedTools: ["send_email", "write_db_record"] };
+const fullAccess: UserPermissions = {
+  userId: "alice",
+  allowedTools: ["send_email", "write_db_record"],
+};
 
-describe("executeToolCall", () => {
-  it("send_email returns a result for permitted user (success depends on RESEND_API_KEY)", async () => {
-    const result = await executeToolCall({ tool: "send_email", params: { to: "test@example.com", subject: "Test", body: "Hello" }, userId: "u1" }, perms);
-    // Either succeeds (key set) or fails with a clear message (key not set) — both are valid
-    expect(result.message.length).toBeGreaterThan(0);
-    if (!process.env.RESEND_API_KEY) {
-      expect(result.success).toBe(false);
-      expect(result.message).toMatch(/RESEND_API_KEY/i);
-    }
-  });
+let workDir: string;
 
-  it("write_db_record succeeds for permitted user", async () => {
-    const result = await executeToolCall({ tool: "write_db_record", params: { content: "test record" }, userId: "u1" }, perms);
-    expect(result.success).toBe(true);
-    expect(result.message).toMatch(/db\.json|postgresql/i);
-  });
+beforeEach(async () => {
+  // Each test writes into a fresh temp directory so the suite never leaves
+  // records behind in the repository.
+  workDir = await mkdtemp(path.join(tmpdir(), "copilot-tools-"));
+  process.env.COPILOT_RECORD_FILE = path.join(workDir, "records.json");
+  delete process.env.DATABASE_URL;
+});
 
-  it("rejects when user has no permission for tool", async () => {
-    const restrictedPerms: UserPermissions = { userId: "u1", allowedTools: [] };
-    const result = await executeToolCall({ tool: "send_email", params: {}, userId: "u1" }, restrictedPerms);
+afterAll(async () => {
+  if (workDir) await rm(workDir, { recursive: true, force: true });
+});
+
+describe("executeToolCall authorisation", () => {
+  it("denies a tool the caller's role does not grant", async () => {
+    const readonly: UserPermissions = { userId: "alice", allowedTools: [] };
+    const result = await executeToolCall(
+      { tool: "write_db_record", params: { content: "x" }, userId: "alice" },
+      readonly,
+    );
+
     expect(result.success).toBe(false);
-    expect(result.message).toMatch(/permission/i);
+    expect(result.message).toMatch(/permission denied/i);
   });
 
-  it("rejects when userId mismatches permissions", async () => {
-    const result = await executeToolCall({ tool: "send_email", params: {}, userId: "other" }, perms);
+  it("denies a call whose userId does not match the authenticated subject", async () => {
+    // Guards against a request body naming another user than the token does.
+    const result = await executeToolCall(
+      { tool: "write_db_record", params: { content: "x" }, userId: "mallory" },
+      fullAccess,
+    );
+
     expect(result.success).toBe(false);
+    expect(result.message).toMatch(/does not belong to the authenticated user/i);
+  });
+});
+
+describe("tool behaviour", () => {
+  it("write_db_record appends to the configured JSON store", async () => {
+    const first = await executeToolCall(
+      { tool: "write_db_record", params: { content: "first" }, userId: "alice" },
+      fullAccess,
+    );
+    const second = await executeToolCall(
+      { tool: "write_db_record", params: { content: "second" }, userId: "alice" },
+      fullAccess,
+    );
+
+    expect(first.success).toBe(true);
+    expect(second.success).toBe(true);
+
+    const stored = JSON.parse(await readFile(process.env.COPILOT_RECORD_FILE as string, "utf-8"));
+    expect(stored).toHaveLength(2);
+    expect(stored[0]).toMatchObject({ content: "first", userId: "alice" });
+    expect(stored[1]).toMatchObject({ content: "second", userId: "alice" });
   });
 
-  it("always returns a non-empty message (Property 10)", async () => {
-    const r1 = await executeToolCall({ tool: "write_db_record", params: { data: "x" }, userId: "u1" }, perms);
-    const r2 = await executeToolCall({ tool: "send_email", params: {}, userId: "u1" }, { userId: "u1", allowedTools: [] });
-    expect(r1.message.length).toBeGreaterThan(0);
-    expect(r2.message.length).toBeGreaterThan(0);
+  it("send_email validates the recipient before calling the provider", async () => {
+    const result = await executeToolCall(
+      { tool: "send_email", params: { to: "not-an-address", body: "hi" }, userId: "alice" },
+      fullAccess,
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.message).toMatch(/invalid recipient/i);
   });
 });

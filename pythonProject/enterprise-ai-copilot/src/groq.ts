@@ -1,106 +1,123 @@
 /**
- * Groq LLM client — uses llama-3.3-70b-versatile (free tier)
- * OpenAI-compatible API — returns content + token usage for observability
+ * Groq chat-completions client.
+ *
+ * Every call is wrapped in the shared retry and circuit-breaker helpers:
+ * transient failures (429 / 5xx / network) are retried with exponential
+ * backoff and jitter, and five consecutive failures open the breaker so that a
+ * Groq outage fails fast instead of queueing doomed requests behind timeouts.
+ * Permanent failures such as 401 are surfaced immediately without retrying.
  */
 
-const GROQ_BASE = "https://api.groq.com/openai/v1";
-const MODEL = "llama-3.3-70b-versatile";
+import { circuitBreaker, withRetry } from "../../shared/llmops.js";
 
-export interface GroqChatResult {
-  content: string;
+const GROQ_BASE_URL = process.env.GROQ_BASE_URL ?? "https://api.groq.com/openai/v1";
+export const DEFAULT_MODEL = "llama-3.3-70b-versatile";
+
+const REQUEST_TIMEOUT_MS = 30_000;
+const CIRCUIT_NAME = "groq-chat";
+
+export class GroqApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "GroqApiError";
+  }
+}
+
+export interface ChatUsage {
   tokensIn: number;
   tokensOut: number;
   model: string;
 }
 
-export async function groqChatWithUsage(
+export interface ChatResult extends ChatUsage {
+  content: string;
+}
+
+export interface ChatOptions {
+  model?: string;
+  temperature?: number;
+  maxTokens?: number;
+}
+
+interface ChatCompletionResponse {
+  choices?: { message?: { content?: string } }[];
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  model?: string;
+}
+
+/** Retry transient upstream problems only. */
+function isRetryable(error: unknown): boolean {
+  if (error instanceof GroqApiError) {
+    return error.status === 429 || error.status >= 500;
+  }
+  // Network errors, aborts and timeouts have no status and are worth retrying.
+  return true;
+}
+
+async function postChatCompletion(
   systemPrompt: string,
   userMessage: string,
-  apiKey: string
-): Promise<GroqChatResult> {
-  const res = await fetch(`${GROQ_BASE}/chat/completions`, {
+  apiKey: string,
+  options: ChatOptions,
+): Promise<ChatResult> {
+  const model = options.model ?? DEFAULT_MODEL;
+
+  const response = await fetch(`${GROQ_BASE_URL}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`,
+      Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
-      model: MODEL,
+      model,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userMessage },
       ],
-      temperature: 0.3,
-      max_tokens: 1024,
+      temperature: options.temperature ?? 0.3,
+      max_tokens: options.maxTokens ?? 1024,
     }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Groq API error ${res.status}: ${err}`);
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new GroqApiError(
+      response.status,
+      `Groq API error ${response.status}: ${detail.slice(0, 300)}`,
+    );
   }
 
-  const data = await res.json() as {
-    choices: { message: { content: string } }[];
-    usage?: { prompt_tokens: number; completion_tokens: number };
-    model: string;
-  };
+  const payload = (await response.json()) as ChatCompletionResponse;
+  const content = payload.choices?.[0]?.message?.content;
+  if (typeof content !== "string") {
+    throw new GroqApiError(502, "Groq API returned a response with no message content");
+  }
 
   return {
-    content: data.choices[0].message.content.trim(),
-    tokensIn: data.usage?.prompt_tokens ?? 0,
-    tokensOut: data.usage?.completion_tokens ?? 0,
-    model: data.model ?? MODEL,
+    content: content.trim(),
+    tokensIn: payload.usage?.prompt_tokens ?? 0,
+    tokensOut: payload.usage?.completion_tokens ?? 0,
+    model: payload.model ?? model,
   };
 }
 
-/** Convenience wrapper — returns just the string (backward compat) */
+/** Chat completion with token usage, retries and circuit breaking. */
 export async function groqChat(
   systemPrompt: string,
   userMessage: string,
-  apiKey: string
-): Promise<string> {
-  const result = await groqChatWithUsage(systemPrompt, userMessage, apiKey);
-  return result.content;
-}
+  apiKey: string,
+  options: ChatOptions = {},
+): Promise<ChatResult> {
+  if (!apiKey) throw new GroqApiError(401, "GROQ_API_KEY is not configured");
 
-/**
- * Real embedding using Groq nomic-embed-text-v1_5 (768-dim)
- * Falls back to deterministic hash embedding if API unavailable
- */
-export async function groqEmbed(text: string, apiKey: string): Promise<number[]> {
-  if (!apiKey) return hashEmbed(text, 768);
-
-  try {
-    const res = await fetch(`${GROQ_BASE}/embeddings`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: "nomic-embed-text-v1_5",
-        input: text,
-      }),
-    });
-
-    if (res.ok) {
-      const data = await res.json() as { data: { embedding: number[] }[] };
-      return data.data[0].embedding;
-    }
-  } catch {
-    // fall through to hash embed
-  }
-
-  return hashEmbed(text, 768);
-}
-
-/** Deterministic fallback embedding when API embeddings unavailable */
-function hashEmbed(text: string, dims: number): number[] {
-  const vec = new Array(dims).fill(0);
-  for (let i = 0; i < text.length; i++) {
-    vec[i % dims] += text.charCodeAt(i) / 255;
-  }
-  const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0)) || 1;
-  return vec.map(v => v / norm);
+  return circuitBreaker(CIRCUIT_NAME, () =>
+    withRetry(() => postChatCompletion(systemPrompt, userMessage, apiKey, options), {
+      label: "groq-chat",
+      shouldRetry: isRetryable,
+    }),
+  );
 }
