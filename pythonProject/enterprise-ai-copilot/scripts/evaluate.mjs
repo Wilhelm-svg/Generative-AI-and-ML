@@ -22,24 +22,48 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
 import path from "node:path";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:4002";
-const REPORT_PATH = process.env.EVAL_REPORT ?? "/tmp/eval-report.md";
+
+/**
+ * `os.tmpdir()`, not a hardcoded `/tmp`.
+ *
+ * A literal "/tmp/eval-report.md" resolves to `C:\tmp\` on Windows, which does
+ * not exist — so the harness printed a full set of metrics and then died with
+ * ENOENT and a non-zero exit. It looked like an evaluation failure on a run that
+ * had actually passed.
+ */
+const REPORT_PATH = process.env.EVAL_REPORT ?? path.join(os.tmpdir(), "copilot-eval-report.md");
+
 const TOP_K = 5;
 
-// Always leave a readable artefact, including on failure: a harness that dies
-// silently is worse than no harness.
-process.on("uncaughtException", (error) => {
-  writeFileSync(REPORT_PATH, `EVALUATION FAILED\n\n${String(error?.stack ?? error)}\n`, "utf-8");
+/**
+ * Always leave a readable artefact, including on failure: a harness that dies
+ * silently is worse than no harness.
+ *
+ * The write is itself guarded. An unwritable report path is a reason to print
+ * the error, never a reason to throw a second one from inside the handler that
+ * exists to report the first.
+ */
+const writeReport = (contents) => {
+  try {
+    writeFileSync(REPORT_PATH, contents, "utf-8");
+    return true;
+  } catch (error) {
+    console.error(`[eval] could not write ${REPORT_PATH}: ${error.message}`);
+    return false;
+  }
+};
+
+const crash = (error) => {
+  writeReport(`EVALUATION FAILED\n\n${String(error?.stack ?? error)}\n`);
   console.error(error);
   process.exit(1);
-});
-process.on("unhandledRejection", (error) => {
-  writeFileSync(REPORT_PATH, `EVALUATION FAILED\n\n${String(error?.stack ?? error)}\n`, "utf-8");
-  console.error(error);
-  process.exit(1);
-});
+};
+process.on("uncaughtException", crash);
+process.on("unhandledRejection", crash);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(
   readFileSync(path.join(here, "..", "tests", "fixtures", "eval-set.json"), "utf-8"),
@@ -103,6 +127,18 @@ const request = async (method, endpoint, body, token) => {
 const userId = `eval-${Date.now()}`;
 const { token } = await request("POST", "/token", { userId, role: "admin" });
 
+/**
+ * Baseline spend and index size, read before anything is ingested.
+ *
+ * `/status` reports the project's all-time totals, so quoting them directly makes
+ * "cost for the run" grow every time the harness is run against the same
+ * database — it was reported as $0.0101, then $0.0137, then $0.0173 for three
+ * identical runs. The run's own cost is the delta.
+ */
+const baseline = await request("GET", "/status", undefined, token);
+const costBefore = Number(baseline.observability?.total_cost_usd ?? 0);
+const chunksBefore = Number(baseline.corpus?.chunks ?? 0);
+
 for (const document of fixture.documents) {
   await request("POST", "/ingest", { ...document, chunkStrategy: "paragraph" }, token);
 }
@@ -150,7 +186,11 @@ emit("");
 emit(`# RAG evaluation — ${new Date().toISOString()}`);
 emit("");
 emit(`Model: \`${status.model}\`   Embeddings: \`${status.embeddingProvider}\` (${status.embeddingDimensions}d)`);
-emit(`Corpus: ${fixture.documents.length} documents, ${status.corpus.chunks} chunks indexed`);
+emit(
+  `Corpus: ${fixture.documents.length} documents ingested this run ` +
+    `(${Number(status.corpus.chunks) - chunksBefore} chunks), ` +
+    `${status.corpus.chunks} chunks in the index`,
+);
 emit(`Queries: ${answerable.length} answerable, ${unanswerable.length} unanswerable`);
 emit("");
 emit("| Metric | Score |");
@@ -161,8 +201,11 @@ emit(`| Correct refusal rate | ${pct(refusalRate)} (${unanswerable.filter((r) =>
 emit(`| Groundedness (LLM judge) | ${evaluation.evaluation.avg_groundedness ?? "n/a"} |`);
 emit(`| Answer relevance (LLM judge) | ${evaluation.evaluation.avg_answer_relevance ?? "n/a"} |`);
 emit(`| Hallucination rate | ${evaluation.evaluation.hallucination_rate_pct ?? "n/a"}% |`);
-emit(`| p95 latency | ${status.observability.p95_latency_ms} ms |`);
-emit(`| Total cost | $${status.observability.total_cost_usd} |`);
+emit(`| p95 latency (service, all time) | ${status.observability.p95_latency_ms} ms |`);
+emit(
+  `| Cost for this run | $${(Number(status.observability.total_cost_usd) - costBefore).toFixed(6)} |`,
+);
+emit(`| Cost for the project, all time | $${status.observability.total_cost_usd} |`);
 emit("");
 
 const misses = answerable.filter((r) => r.recall < 1);
@@ -183,7 +226,7 @@ if (wrongAnswers.length > 0) {
   emit("");
 }
 
-writeFileSync(REPORT_PATH, report.join("\n") + "\n", "utf-8");
+if (writeReport(report.join("\n") + "\n")) console.log(`Report written to ${REPORT_PATH}`);
 
 // Non-zero exit on a clear quality regression makes this usable as a gate.
 const failed = recall < 0.8 || refusalRate < 1;

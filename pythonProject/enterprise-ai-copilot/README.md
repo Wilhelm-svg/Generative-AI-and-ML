@@ -343,17 +343,26 @@ answerable, 10 unanswerable):
 | Recall@5 | 1.000 |
 | Precision@5 | 1.000 |
 | Correct refusal rate | 100.0% (10/10) |
-| Groundedness (LLM judge) | 0.711 |
-| Answer relevance (LLM judge) | 0.782 |
+| Groundedness (LLM judge) | 0.716 |
+| Answer relevance (LLM judge) | 0.799 |
 | Hallucination rate | 0.0% |
 | p95 latency | 1506 ms |
-| Cost for the full run | $0.010098 |
+| Cost for the full run | $0.003563 |
 
 **Note the groundedness figure.** An earlier version of this fixture had 3
 documents and 12 queries and scored 0.889. Tripling the corpus and the query set
-dropped it to 0.711 — the smaller fixture was flattering, not the system
+dropped it to ~0.72 — the smaller fixture was flattering, not the system
 improving or regressing. That is the whole argument for the larger fixture, and it
 is why the number is reported as it came out rather than as the better one.
+Repeated runs land between 0.716 and 0.719, which is the judge's own variance;
+retrieval and refusal are identical every time.
+
+**Note also how the cost figure is derived.** It is the *delta* in the project's
+recorded spend across the run, not `/status`'s all-time total. Reading the total
+directly made "cost for the run" grow every time the harness was pointed at the
+same database — three identical runs reported $0.0101, $0.0137 and $0.0173. The
+same applies to the chunk count, which the report now splits into "ingested this
+run" and "in the index".
 Retrieval metrics held at 1.000 and refusal held at 100% across 10 unanswerable
 queries, so the softer score is about how much of each answer the judge considers
 fully supported, not about fetching the wrong documents.

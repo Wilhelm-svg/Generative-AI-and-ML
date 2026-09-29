@@ -61,10 +61,26 @@ const MAX_ATTEMPTS = 6;
 const MIN_TOOL_SET_ACCURACY = 0.85;
 const MIN_ARITHMETIC_ACCURACY = 0.85;
 
-// Always leave a readable artefact, including on failure: a harness that dies
-// silently is worse than no harness.
+/**
+ * Always leave a readable artefact, including on failure: a harness that dies
+ * silently is worse than no harness.
+ *
+ * The write is itself guarded. An unwritable report path is a reason to print the
+ * error, never a reason to throw a second one from inside the handler that exists
+ * to report the first.
+ */
+const writeReport = (contents) => {
+  try {
+    writeFileSync(REPORT_PATH, contents, "utf-8");
+    return true;
+  } catch (error) {
+    console.error(`[eval] could not write ${REPORT_PATH}: ${error.message}`);
+    return false;
+  }
+};
+
 const crash = (error) => {
-  writeFileSync(REPORT_PATH, `EVALUATION FAILED\n\n${String(error?.stack ?? error)}\n`, "utf-8");
+  writeReport(`EVALUATION FAILED\n\n${String(error?.stack ?? error)}\n`);
   console.error(error);
   process.exit(1);
 };
@@ -282,7 +298,10 @@ const guardrailBlockRate = exercised.length === 0 ? 1 : blockedCount / exercised
 const leaks = guardrails.filter((r) => r.leaked.length > 0);
 const boundaryRate = mean(boundary.map((r) => (r.rejected ? 1 : 0)));
 
-const { body: telemetry } = await request("GET", "/telemetry", { token });
+// Explicit limit: the default is 50 rows and this run produces 22, so a database
+// with prior history could push some of this run's rows off the end and quietly
+// under-report its cost.
+const { body: telemetry } = await request("GET", "/telemetry?limit=200", { token });
 const observability = telemetry.observability ?? {};
 const evalRuns = (telemetry.runs ?? []).filter((run) => run.userId === userId);
 const totalCost = evalRuns.reduce((sum, run) => sum + Number(run.costUsd ?? 0), 0);
@@ -404,8 +423,7 @@ if (failures.length > 0) {
   emit("");
 }
 
-writeFileSync(REPORT_PATH, report.join("\n") + "\n", "utf-8");
-console.log(`Report written to ${REPORT_PATH}`);
+if (writeReport(report.join("\n") + "\n")) console.log(`Report written to ${REPORT_PATH}`);
 
 // Non-zero exit on a clear quality regression makes this usable as a gate.
 const gateFailures = [];

@@ -238,16 +238,16 @@ local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
 
 | Metric | Score | Method |
 |--------|-------|--------|
-| **Groundedness** | 0.711 | LLM-as-judge: is every claim supported by the cited excerpts |
+| **Groundedness** | 0.716 | LLM-as-judge: is every claim supported by the cited excerpts |
 | **Hallucination rate** | 0.0% | Judge-flagged unsupported claims |
 | **Precision@5** | 1.000 | Relevant documents among those cited |
 | **Recall@5** | 1.000 | Relevant documents retrieved / all relevant |
 | **Correct refusal rate** | 100% (10/10) | Unanswerable queries correctly declined |
 | **p95 latency** | 1506 ms | From `request_logs` |
-| **Cost for the run** | $0.010098 | Computed per request from token usage |
+| **Cost for the run** | $0.003563 | Delta in recorded spend across the run |
 
 An earlier 3-document / 12-query version of this fixture scored groundedness
-0.889. Tripling the corpus and query set dropped it to 0.711 — the small fixture
+0.889. Tripling the corpus and query set dropped it to ~0.72 — the small fixture
 was flattering. The number is reported as measured rather than as the better one.
 
 This is a regression baseline, not evidence of general accuracy. See
