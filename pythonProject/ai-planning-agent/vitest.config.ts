@@ -8,6 +8,30 @@ export default defineConfig({
       // The service refuses to start without a signing secret, so the suite
       // supplies a fixed test key rather than exercising a bypass mode.
       JWT_SECRET: "test-secret-do-not-use-outside-tests",
+      /**
+       * Pin the Prompt Guard classifier off.
+       *
+       * It enables itself whenever GROQ_API_KEY is present — correct for a
+       * running service, a trap for a test suite, because CI exports that key as
+       * a secret. Without this line every `securityCheck` in the suite would make
+       * a live HTTP call: slow, non-deterministic, billable, and behaving
+       * differently in CI than locally, which is the fastest way to make a test
+       * suite untrustworthy. The layer's logic is covered by injecting a scorer;
+       * its real accuracy is measured by `npm run injection-eval` in shared/.
+       */
+      PROMPT_GUARD_ENABLED: "false",
+      /**
+       * Pin the search provider to its keyless default for the same reason.
+       *
+       * `search.ts` picks Tavily whenever TAVILY_API_KEY is truthy, and CI
+       * exports it as a secret. The test named "falls back to DuckDuckGo with no
+       * key" asserts the keyless path, so in CI it would have depended on test
+       * ordering: the suite clears the variable in `afterEach`, so whether that
+       * test saw a key at all depended on whether a Tavily test happened to run
+       * before it. An empty value is falsy, which makes the keyless path the
+       * deterministic default everywhere.
+       */
+      TAVILY_API_KEY: "",
     },
     coverage: {
       provider: "v8",

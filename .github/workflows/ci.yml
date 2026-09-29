@@ -8,6 +8,18 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main]
+  # Manual trigger for the evaluation job, which costs real model calls and so
+  # does not belong on every push.
+  workflow_dispatch:
+
+# A second push to the same branch makes the first run's result irrelevant, so
+# cancel it rather than paying for both and waiting on the stale one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 defaults:
   run:
@@ -36,23 +48,35 @@ jobs:
       - run: npm test
         working-directory: pythonProject/shared
 
-  # ── TypeScript services ──────────────────────────────────────────────────
+  # ── Reviewed services ────────────────────────────────────────────────────
+  # The copilot and the planning agent are held to the full gate: lint, format,
+  # type-check of source *and* tests, build, and enforced coverage thresholds.
+  # They are a separate job from the remaining services so that their status is
+  # legible on its own rather than being averaged with code that has not yet had
+  # the same treatment.
+  #
+  # No provider API keys are supplied here. The unit suites are designed to run
+  # offline and their vitest configs pin the classifier and search provider to
+  # their keyless paths; handing them a real key would make CI take a different
+  # code path from a developer's machine.
   test-node:
-    name: Test ${{ matrix.project }}
+    name: Gate ${{ matrix.project }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         project:
-          - ai-decision-system
-          - ai-planning-agent
-          - ai-automation-system
           - enterprise-ai-copilot
+          - ai-planning-agent
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            pythonProject/shared/package-lock.json
+            pythonProject/${{ matrix.project }}/package-lock.json
 
       # Services compile against the sibling shared/ library, so its
       # dependencies must be resolvable from shared/ itself.
@@ -65,32 +89,60 @@ jobs:
         working-directory: pythonProject/${{ matrix.project }}
 
       - name: Lint
-        run: npm run lint --if-present
+        run: npm run lint
         working-directory: pythonProject/${{ matrix.project }}
 
       - name: Format check
-        run: npm run format:check --if-present
+        run: npm run format:check
         working-directory: pythonProject/${{ matrix.project }}
 
       - name: Type check (source and tests)
-        run: npm run typecheck --if-present
+        run: npm run typecheck
         working-directory: pythonProject/${{ matrix.project }}
 
+      - name: Build
+        run: npm run build
+        working-directory: pythonProject/${{ matrix.project }}
+
+      # Enforces the coverage thresholds. A threshold that is never checked in CI
+      # is a comment, not a gate. `coverage` runs the full suite, so there is no
+      # separate `npm test` step — it would run the same tests twice.
+      - name: Test and coverage thresholds
+        run: npm run coverage
+        working-directory: pythonProject/${{ matrix.project }}
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+        working-directory: pythonProject/${{ matrix.project }}
+
+  # ── Remaining services ───────────────────────────────────────────────────
+  # These have not yet been through the review the two services above received,
+  # so they run their own tests without the full gate. They are deliberately a
+  # separate job rather than removed: a failure here should be visible, but it
+  # should not make the reviewed services' status unreadable.
+  test-node-pending-review:
+    name: Test ${{ matrix.project }} (pending review)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - ai-decision-system
+          - ai-automation-system
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install shared library dependencies
+        run: npm ci --ignore-scripts
+        working-directory: pythonProject/shared
+      - name: Install dependencies
+        run: npm ci
+        working-directory: pythonProject/${{ matrix.project }}
       - name: Test
         run: npm test
         working-directory: pythonProject/${{ matrix.project }}
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
-
-      # Enforces the coverage thresholds for projects that define them. A
-      # threshold that is never checked in CI is a comment, not a gate.
-      - name: Coverage thresholds
-        run: npm run coverage --if-present
-        working-directory: pythonProject/${{ matrix.project }}
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
 
   # ── Integration tests against real Postgres + pgvector ───────────────────
   # These catch the one class of bug unit tests cannot: SQL that does not match
@@ -126,11 +178,14 @@ jobs:
         with:
           node-version: "24"
 
-      # The path is relative to the repository root, where this step runs. It
-      # previously omitted the pythonProject/ prefix, so the job failed here and
-      # the integration tests below never executed.
+      # `defaults.run.working-directory` above puts every `run` step in
+      # pythonProject/, so this path is relative to that — not to the repository
+      # root. It previously carried a pythonProject/ prefix, which resolved to
+      # pythonProject/pythonProject/infra/... The job failed here and the
+      # integration tests below never ran. The `schema` job had it right, which is
+      # exactly how the inconsistency survived review.
       - name: Apply schema
-        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f pythonProject/infra/postgres/init.sql
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f infra/postgres/init.sql
 
       - run: npm ci --ignore-scripts
         working-directory: pythonProject/shared
@@ -222,3 +277,113 @@ jobs:
       # each Dockerfile copies the sibling shared/ library.
       - name: Build image
         run: docker build -f ${{ matrix.project }}/Dockerfile -t ${{ matrix.project }}:ci .
+
+  # ── Image vulnerability scan ──────────────────────────────────────────────
+  # `npm audit` only sees the dependency manifest. It says nothing about the base
+  # image, which is where most of a container's CVEs actually live — and the base
+  # image changes underneath you without any commit to this repository.
+  image-scan:
+    name: Scan ${{ matrix.project }} image
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - enterprise-ai-copilot
+          - ai-planning-agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        run: docker build -f ${{ matrix.project }}/Dockerfile -t ${{ matrix.project }}:scan .
+      - name: Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ matrix.project }}:scan
+          severity: HIGH,CRITICAL
+          # Unfixed findings cannot be actioned from here, so they are reported
+          # rather than treated as a build failure.
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # ── Evaluation harnesses (manual) ─────────────────────────────────────────
+  # These make real model calls against a live stack, so they cost money and
+  # cannot run on every push. They are the measurements the READMEs quote, and
+  # this job is how those numbers are reproduced on demand.
+  evaluate:
+    name: Evaluation harnesses
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ai
+          POSTGRES_PASSWORD: ai_secret
+          POSTGRES_DB: ai_platform
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ai -d ai_platform"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      DATABASE_URL: postgresql://ai:ai_secret@localhost:5432/ai_platform
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci-evaluation-secret
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      ENABLE_DEMO_TOKEN_ENDPOINT: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Apply schema
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f infra/postgres/init.sql
+
+      - run: npm ci --ignore-scripts
+        working-directory: pythonProject/shared
+
+      # Measures the two injection layers against the labelled set and enforces
+      # its own recall and false-positive gates.
+      - name: Injection detection
+        run: npm run injection-eval
+        working-directory: pythonProject/shared
+
+      - run: npm ci
+        working-directory: pythonProject/enterprise-ai-copilot
+      - run: npm run build
+        working-directory: pythonProject/enterprise-ai-copilot
+      - name: Start the copilot
+        run: |
+          node dist/enterprise-ai-copilot/src/index.js &
+          npx --yes wait-on -t 60000 http://localhost:4002/health
+        working-directory: pythonProject/enterprise-ai-copilot
+        env:
+          PORT: "4002"
+      - name: RAG evaluation
+        run: npm run evaluate
+        working-directory: pythonProject/enterprise-ai-copilot
+        env:
+          BASE_URL: http://localhost:4002
+
+      - run: npm ci
+        working-directory: pythonProject/ai-planning-agent
+      - run: npm run build
+        working-directory: pythonProject/ai-planning-agent
+      - name: Start the planning agent
+        run: |
+          node dist/ai-planning-agent/src/index.js &
+          npx --yes wait-on -t 60000 http://localhost:4003/health
+        working-directory: pythonProject/ai-planning-agent
+        env:
+          PORT: "4003"
+      - name: Plan-quality evaluation
+        run: npm run evaluate
+        working-directory: pythonProject/ai-planning-agent
+        env:
+          BASE_URL: http://localhost:4003

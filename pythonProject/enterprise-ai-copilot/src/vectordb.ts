@@ -41,6 +41,83 @@ function toVectorLiteral(embedding: number[]): string {
   return `[${embedding.join(",")}]`;
 }
 
+// ── PDF text extraction ───────────────────────────────────────────────────
+
+/**
+ * Filesystem location of pdf.js's bundled standard font metrics.
+ *
+ * Resolved from the package rather than hardcoded, so it keeps working whether
+ * the dependency is hoisted to a root `node_modules` or nested under this
+ * service's own. pdf.js expects a directory URL with a trailing slash.
+ */
+function standardFontDataUrl(): string {
+  const entry = import.meta.resolve("pdfjs-dist/legacy/build/pdf.mjs");
+  return new URL("../../standard_fonts/", entry).href;
+}
+
+/**
+ * Extract text from a PDF using Mozilla's `pdfjs-dist`.
+ *
+ * This deliberately does not use `pdf-parse`, which is the obvious choice and the
+ * wrong one. `pdf-parse@1.1.4` was last published years ago, vendors a pdf.js
+ * build from 2018 inside its own `lib/` directory, and depends on
+ * `node-ensure@0.0.0` — a package at version zero that has never been updated. A
+ * PDF is an untrusted, attacker-controllable binary being handed to a parser, so
+ * that parser is the single most security-relevant dependency in this service.
+ * Running an unmaintained fork of it, four major versions behind upstream, is not
+ * a trade worth making to save a few lines. `pdfjs-dist` is the same engine, from
+ * the people who write it, still receiving fixes.
+ *
+ * The `legacy` build is the one intended for Node rather than for a browser
+ * bundler. Fonts and images are explicitly not fetched: this only needs the text
+ * layer, and a parser that resolves external resources is a parser that can be
+ * pointed at a URL by the document it is parsing.
+ */
+async function extractPdfText(fileBuffer: Buffer): Promise<string> {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+
+  const document = await pdfjs.getDocument({
+    // A copy, because pdf.js transfers ownership of the buffer it is given and
+    // the caller still needs these bytes for the injection scan afterwards.
+    data: new Uint8Array(fileBuffer),
+    // Resolved from the installed package rather than left unset. Unset, pdf.js
+    // logs "Ensure that the `standardFontDataUrl` API parameter is provided" for
+    // every document that references a standard font — a warning per upload,
+    // which trains operators to ignore this service's logs.
+    standardFontDataUrl: standardFontDataUrl(),
+    // No network, no filesystem beyond the font directory above, no system font
+    // enumeration, and no eval: the input is an untrusted binary.
+    useSystemFonts: false,
+    disableFontFace: true,
+    isEvalSupported: false,
+  }).promise;
+
+  try {
+    const pages: string[] = [];
+    for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+      const page = await document.getPage(pageNumber);
+      const content = await page.getTextContent();
+      // `items` carries positioned runs, not lines. Joining on a space and
+      // letting the chunker re-segment is deliberate: reconstructing layout
+      // from coordinates is guesswork, and guessing wrong splits sentences in
+      // the middle, which is what produces unreadable citations.
+      pages.push(
+        content.items
+          .map((item) => ("str" in item ? item.str : ""))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim(),
+      );
+      page.cleanup();
+    }
+    return pages.filter((page) => page.length > 0).join("\n\n");
+  } finally {
+    // Releases the worker and its buffers. Without this a long-running process
+    // leaks one worker per uploaded document.
+    await document.destroy();
+  }
+}
+
 // ── Ingestion ─────────────────────────────────────────────────────────────
 
 async function extractText(request: IngestRequest): Promise<string> {
@@ -65,10 +142,8 @@ async function extractText(request: IngestRequest): Promise<string> {
       );
     }
 
-    const pdfParse = (await import("pdf-parse")).default;
     try {
-      const parsed = await pdfParse(request.fileBuffer);
-      return parsed.text;
+      return await extractPdfText(request.fileBuffer);
     } catch (error) {
       throw new HttpError(
         422,

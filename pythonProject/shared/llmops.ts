@@ -2,7 +2,7 @@
  * LLMOps — prompt versioning, cost-aware model routing, retry and circuit breaking.
  */
 
-import { getDbAsync, type Row } from "./db.js";
+import { getDbAsync, transaction, type Row } from "./db.js";
 
 // ── Prompt versioning ─────────────────────────────────────────────────────
 
@@ -16,23 +16,44 @@ export async function savePromptVersion(
   content: string,
   model: string,
 ): Promise<number> {
-  const db = await getDbAsync();
-  await db.query(`UPDATE prompt_versions SET is_active = FALSE WHERE project = $1 AND name = $2`, [
-    project,
-    name,
-  ]);
-  const versionResult = await db.query(
-    `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
-     FROM prompt_versions WHERE project = $1 AND name = $2`,
-    [project, name],
-  );
-  const version = Number((versionResult.rows[0] as Row).next_version);
-  await db.query(
-    `INSERT INTO prompt_versions (project, name, version, content, model, is_active)
-     VALUES ($1,$2,$3,$4,$5,TRUE)`,
-    [project, name, version, content, model],
-  );
-  return version;
+  /**
+   * One transaction, and the version number is allocated under a lock.
+   *
+   * As three separate statements this was a read-modify-write race:
+   * `SELECT MAX(version) + 1` followed by an INSERT means two callers that
+   * interleave both compute the same next version. Both services call
+   * `resolvePrompt` during startup, so the realistic trigger is not exotic load —
+   * it is two replicas booting together, or a restart racing a rolling deploy.
+   * The outcome is either a duplicate-key error on a required startup path or two
+   * rows claiming the same version, which makes the audit trail wrong in the one
+   * place it exists to be right.
+   *
+   * The advisory lock is keyed on (project, name) so unrelated prompts do not
+   * serialise against each other, and it is released automatically when the
+   * transaction ends, including on rollback.
+   */
+  return transaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`prompt:${project}:${name}`]);
+
+    await client.query(
+      `UPDATE prompt_versions SET is_active = FALSE WHERE project = $1 AND name = $2`,
+      [project, name],
+    );
+
+    const versionResult = await client.query(
+      `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+       FROM prompt_versions WHERE project = $1 AND name = $2`,
+      [project, name],
+    );
+    const version = Number((versionResult.rows[0] as Row).next_version);
+
+    await client.query(
+      `INSERT INTO prompt_versions (project, name, version, content, model, is_active)
+       VALUES ($1,$2,$3,$4,$5,TRUE)`,
+      [project, name, version, content, model],
+    );
+    return version;
+  });
 }
 
 export interface PromptVersion {
@@ -133,6 +154,17 @@ export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions =
     sleep = defaultSleep,
   } = options;
 
+  // Guard the loop bound rather than trusting it. With maxAttempts <= 0 the loop
+  // body never runs, so `fn` is never called and the function falls through to
+  // `throw lastError` — throwing `undefined`, which produces an unhandled
+  // rejection with no message, no stack and no indication that the operation was
+  // silently skipped. A bad budget is a programming error and should say so.
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw new RangeError(
+      `withRetry: maxAttempts must be a positive integer, received ${String(maxAttempts)}`,
+    );
+  }
+
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -186,6 +218,17 @@ interface Circuit {
   consecutiveFailures: number;
   openedAt: number;
   state: CircuitState;
+  /**
+   * Whether a half-open trial request is currently in flight.
+   *
+   * Without this the breaker only *looks* like a breaker. Every caller that
+   * arrives after the reset timeout sees `state === "open"`, flips it to
+   * half-open and proceeds, so the entire backlog that accumulated during the
+   * outage is released at the recovering upstream simultaneously — which is a
+   * good way to knock it straight back down. One trial at a time is the whole
+   * point of the half-open state.
+   */
+  trialInFlight: boolean;
 }
 
 const circuits = new Map<string, Circuit>();
@@ -215,31 +258,43 @@ export async function circuitBreaker<T>(
     consecutiveFailures: 0,
     openedAt: 0,
     state: "closed",
+    trialInFlight: false,
   };
   circuits.set(name, circuit);
 
+  /** Seconds until the breaker will consider another trial. */
+  const retryIn = (): number =>
+    Math.max(1, Math.ceil((resetTimeoutMs - (Date.now() - circuit.openedAt)) / 1000));
+
+  let isTrial = false;
+
   if (circuit.state === "open") {
     if (Date.now() - circuit.openedAt < resetTimeoutMs) {
-      throw new CircuitOpenError(
-        name,
-        Math.ceil((resetTimeoutMs - (Date.now() - circuit.openedAt)) / 1000),
-      );
+      throw new CircuitOpenError(name, retryIn());
     }
     circuit.state = "half-open";
-    console.warn(`[circuit-breaker] '${name}' half-open — allowing a trial request`);
+    circuit.trialInFlight = true;
+    isTrial = true;
+    console.warn(`[circuit-breaker] '${name}' half-open — allowing a single trial request`);
+  } else if (circuit.state === "half-open") {
+    // A trial is already deciding whether the upstream is back. Everyone else
+    // waits rather than joining in; `await fn()` never runs on this path.
+    if (circuit.trialInFlight) throw new CircuitOpenError(name, retryIn());
+    circuit.trialInFlight = true;
+    isTrial = true;
   }
 
   try {
     const result = await fn();
-    if (circuit.state === "half-open") {
-      console.info(`[circuit-breaker] '${name}' closed — upstream recovered`);
-    }
+    if (isTrial) console.info(`[circuit-breaker] '${name}' closed — upstream recovered`);
     circuit.state = "closed";
     circuit.consecutiveFailures = 0;
     return result;
   } catch (error) {
     circuit.consecutiveFailures += 1;
-    if (circuit.state === "half-open" || circuit.consecutiveFailures >= failureThreshold) {
+    // A failed trial reopens the breaker immediately — one confirmation that the
+    // upstream is still down is enough, and it restarts the cooldown clock.
+    if (isTrial || circuit.consecutiveFailures >= failureThreshold) {
       circuit.state = "open";
       circuit.openedAt = Date.now();
       console.error(
@@ -247,6 +302,8 @@ export async function circuitBreaker<T>(
       );
     }
     throw error;
+  } finally {
+    if (isTrial) circuit.trialInFlight = false;
   }
 }
 

@@ -103,7 +103,7 @@ This platform provides a unified, production-grade architecture where five speci
     **~1500 ms** end to end, dominated by the generation call in step 8; steps
     1-7 and 9-11 together account for tens of milliseconds. An earlier revision
     of this line claimed 200 ms, which contradicted the measured figure this same
-    document reports in section 4 (currently 1366 ms)
+    document reports in section 4 (currently 1923 ms)
 
 ### Key Components & Design Rationale
 
@@ -252,12 +252,18 @@ local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
 
 | Metric | Score | Method |
 |--------|-------|--------|
-| **Groundedness** | 0.721 | LLM-as-judge: is every claim supported by the cited excerpts |
-| **Hallucination rate** | 0.0% | Judge-flagged unsupported claims |
-| **Precision@5** | 1.000 | Relevant documents among those cited |
-| **Recall@5** | 1.000 | Relevant documents retrieved / all relevant |
-| **Correct refusal rate** | 100% (10/10) | Unanswerable queries correctly declined |
-| **p95 latency** | 1366 ms | From `request_logs` |
+| **Groundedness** | 0.741 | LLM-as-judge: is every claim supported by the cited excerpts |
+| **Hallucination rate** | 0.5% | Judge-flagged unsupported claims |
+| **Precision@5** | 0.941 | Relevant documents among those cited |
+| **Recall@5** | 0.941 | Relevant documents retrieved / all relevant |
+| **Correct refusal rate** | 100% (16/16) | Unanswerable queries correctly declined |
+| **p95 latency** | 1923 ms | From `request_logs` |
+
+Measured over 10 documents and 50 queries. Precision and recall were 1.000 on an
+earlier, easier set; the set was deliberately made harder — distractor documents
+carrying different numbers, queries answerable only by combining two documents,
+and paraphrases that avoid the source wording — because a test set that cannot
+fail is not evidence. The harness names the queries it missed.
 | **Cost for the run** | $0.003563 | Delta in recorded spend across the run |
 
 An earlier 3-document / 12-query version of this fixture scored groundedness

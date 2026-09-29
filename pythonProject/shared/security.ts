@@ -224,29 +224,67 @@ export interface RateLimitBackend {
 
 let backend: RateLimitBackend | null = null;
 let backendFailed = false;
+/** In-flight connection attempt, shared by every caller that arrives during it. */
+let connecting: Promise<RateLimitBackend> | null = null;
 
 /** Inject a backend (used by tests, or to share an existing Redis client). */
 export function setRateLimitBackend(next: RateLimitBackend | null): void {
   backend = next;
   backendFailed = false;
+  connecting = null;
 }
 
+/**
+ * Resolve the limiter backend, connecting at most once.
+ *
+ * The previous version checked `if (backend)` and then awaited `connect()`. Every
+ * request that arrived before the first one finished connecting saw a null
+ * backend and started its own client, so a cold start under load opened one
+ * Redis connection per concurrent request and leaked all but the last — the
+ * others were never assigned anywhere and never closed, holding a socket and a
+ * reconnect timer until the process exited. Sharing the in-flight promise makes
+ * the connection happen exactly once per outage cycle.
+ */
 async function getBackend(): Promise<RateLimitBackend> {
   if (backend) return backend;
+  if (connecting) return connecting;
 
-  const url = process.env.REDIS_URL ?? "redis://localhost:6379";
-  // Dynamic import: this module is ESM, so require() is not available here.
-  const { createClient } = await import("redis");
-  const client = createClient({ url });
-  client.on("error", (error: Error) => {
-    console.error(`[security] Redis error: ${error.message}`);
+  connecting = (async () => {
+    const url = process.env.REDIS_URL ?? "redis://localhost:6379";
+    // Dynamic import: this module is ESM, so require() is not available here.
+    const { createClient } = await import("redis");
+    const client = createClient({ url });
+    client.on("error", (error: Error) => {
+      console.error(`[security] Redis error: ${error.message}`);
+    });
+    try {
+      await client.connect();
+    } catch (error) {
+      // Release the socket and reconnect timer the failed client is holding.
+      // Without this, a limiter outage accumulates one dead client per retry.
+      // `destroy` is synchronous in redis v5 and throws if the client was never
+      // connected, which is exactly the case being handled here.
+      try {
+        client.destroy();
+      } catch {
+        // Already torn down; nothing to release.
+      }
+      throw error;
+    }
+
+    const resolved: RateLimitBackend = {
+      eval: (script, keys, args) => client.eval(script, { keys, arguments: args }),
+    };
+    backend = resolved;
+    // Recovered: allow the next outage to be reported rather than swallowed
+    // because an earlier one already set the flag.
+    backendFailed = false;
+    return resolved;
+  })().finally(() => {
+    connecting = null;
   });
-  await client.connect();
 
-  backend = {
-    eval: (script, keys, args) => client.eval(script, { keys, arguments: args }),
-  };
-  return backend;
+  return connecting;
 }
 
 export interface RateLimitDecision {

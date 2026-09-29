@@ -10,6 +10,18 @@ export default defineConfig({
       JWT_SECRET: "test-secret-do-not-use-outside-tests",
       // Keep record-writing tools inside the throwaway test directory.
       COPILOT_RECORD_FILE: "test-output/records.json",
+      /**
+       * Pin the Prompt Guard classifier off.
+       *
+       * It enables itself whenever GROQ_API_KEY is present — correct for a
+       * running service, a trap for a test suite, because CI exports that key as
+       * a secret. Without this line every `securityCheck` in the suite would make
+       * a live HTTP call: slow, non-deterministic, billable, and behaving
+       * differently in CI than locally, which is the fastest way to make a test
+       * suite untrustworthy. The layer's logic is covered by injecting a scorer;
+       * its real accuracy is measured by `npm run injection-eval` in shared/.
+       */
+      PROMPT_GUARD_ENABLED: "false",
     },
     coverage: {
       provider: "v8",

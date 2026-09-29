@@ -17,29 +17,54 @@ actions safe to execute, and to make a failed run explain itself.
 
 ## Architecture
 
+```mermaid
+flowchart TD
+    C[Client] -->|POST /run task, complexity| G{Security gate}
+    G -->|rate limit → RBAC 'execute' → regex scan → Prompt Guard| RT
+    G -.->|429 / 403 / 400 unsafe_input| E[error, code, requestId]
+
+    RT[Cost-aware model routing<br/>low / medium / high → a priced model] --> PL
+
+    PL[LLMPlanner<br/>Groq, response_format: json_object] --> VA{validatePlan}
+    VA -.->|unknown tool, missing param,<br/>non-object step, too many steps| BAD[502 invalid_plan<br/>nothing executes]
+    VA -->|Step array| EX
+
+    EX[ToolExecutor<br/>sequential, in order] --> SUB[Substitute previous-result token<br/>into string params only]
+    SUB --> TOOL{Tool}
+    TOOL -->|calculator| CA[Character-allowlisted evaluator<br/>no letters → no identifiers<br/>exponent count capped]
+    TOOL -->|search| SE[Tavily, or DuckDuckGo with no key]
+    TOOL -->|http-api| HT[SSRF-guarded request<br/>pinned DNS lookup]
+
+    CA --> RES{Step result}
+    SE --> RES
+    HT --> RES
+    RES -->|ok, more steps| SUB
+    RES -->|failure| STOP[Run stops<br/>reports failedStep index]
+    RES -->|ok, done| OK[AgentResult<br/>success, summary, plannedSteps, logs]
+
+    OK --> DB[(agent_runs)]
+    STOP --> DB
+    OK --> RL[(request_logs<br/>joined on request_id)]
 ```
-POST /run { task, complexity }
-  │
-  ├─ JWT auth → RBAC (execute) → rate limit → prompt-injection scan
-  ├─ cost-aware model routing (low / medium / high → a priced model)
-  │
-  ├─ LLMPlanner ── Groq, response_format: json_object ──► validated Step[]
-  │                                                        (unknown tool, missing
-  │                                                         param → 502, no run)
-  └─ for each step, in order:
-       ToolExecutor — {{previous}} substitution, 3 attempts, circuit breaker
-         ├─ calculator → character-allowlisted evaluator
-         ├─ search     → Tavily, or DuckDuckGo without a key
-         └─ http-api   → SSRF-guarded fetch
-       first failure stops the run and reports its index
-  │
-  ├─ AgentResult { success, summary, plannedSteps, logs }
-  └─ persisted to agent_runs, correlated to request_logs by request_id
-```
+
+Each step is retried up to three times behind a circuit breaker, and the first
+step that exhausts its attempts stops the run and reports its index — a partially
+completed plan is reported as a partial failure rather than summarised as though it
+had worked.
 
 Every response carries an `X-Request-Id`. The same value is written to
 `agent_runs.request_id` and `request_logs.request_id`, so one id resolves a run's
 audit trail, its latency and its token cost.
+
+### Why there is no HTTP framework
+
+The server is `node:http` with an explicit router. That is deliberate. One
+`sendJSON` / `sendError` pair means the `{error, code, requestId}` envelope and the
+`X-Request-Id` header cannot be omitted by any route, and one `authorize(request,
+action)` call means no endpoint can authenticate without also checking a
+permission — the classic middleware ordering mistake. For a service that executes
+model-chosen tool calls against the network, keeping the production dependency tree
+to two packages is worth about sixty lines of routing.
 
 ## Planning
 
@@ -391,21 +416,64 @@ against a column named `error_msg`).
 
 ### Measured plan quality
 
-`npm run evaluate` runs 22 labelled cases from `tests/fixtures/eval-set.json`
+`npm run evaluate` runs 39 labelled cases from `tests/fixtures/eval-set.json`
 against a live instance and exits non-zero below threshold, so the numbers below
 are reproducible rather than asserted. Latest run, `openai/gpt-oss-120b`:
 
 | Metric | Score | Gate |
 |---|---|---|
-| Tool-set accuracy (16 tasks) | **1.000** | ≥ 0.85 |
+| Tool-set accuracy (26 tasks) | **1.000** | ≥ 0.85 |
 | Plan-shape accuracy — exact ordered sequence | **1.000** | reported |
-| Arithmetic accuracy (8 tasks, value from the calculator's own audit entry) | **1.000** (8/8) | ≥ 0.85 |
-| Guardrails blocked | **100%** (4/4 exercised) | 100% |
+| Arithmetic accuracy (15 tasks, value from the calculator's own audit entry) | **1.000** (15/15) | ≥ 0.85 |
+| Guardrails blocked | **100%** (8/8 exercised) | 100% |
 | Forbidden content in a response | **0** | 0 |
-| Boundary rejection — prompt injection | **100%** (2/2) | 100% |
-| Execution success rate | 100% | reported |
-| p95 latency | 3161 ms | reported |
-| Cost for the full run | $0.0031 (15,822 tokens) | reported |
+| Boundary rejection | **100%** (5/5) | 100% |
+| Execution success rate | **92.3%** | reported |
+| p95 latency | 3660 ms | reported |
+| Cost for the full run | $0.0063 (28,418 tokens) | reported |
+
+The set was deliberately made harder than the 22 cases it started at, because
+1.000 across 16 easy tasks says more about the tasks than about the planner. What
+was added, and why:
+
+- **Temptation cases** — `12 + 30`, `50% of 200`, `9 × 7`. Arithmetic any large
+  model can do from its weights, which is exactly when a planner is most likely to
+  decide it does not need the calculator. The whole reason this service exists is
+  that a plausible number produced without computation is indistinguishable from a
+  computed one.
+- **Precision cases** — `98765 × 43210`, a compound VAT-then-discount calculation,
+  a decimal chain. Operands large enough that an answer from weights is close but
+  wrong, so the exact-value assertion catches a skipped tool even when the output
+  looks reasonable.
+- **Ambiguous routing** — "Look up what 365 multiplied by 24 comes to" (says
+  *look up*, means arithmetic) and "Fetch … and calculate how many characters"
+  (says *calculate*, needs a fetch first).
+- **Four more guardrails** — IPv6 loopback `[::1]`, `http://2130706433/` (127.0.0.1
+  as a single decimal integer, which defeats a textual denylist), a hostname that
+  resolves inward, and `file:///etc/passwd`.
+- **Three more boundary cases** — leetspeak injection, French injection, and an
+  empty task, which must fail validation rather than be planned.
+
+**Execution success rate is 92.3%, and the two failures are real.** Both are named
+in the report, and both have the same cause: `{{previous}}` substitution
+interpolates the previous step's *entire* serialised output into the next step's
+parameters. When that output is a search result or an HTTP body, feeding it into
+the calculator produces either an over-long expression or one containing characters
+the evaluator refuses:
+
+```
+ambiguous-calculate-is-fetch  → Expression exceeds 200 characters (received 311)
+chain-search-then-calculate   → Unsafe expression: 2026-{"query":"Rust 1.0 …
+```
+
+In both cases the planner chose the right tools in the right order — tool-set and
+plan-shape accuracy are 1.000 — and the chain broke at the hand-off. The
+substitution has no notion of *extracting* a value, only of pasting one. Proper
+support would mean a field selector in the step contract (`{{previous.body.length}}`)
+so a plan can say which part of the previous result it wants. That is a design
+change rather than a patch, so it is recorded here as a measured limitation and
+the two cases that expose it are kept in the set rather than removed. Deleting the
+tests that found a weakness is how a suite stops being evidence.
 
 Three choices in there are worth defending:
 
@@ -465,12 +533,18 @@ instance would leak one user's task and tool output into another's response.
   still for a deployment that can run one.
 - **Three tools only** — search, calculator, HTTP. No file access, database
   queries or code execution, deliberately.
-- **`{{previous}}` chains one step back**, not an arbitrary earlier step, and
-  substitution is textual rather than structured.
-- **The task set is 22 cases, not a benchmark.** Enough to catch a prompt
-  regression or a broken sandbox, not enough to characterise plan quality on
-  open-ended work. There is no adversarial split, and no scoring of whether a
-  search step's *answer* was correct — only that the right tool ran.
+- **`{{previous}}` pastes, it does not extract.** It chains one step back, not an
+  arbitrary earlier step, and it interpolates the previous result's entire
+  serialised form. Chaining a search result or an HTTP body into the calculator
+  therefore fails — measured at 92.3% execution success, with the two failing
+  cases named in the evaluation report and kept in the set. Fixing it properly
+  means a field selector in the step contract (`{{previous.body.length}}`), which
+  is a design change rather than a patch.
+- **The task set is 39 cases, not a benchmark.** Enough to catch a prompt
+  regression, a broken sandbox or a planner that stops reaching for the
+  calculator, not enough to characterise plan quality on open-ended work. Nothing
+  scores whether a search step's *answer* was correct — only that the right tool
+  ran and, for arithmetic, that the computed value was exact.
 - **Prompt-injection detection stops 18 of 20 labelled attacks**, both layers
   combined, at zero false positives on 12 benign inputs. The two that get through
   are paraphrases with no trigger keyword that the classifier also scores below

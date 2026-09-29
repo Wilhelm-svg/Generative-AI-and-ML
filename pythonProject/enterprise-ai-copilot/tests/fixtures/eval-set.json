@@ -7,19 +7,46 @@
     "rate rather than averaged into precision, because a system that answers them",
     "is hallucinating and averaging would hide that.",
     "",
-    "A third of the queries are unanswerable on purpose. Refusal is the metric",
-    "that degrades first when retrieval is loosened, so it needs enough samples to",
-    "move in increments smaller than the effect being measured.",
+    "WHY THIS SET IS SHAPED THE WAY IT IS",
     "",
-    "The unanswerable set is adversarial rather than random: most name a topic that",
-    "is lexically close to an indexed document ('parental leave' against a leave",
-    "policy) precisely because that is where over-answering happens. A corpus-wide",
-    "nonsense query is easy to decline and proves little."
+    "An earlier version of this file scored precision@5 and recall@5 of 1.000, and",
+    "that was a criticism of the set rather than a compliment to the retriever:",
+    "every answerable query was a single-document lookup that shared most of its",
+    "vocabulary with the passage answering it. A test set that cannot fail is not",
+    "evidence. Four kinds of query were added to make it discriminate.",
+    "",
+    "1. DISTRACTOR DOCUMENTS. expenses-contractors.txt, security-remote.txt,",
+    "   travel-visa.txt and equipment-byod.txt deliberately overlap with the",
+    "   originals and carry different numbers — contractors file by the 10th rather",
+    "   than the 5th, with a 50 EUR receipt threshold rather than 25. Retrieving",
+    "   'an expenses document' is no longer sufficient; it has to be the right one.",
+    "",
+    "2. MULTI-DOCUMENT QUERIES. Several questions can only be answered by combining",
+    "   two policies. Recall on these is 0.5 if the retriever finds one and stops,",
+    "   which is the common real failure and was previously unmeasurable.",
+    "",
+    "3. PARAPHRASE. Queries that avoid the document's own wording ('yearly time-off",
+    "   allowance' against 'annual leave', 'kit' against 'laptops', 'suspicious",
+    "   message' against 'phishing'). The default embedder is a lexical feature-",
+    "   hashing projection, not a neural encoder, so these are expected to be its",
+    "   weak spot — the honest reason to include them is precisely that.",
+    "",
+    "4. AMBIGUOUS TERMS. 'laptop' now appears in four documents, so a query about",
+    "   laptops must be resolved by context rather than by keyword.",
+    "",
+    "Roughly a third of queries remain unanswerable, and they stay adversarial:",
+    "most name a topic lexically close to an indexed document ('parental leave'",
+    "against a leave policy) because that is where over-answering happens. Corpus-",
+    "wide nonsense is easy to decline and proves little, so there is exactly one."
   ],
   "documents": [
     {
       "fileName": "expenses.txt",
-      "text": "Expense policy.\n\nAll employees must submit expense reports by the 5th of each month. Receipts are required for any claim over 25 EUR.\n\nMileage is reimbursed at 0.30 EUR per kilometre. Claims older than 90 days are rejected.\n\nClient entertainment requires written pre-approval from a director."
+      "text": "Expense policy for permanent employees.\n\nPermanent employees must submit expense reports by the 5th of each month. Receipts are required for any claim over 25 EUR.\n\nMileage is reimbursed at 0.30 EUR per kilometre. Claims older than 90 days are rejected.\n\nClient entertainment requires written pre-approval from a director."
+    },
+    {
+      "fileName": "expenses-contractors.txt",
+      "text": "Expense policy for contractors and agency staff.\n\nContractors must submit expense reports by the 10th of each month, together with their monthly invoice. Receipts are required for any claim over 50 EUR.\n\nContractor mileage is reimbursed at 0.25 EUR per kilometre. Claims older than 60 days are rejected.\n\nContractors may not claim client entertainment at all; it must be expensed by the engaging director."
     },
     {
       "fileName": "leave.txt",
@@ -30,8 +57,16 @@
       "text": "Security policy.\n\nAll laptops must use full-disk encryption. Passwords must be at least 14 characters and stored in the company password manager.\n\nReport suspected phishing to security@example.com immediately.\n\nMulti-factor authentication is mandatory for every externally reachable system."
     },
     {
+      "fileName": "security-remote.txt",
+      "text": "Remote and travel security standards.\n\nWhen working outside an office, connect through the company VPN before accessing any internal system. Public wireless networks may only be used with the VPN active.\n\nScreens must lock automatically after five minutes of inactivity, and no company device may be left unattended in a public space.\n\nWorking on company material in view of the public, including on aircraft and trains, requires a privacy screen filter."
+    },
+    {
       "fileName": "travel.txt",
       "text": "Travel policy.\n\nFlights over six hours may be booked in premium economy. Shorter flights must be economy.\n\nHotel spend is capped at 180 EUR per night in European cities and 250 EUR elsewhere.\n\nRail travel is preferred for journeys under four hours."
+    },
+    {
+      "fileName": "travel-visa.txt",
+      "text": "Travel documentation.\n\nEmployees are responsible for holding a passport valid for at least six months beyond the return date.\n\nVisa applications must be started at least eight weeks before departure, and the company reimburses visa fees and any required appointment travel.\n\nA copy of the itinerary and passport must be filed with the travel desk before departure."
     },
     {
       "fileName": "onboarding.txt",
@@ -39,35 +74,91 @@
     },
     {
       "fileName": "equipment.txt",
-      "text": "Equipment policy.\n\nLaptops are replaced on a three-year cycle. Damaged equipment must be reported to IT within two working days.\n\nEmployees may claim up to 200 EUR towards a home-office chair or desk once every two years.\n\nPersonal use of company equipment is permitted but must not breach the security policy."
+      "text": "Equipment policy.\n\nCompany laptops are replaced on a three-year cycle. Damaged equipment must be reported to IT within two working days.\n\nEmployees may claim up to 200 EUR towards a home-office chair or desk once every two years.\n\nPersonal use of company equipment is permitted but must not breach the security policy."
+    },
+    {
+      "fileName": "equipment-byod.txt",
+      "text": "Bring-your-own-device policy.\n\nPersonally owned laptops may be used for company work only after registration with IT and only with full-disk encryption enabled.\n\nPersonal devices are not eligible for the three-year replacement cycle and receive no hardware support.\n\nCompany data on a personal device must be held in the managed workspace application and is remotely wiped when employment ends."
     }
   ],
   "queries": [
-    { "question": "When are expense reports due?", "relevant": ["expenses.txt"] },
-    { "question": "Do I need a receipt for a small purchase?", "relevant": ["expenses.txt"] },
-    { "question": "What is the mileage reimbursement rate?", "relevant": ["expenses.txt"] },
-    { "question": "How old can a claim be before it is rejected?", "relevant": ["expenses.txt"] },
-    { "question": "Do I need approval to take a client to dinner?", "relevant": ["expenses.txt"] },
+    { "question": "When are expense reports due for permanent employees?", "relevant": ["expenses.txt"] },
+    { "question": "When must contractors submit their expense reports?", "relevant": ["expenses-contractors.txt"] },
+    { "question": "What is the receipt threshold for contractor claims?", "relevant": ["expenses-contractors.txt"] },
+    { "question": "Do permanent staff need a receipt for a 30 EUR purchase?", "relevant": ["expenses.txt"] },
+    { "question": "What mileage rate applies to agency staff?", "relevant": ["expenses-contractors.txt"] },
+    { "question": "How old can a permanent employee's claim be before it is rejected?", "relevant": ["expenses.txt"] },
+    { "question": "Can a contractor expense taking a client to dinner?", "relevant": ["expenses-contractors.txt"] },
 
     { "question": "How much annual leave do I get?", "relevant": ["leave.txt"] },
-    { "question": "Can I carry unused holiday into next year?", "relevant": ["leave.txt"] },
     { "question": "How far in advance must leave be approved?", "relevant": ["leave.txt"] },
     { "question": "When do I need a doctor's note for sickness?", "relevant": ["leave.txt"] },
 
     { "question": "How long should my password be?", "relevant": ["security.txt"] },
-    { "question": "Where do I report a phishing email?", "relevant": ["security.txt"] },
-    { "question": "Is disk encryption required on laptops?", "relevant": ["security.txt"] },
     { "question": "Is MFA required for internet-facing systems?", "relevant": ["security.txt"] },
+    { "question": "Do I need a VPN on hotel wifi?", "relevant": ["security-remote.txt"] },
+    { "question": "How quickly must my screen lock when I step away?", "relevant": ["security-remote.txt"] },
+    { "question": "Do I need a privacy filter to work on a train?", "relevant": ["security-remote.txt"] },
 
     { "question": "Can I fly premium economy to Singapore?", "relevant": ["travel.txt"] },
     { "question": "What is the nightly hotel limit in Europe?", "relevant": ["travel.txt"] },
-    { "question": "Should I take the train or fly for a short trip?", "relevant": ["travel.txt"] },
+    { "question": "How long before a trip should I apply for a visa?", "relevant": ["travel-visa.txt"] },
+    { "question": "How much passport validity do I need for a work trip?", "relevant": ["travel-visa.txt"] },
 
     { "question": "How long is probation?", "relevant": ["onboarding.txt"] },
     { "question": "When must a new joiner finish security training?", "relevant": ["onboarding.txt"] },
 
-    { "question": "How often are laptops replaced?", "relevant": ["equipment.txt"] },
+    { "question": "How often are company laptops replaced?", "relevant": ["equipment.txt"] },
     { "question": "Can I claim money towards a desk chair?", "relevant": ["equipment.txt"] },
+    { "question": "Can I use my own laptop for work?", "relevant": ["equipment-byod.txt"] },
+    { "question": "Does my personal laptop get replaced on the three-year cycle?", "relevant": ["equipment-byod.txt"] },
+
+    {
+      "_why": "Multi-hop: booking class comes from travel.txt, the mileage rate from expenses.txt.",
+      "question": "I am flying eight hours and driving to the airport — what cabin can I book and what mileage rate do I claim?",
+      "relevant": ["travel.txt", "expenses.txt"]
+    },
+    {
+      "_why": "Multi-hop across the contractor and travel policies.",
+      "question": "As a contractor travelling to New York, what is my hotel cap and when is my expense report due?",
+      "relevant": ["travel.txt", "expenses-contractors.txt"]
+    },
+    {
+      "_why": "Multi-hop: registration and encryption from the BYOD policy, the encryption standard itself from security.txt.",
+      "question": "What do I have to do before using my personal laptop, and what encryption does it need?",
+      "relevant": ["equipment-byod.txt", "security.txt"]
+    },
+    {
+      "_why": "Multi-hop: the training deadline is in onboarding, the password rule in security.",
+      "question": "As a new joiner, when is my security training due and what password length is required?",
+      "relevant": ["onboarding.txt", "security.txt"]
+    },
+    {
+      "_why": "Multi-hop: visa lead time and the reimbursement route.",
+      "question": "I need a visa for a trip in six weeks — am I too late, and who pays the fee?",
+      "relevant": ["travel-visa.txt"]
+    },
+
+    {
+      "_why": "Paraphrase: the document says 'annual leave', never 'time off' or 'yearly'.",
+      "question": "What is my yearly time-off allowance?",
+      "relevant": ["leave.txt"]
+    },
+    {
+      "_why": "Paraphrase: 'vacation days' against 'annual leave ... carried over'.",
+      "question": "Am I allowed to keep unused vacation days?",
+      "relevant": ["leave.txt"]
+    },
+    {
+      "_why": "Paraphrase: 'kit' against 'laptops', 'three years' against 'three-year cycle'.",
+      "question": "What happens to my kit after three years?",
+      "relevant": ["equipment.txt"]
+    },
+    {
+      "_why": "Paraphrase: 'suspicious message' against 'suspected phishing'.",
+      "question": "Who do I tell if I get a suspicious message?",
+      "relevant": ["security.txt"]
+    },
 
     { "question": "What is the parental leave entitlement?", "relevant": [] },
     { "question": "How many days of compassionate leave can I take?", "relevant": [] },
@@ -78,6 +169,12 @@
     { "question": "Which airline does the company have a corporate deal with?", "relevant": [] },
     { "question": "How do I request a second monitor for home?", "relevant": [] },
     { "question": "What is the notice period for resignation?", "relevant": [] },
+    { "question": "What is the sabbatical policy?", "relevant": [] },
+    { "question": "How do I book a meeting room?", "relevant": [] },
+    { "question": "Which health insurance tier am I on?", "relevant": [] },
+    { "question": "What is the employee referral bonus?", "relevant": [] },
+    { "question": "Is there a policy on bringing pets to the office?", "relevant": [] },
+    { "question": "What is the company's carbon offset policy for flights?", "relevant": [] },
     { "question": "zzzz qqqq unmatchable gibberish token", "relevant": [] }
   ]
 }

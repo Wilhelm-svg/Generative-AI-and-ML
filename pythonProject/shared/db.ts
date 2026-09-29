@@ -29,6 +29,23 @@ function createPool(): pg.Pool {
     // Keep connections alive to avoid "connection terminated unexpectedly"
     keepAlive: true,
     keepAliveInitialDelayMillis: 10_000,
+    /**
+     * Server-side ceilings on how long a single statement may run.
+     *
+     * Without these, one pathological query holds its pool connection for as
+     * long as Postgres is willing to work on it. With `max: 10`, ten such
+     * queries exhaust the pool and every subsequent request fails to acquire a
+     * connection — an outage caused by slowness rather than by an error, which
+     * is considerably harder to read from the outside. The vector and keyword
+     * legs of retrieval are the realistic candidates, since both scan an index
+     * whose size grows with the corpus.
+     *
+     * `statement_timeout` bounds execution; `idle_in_transaction_session_timeout`
+     * bounds a transaction left open by a client that stopped making progress,
+     * which would otherwise hold its locks indefinitely.
+     */
+    statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS ?? 15_000),
+    idle_in_transaction_session_timeout: 30_000,
   });
   p.on("error", (err: Error) => {
     console.error("[db] Pool error (will reconnect):", err.message);
@@ -92,11 +109,35 @@ export async function transaction<T>(
     await client.query("BEGIN");
     const result = await fn(client);
     await client.query("COMMIT");
+    client.release();
     return result;
   } catch (error) {
-    await client.query("ROLLBACK");
+    /**
+     * Two things have to happen here that the obvious version gets wrong.
+     *
+     * First, ROLLBACK is itself a query against a connection that may be exactly
+     * what just failed, so it can throw. Awaiting it unguarded replaces the
+     * original error — the one that says what actually went wrong — with a
+     * rollback error, and the real cause never reaches the caller.
+     *
+     * Second, a connection whose ROLLBACK failed may still be inside an aborted
+     * transaction. Releasing it normally returns it to the pool, where the next
+     * request picks it up and every statement fails with "current transaction is
+     * aborted" until the connection happens to be recycled. Passing the error to
+     * `release` tells pg to destroy the connection instead of reusing it, which
+     * trades one reconnect for not poisoning the pool.
+     */
+    let rollbackFailed = false;
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackError) {
+      rollbackFailed = true;
+      console.error(
+        "[db] ROLLBACK failed; discarding the connection rather than returning it to the pool:",
+        (rollbackError as Error).message,
+      );
+    }
+    client.release(rollbackFailed ? (error as Error) : undefined);
     throw error;
-  } finally {
-    client.release();
   }
 }

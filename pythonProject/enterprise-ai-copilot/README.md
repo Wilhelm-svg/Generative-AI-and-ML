@@ -19,31 +19,94 @@ design decisions below exist to make refusal possible and honest.
 
 ## Architecture
 
+The request path for `/chat`. The security gate runs cheapest-control-first, and
+the only step that costs money sits last so the free checks reject before anything
+is billed.
+
+```mermaid
+flowchart TD
+    C[Client] -->|POST /chat + Bearer JWT| G{Security gate}
+
+    G -->|1. rate limit<br/>Redis sliding window| G2{RBAC}
+    G2 -->|2. role may 'chat'?| G3{Regex injection scan}
+    G3 -->|3. + deobfuscation pre-pass| G4{Prompt Guard 2}
+    G4 -->|4. classifier, last: only paid step| R
+
+    G -.->|429 rate_limited| E[Error envelope<br/>error, code, requestId]
+    G2 -.->|403 forbidden| E
+    G3 -.->|400 unsafe_input| E
+    G4 -.->|400 unsafe_input| E
+
+    R{Tool intent?} -->|yes| T[send_email / write_db_record<br/>gated on token subject]
+    R -->|no| H[Hybrid retrieval]
+
+    H --> V[Vector leg<br/>cosine, HNSW<br/>+ distance ceiling]
+    H --> K[Keyword leg<br/>ts_rank, GIN<br/>OR-ed terms]
+    V --> F[Reciprocal Rank Fusion<br/>merges by rank position]
+    K --> F
+
+    F -->|nothing within ceiling| N[Decline — no citations]
+    F -->|chunks| L[LLM generation]
+    L --> CI[citedChunks<br/>resolve the n markers<br/>the model actually emitted]
+    CI --> A[answer + citations]
+
+    A -.->|detached, off the latency path| J[LLM-as-judge<br/>groundedness, hallucination]
+
+    A --> O[(request_logs)]
+    J --> O2[(eval_results)]
 ```
-Client
-  │
-  ├─ POST   /token          → issue a demo JWT (HS256); disable in production
-  │
-  ├─ POST   /chat           → auth → rate limit → injection scan → RBAC
-  │                              │
-  │                              ├─ tool intent? → send_email | write_db_record
-  │                              └─ otherwise RAG → hybrid retrieve → LLM → answer + citations
-  │                                                     └─ async LLM-as-judge evaluation
-  │
-  ├─ POST   /ingest         → decode (text | base64 | raw PDF) → parse → chunk → embed → pgvector
-  ├─ DELETE /documents/{id} → remove a document and its chunks   (requires `delete`)
-  ├─ DELETE /memory         → erase the caller's own memory
-  │
-  ├─ GET    /health         → liveness; touches no dependencies
-  ├─ GET    /status         → readiness; operational detail for admins only
-  ├─ GET    /eval           → judge scores            (admin)
-  └─ GET    /telemetry      → recent request ledger   (admin)
+
+The ingest path, and why it accepts three encodings:
+
+```mermaid
+flowchart LR
+    subgraph Encodings
+      P["Content-Type: application/pdf<br/>raw bytes"]
+      B["JSON fileBase64<br/>any binary"]
+      X["JSON text<br/>plain text only"]
+    end
+    P --> D{Extension}
+    B --> D
+    X --> D
+    D -->|pdf| M{%PDF- magic bytes?}
+    M -->|no| E1[422 unparsable_document<br/>names the signature]
+    M -->|yes| PJ[pdfjs-dist text layer]
+    D -->|txt / md| U[UTF-8]
+    PJ --> S[Injection scan → warning, not refusal]
+    U --> S
+    S --> CH[Chunk: fixed / sentence / paragraph]
+    CH --> EM[Embed, 768-dim]
+    EM --> PG[(document_chunks<br/>+ permissions)]
 ```
+
+A JSON string cannot carry a PDF — `Buffer.from(jsonString, "utf-8")` re-encodes
+every byte above `0x7F` — which is why the raw and base64 routes exist. Offering
+only the `text` field is what made the documented PDF support unreachable.
 
 Every response carries an `X-Request-Id` header, and that same id is written to
 `request_logs.request_id` and to `eval_results.query_id`. A user reporting a bad
 answer hands over one value that resolves the request, its cost and its quality
 score.
+
+### Why there is no HTTP framework
+
+The server is `node:http` and a router of explicit `if (method === … && path === …)`
+branches. That is a deliberate choice rather than an omission, and it buys three
+things this service specifically needs.
+
+Every response goes through one `sendJSON` / `sendError` pair, so the
+`{error, code, requestId}` envelope and the `X-Request-Id` header are structurally
+impossible to omit — there is no middleware ordering that can be got wrong and no
+route that can bypass them. Authentication and authorisation are a single
+`authorize(request, action)` call, so there is no way to register a route that
+authenticates without also checking a permission, which is the classic middleware
+mistake. And the production dependency tree stays at three packages, which matters
+for a service whose whole point is handling untrusted input: every transitive
+dependency is attack surface, and this one has an auditable amount of it.
+
+The cost is roughly sixty lines of routing and body parsing that a framework would
+supply, plus the `readBodyBuffer` size-limit logic. For a service with nine
+endpoints that is a trade worth making. It would not be at ninety.
 
 ## Retrieval
 
@@ -182,6 +245,26 @@ curl -X POST "http://localhost:4002/ingest" \
 Supported types are `.txt`, `.md` and `.pdf`. A `.pdf` that does not begin with
 the `%PDF-` signature is rejected with a message naming the likely cause rather
 than an opaque parser error.
+
+> **PDF text extraction uses `pdfjs-dist`, not `pdf-parse`.** `pdf-parse` is the
+> conventional pick and it was the wrong one here: it was last published years
+> ago, it vendors a pdf.js build from **2018** inside its own `lib/` directory,
+> and it depends on `node-ensure@0.0.0` — a package still at version zero. A PDF
+> is an untrusted, attacker-controlled binary handed straight to a parser, which
+> makes that parser the most security-relevant dependency in this service.
+> Running an unmaintained fork of it four major versions behind upstream is not a
+> trade worth making. `pdfjs-dist` is the same engine from the people who
+> maintain it.
+>
+> The swap also fixed the tests. Against `pdf-parse` the parser call could only be
+> mocked, because its 2018 build rejected a byte-correct hand-built PDF even
+> through its own recovery scan — so "PDF support" rested on a dependency no test
+> had ever executed. Current pdf.js parses the same bytes correctly, so the unit
+> suite now exercises the real parser, including multi-page ordering, the corrupt
+> -document path and an empty text layer. The smoke script additionally uploads a
+> real PDF to the running container, because the one thing a unit test cannot see
+> is whether pdf.js can locate its bundled font metrics under the image's
+> production-only dependency layout.
 
 `chunkStrategy` is `fixed` (default), `sentence` or `paragraph`. `permissions`
 shares the document with additional principals; the uploader always retains
@@ -361,14 +444,47 @@ unanswerable):
 
 | Metric | Score |
 |---|---|
-| Recall@5 | 1.000 |
-| Precision@5 | 1.000 |
-| Correct refusal rate | 100.0% (10/10) |
-| Groundedness (LLM judge) | 0.721 |
-| Answer relevance (LLM judge) | 0.802 |
-| Hallucination rate | 0.0% |
-| p95 latency | 1366 ms |
-| Cost for the full run | $0.003548 |
+| Recall@5 | 0.941 |
+| Precision@5 | 0.941 |
+| Correct refusal rate | 100.0% (16/16) |
+| Groundedness (LLM judge) | 0.741 |
+| Answer relevance (LLM judge) | 0.791 |
+| Hallucination rate | 0.5% |
+| p95 latency | 1923 ms |
+| Cost for the full run | $0.007486 |
+
+Measured over **10 documents and 50 queries** (34 answerable, 16 unanswerable).
+
+> **These numbers used to be 1.000 and 1.000, and that was a criticism of the test
+> set rather than a compliment to the retriever.** Every answerable query was a
+> single-document lookup sharing most of its vocabulary with the passage that
+> answered it. A set that cannot fail is not evidence, so four things were added
+> that can:
+>
+> - **Distractor documents.** `expenses-contractors.txt`, `security-remote.txt`,
+>   `travel-visa.txt` and `equipment-byod.txt` overlap heavily with the originals
+>   and carry *different numbers* — contractors file by the 10th rather than the
+>   5th, with a 50 EUR receipt threshold rather than 25. Retrieving "an expenses
+>   document" no longer counts; it has to be the right one.
+> - **Multi-document queries**, answerable only by combining two policies. Recall
+>   is 0.5 if the retriever finds one and stops, which is the common real failure
+>   and was previously unmeasurable.
+> - **Paraphrase**, avoiding the document's own wording — "yearly time-off
+>   allowance" against "annual leave", "kit" against "laptops", "suspicious
+>   message" against "phishing".
+> - **Ambiguous terms**: "laptop" now appears in four documents.
+>
+> The harness names its misses, and both are informative. It failed on "Who do I
+> tell if I get a suspicious message?" and on an MFA question — the first is
+> precisely the paraphrase case the default embedder is expected to miss, because
+> `local-lexical` is a feature-hashing projection over character and word n-grams,
+> not a neural encoder. Configure `EMBEDDINGS_BASE_URL` and that class of miss
+> largely disappears; the measurement above is deliberately of the offline
+> default, which is what anyone cloning this repository will actually run.
+>
+> Refusal held at 100% across 16 adversarial unanswerable queries, which is the
+> metric that matters most here and the one that would degrade first if the
+> distance ceiling were loosened to chase the retrieval numbers.
 
 **Note the groundedness figure.** An earlier version of this fixture had 3
 documents and 12 queries and scored 0.889. Tripling the corpus and the query set
@@ -422,7 +538,7 @@ dying halfway.
 ## Testing
 
 ```bash
-npm test              # 228 unit tests, no external dependencies
+npm test              # 230 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules
@@ -434,7 +550,9 @@ npm run build
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration
 
-# 40 HTTP contract assertions against the running container.
+# 44 HTTP contract assertions against the running container, including a real
+# PDF upload — the one check a unit test cannot make, because it verifies pdf.js
+# can find its bundled fonts under the image's production-only layout.
 docker compose up -d postgres redis enterprise-ai-copilot   # from pythonProject/
 npm run smoke
 ```
@@ -445,14 +563,14 @@ Three layers, each catching what the one below cannot:
 |---|---|---|
 | `npm test` | in-process server, mocked storage | logic, validation, error mapping |
 | `npm run test:integration` | real Postgres + pgvector | SQL that does not match the shipped schema |
-| `npm run smoke` | the real container, Postgres, Redis and Groq | wiring — a route that passes every unit test but is unreachable in the deployed image |
+| `npm run smoke` | the real container, Postgres, Redis and Groq | wiring — a route that passes every unit test but is unreachable in the deployed image, or a dependency that cannot find its own data files once dev dependencies are stripped |
 
 The third layer is not redundant. It was added after a container that passed the
 entire unit and integration suite crash-looped on startup because it could not
 resolve its database host — a failure invisible to any in-process test.
 
 Coverage is enforced in CI at 98% statements / 91% branches / 97% functions / 99%
-lines; the suite sits at **98.6 / 92.1 / 97.5 / 99.6**. Thresholds are set just
+lines; the suite sits at **98.6 / 91.9 / 97.6 / 99.6**. Thresholds are set just
 under the achieved numbers on purpose — one set far below never fires, and one set
 above fails the build until somebody lowers it. `src/index.ts` is excluded because
 it starts a server on import.

@@ -18,6 +18,39 @@ const BASE = process.env.BASE_URL ?? "http://localhost:4002";
 let passed = 0;
 const failures = [];
 
+/**
+ * A minimal single-page PDF, built in memory so the repository carries no binary
+ * fixture. The cross-reference table is generated because every entry is a byte
+ * offset into this same string, and latin1 keeps one byte per character so those
+ * offsets stay correct.
+ */
+function minimalPdf(body) {
+  const content = `BT /F1 12 Tf 20 100 Td (${body}) Tj ET`;
+  const objects = [
+    "<</Type/Catalog/Pages 2 0 R>>",
+    "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+    "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R" +
+      "/Resources<</Font<</F1 5 0 R>>>>>>",
+    `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+    "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+  ];
+
+  let pdf = "%PDF-1.7\n";
+  const offsets = [];
+  objects.forEach((object, index) => {
+    offsets.push(pdf.length);
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  });
+
+  const xrefOffset = pdf.length;
+  const size = objects.length + 1;
+  pdf += `xref\n0 ${size}\n0000000000 65535 f \n`;
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<</Size ${size}/Root 1 0 R>>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+
+  return Buffer.from(pdf, "latin1");
+}
+
 function check(name, condition, detail = "") {
   if (condition) {
     passed++;
@@ -140,6 +173,34 @@ let documentId;
   });
   check("non-PDF bytes named .pdf is 422", fakePdf.status === 422, `got ${fakePdf.status}`);
   check("422 message names the signature", String(fakePdf.body.error ?? "").includes("%PDF-"));
+
+  /**
+   * A genuine PDF, parsed inside the running image.
+   *
+   * This is here rather than only in the unit suite because the thing most likely
+   * to differ in the container is not the parsing — it is whether pdf.js can
+   * locate its bundled standard-font metrics. That path is resolved from the
+   * installed package at runtime, and the image installs production dependencies
+   * into a different layout from a developer's checkout. A unit test cannot see
+   * that difference; this can.
+   */
+  const realPdf = await call("POST", "/ingest", {
+    token: admin,
+    body: { fileBase64: minimalPdf("Smoke receipts are due by the fifth").toString("base64"), fileName: "smoke.pdf" },
+  });
+  check("real PDF ingest is 201", realPdf.status === 201, JSON.stringify(realPdf.body).slice(0, 160));
+  check("PDF produced at least one chunk", Number(realPdf.body.chunksCreated ?? 0) > 0);
+
+  const pdfQuery = await call("POST", "/chat", {
+    token: admin,
+    body: { message: "When are smoke receipts due?" },
+  });
+  check("PDF text is retrievable", pdfQuery.status === 200);
+  check(
+    "answer cites the PDF",
+    (pdfQuery.body.citations ?? []).some((c) => c.documentName === "smoke.pdf"),
+    JSON.stringify(pdfQuery.body.citations ?? []).slice(0, 160),
+  );
 
   const traversal = await call("POST", "/ingest", {
     token: admin,

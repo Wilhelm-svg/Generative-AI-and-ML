@@ -438,3 +438,134 @@ describe("injection detection sees through obfuscation", () => {
     expect(verdict.reason).toMatch(/maximum length/);
   });
 });
+
+/**
+ * Half-open admission.
+ *
+ * A breaker that lets everyone through the moment its cooldown expires is not a
+ * breaker — it is a delay. The backlog that built up during the outage arrives at
+ * the recovering upstream all at once, which is a reliable way to push it back
+ * over. The half-open state exists to admit exactly one request and let its
+ * outcome decide, and these tests pin that down because the previous
+ * implementation documented the behaviour without implementing it.
+ */
+describe("circuit breaker half-open admission", () => {
+  /** Drive the breaker to open with the default threshold of five failures. */
+  async function open(name: string): Promise<void> {
+    for (let i = 0; i < 5; i++) {
+      await expect(
+        circuitBreaker(name, () => Promise.reject(new Error("upstream down")), {
+          resetTimeoutMs: 0,
+        }),
+      ).rejects.toThrow("upstream down");
+    }
+    expect(circuitState(name)).toBe("open");
+  }
+
+  it("admits one trial request and rejects the rest while it is in flight", async () => {
+    await open("half-open-single");
+
+    let started = 0;
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const call = (): Promise<string> =>
+      circuitBreaker(
+        "half-open-single",
+        async () => {
+          started++;
+          await gate;
+          return "ok";
+        },
+        { resetTimeoutMs: 0 },
+      );
+
+    // The trial starts and parks inside the upstream call.
+    const trial = call();
+    await Promise.resolve();
+    expect(started).toBe(1);
+
+    // Everything arriving while it is outstanding is refused without a call.
+    const stampede = await Promise.allSettled([call(), call(), call()]);
+    for (const outcome of stampede) {
+      expect(outcome.status).toBe("rejected");
+      expect((outcome as PromiseRejectedResult).reason).toBeInstanceOf(CircuitOpenError);
+    }
+    // The upstream saw one request, not four.
+    expect(started).toBe(1);
+
+    release();
+    await expect(trial).resolves.toBe("ok");
+    expect(circuitState("half-open-single")).toBe("closed");
+  });
+
+  it("reopens immediately when the trial fails, without waiting for the threshold again", async () => {
+    // One confirmation that the upstream is still down is enough; requiring five
+    // more failures would mean five more doomed requests per cooldown.
+    await open("half-open-reopen");
+
+    await expect(
+      circuitBreaker("half-open-reopen", () => Promise.reject(new Error("still down")), {
+        resetTimeoutMs: 0,
+      }),
+    ).rejects.toThrow("still down");
+
+    expect(circuitState("half-open-reopen")).toBe("open");
+  });
+
+  it("releases the trial slot when the trial throws, so recovery is still possible", async () => {
+    // If the in-flight flag leaked on the error path the breaker would never
+    // admit another trial and the outage would become permanent.
+    await open("half-open-slot");
+
+    await expect(
+      circuitBreaker("half-open-slot", () => Promise.reject(new Error("still down")), {
+        resetTimeoutMs: 0,
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      circuitBreaker("half-open-slot", () => Promise.resolve("recovered"), { resetTimeoutMs: 0 }),
+    ).resolves.toBe("recovered");
+    expect(circuitState("half-open-slot")).toBe("closed");
+  });
+
+  it("still fails fast while the cooldown has not elapsed", async () => {
+    for (let i = 0; i < 5; i++) {
+      await expect(
+        circuitBreaker("cooldown", () => Promise.reject(new Error("down")), {
+          resetTimeoutMs: 60_000,
+        }),
+      ).rejects.toThrow("down");
+    }
+
+    const upstream = vi.fn(() => Promise.resolve("ok"));
+    const rejection = await circuitBreaker("cooldown", upstream, {
+      resetTimeoutMs: 60_000,
+    }).catch((error: unknown) => error);
+
+    expect(rejection).toBeInstanceOf(CircuitOpenError);
+    expect((rejection as CircuitOpenError).retryInSeconds).toBeGreaterThan(0);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe("withRetry budget validation", () => {
+  it("rejects a non-positive attempt budget instead of silently skipping the work", async () => {
+    // The loop `for (attempt = 1; attempt <= maxAttempts)` never runs for 0, so
+    // the old code fell through to `throw lastError` — throwing `undefined`, with
+    // no message and no stack, having never called the function at all.
+    for (const maxAttempts of [0, -1, 1.5, Number.NaN]) {
+      const fn = vi.fn(() => Promise.resolve("never called"));
+      await expect(withRetry(fn, { maxAttempts, sleep: noSleep })).rejects.toThrow(RangeError);
+      expect(fn).not.toHaveBeenCalled();
+    }
+  });
+
+  it("accepts a budget of exactly one and calls the function once", async () => {
+    const fn = vi.fn(() => Promise.resolve("ok"));
+    await expect(withRetry(fn, { maxAttempts: 1, sleep: noSleep })).resolves.toBe("ok");
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+});
