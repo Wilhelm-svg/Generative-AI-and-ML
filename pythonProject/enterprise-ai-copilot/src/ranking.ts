@@ -30,7 +30,14 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
   }
 
   const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-  return denominator === 0 ? 0 : dot / denominator;
+  if (denominator === 0) return 0;
+
+  // Cosine similarity is mathematically bounded by [-1, 1], but the squaring
+  // above loses precision badly for very small components, and the ratio can
+  // come out slightly outside the range. Callers treat `1 - similarity` as a
+  // distance, so an unclamped 1.0000000004 becomes a negative distance and
+  // sorts ahead of a perfect match. Clamping keeps the contract the name implies.
+  return Math.min(1, Math.max(-1, dot / denominator));
 }
 
 const BM25_K1 = 1.5; // term-frequency saturation

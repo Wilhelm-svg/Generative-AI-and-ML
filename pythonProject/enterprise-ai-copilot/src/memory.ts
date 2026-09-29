@@ -14,16 +14,35 @@ export const MAX_INTERACTIONS = 10;
 
 const MEMORY_KEY = "profile";
 
+/**
+ * Namespace for this service's advisory locks. Postgres advisory locks share one
+ * global space per cluster, so a namespace keeps them from colliding with
+ * another service that happens to hash a key to the same value.
+ */
+const ADVISORY_LOCK_NAMESPACE = 0x2716;
+
 export interface KVStore {
   get(userId: string, key: string): Promise<string | null>;
   set(userId: string, key: string, value: string, ttlSeconds?: number): Promise<void>;
   delete(userId: string, key: string): Promise<void>;
+  /**
+   * Atomically read a key, transform it, and write the result back.
+   *
+   * This exists because `get` then `set` is a lost-update race: two concurrent
+   * turns from the same user both read the same interaction list and the second
+   * write discards the first one's entry. Memory silently loses turns, which is
+   * close to impossible to diagnose from the outside. Implementations must make
+   * the read and the write atomic with respect to each other.
+   */
+  update(userId: string, key: string, mutate: (current: string | null) => string): Promise<void>;
 }
 
 // ── In-memory store (tests, and local runs without a database) ────────────
 
 export class InMemoryKVStore implements KVStore {
   private readonly entries = new Map<string, { value: string; expiresAt: number | null }>();
+  /** Tail of the in-flight `update` chain, per composite key. */
+  private readonly locks = new Map<string, Promise<void>>();
 
   private static compositeKey(userId: string, key: string): string {
     return `${userId}\u0000${key}`;
@@ -48,6 +67,41 @@ export class InMemoryKVStore implements KVStore {
 
   async delete(userId: string, key: string): Promise<void> {
     this.entries.delete(InMemoryKVStore.compositeKey(userId, key));
+  }
+
+  /**
+   * Serialised through a per-key promise chain.
+   *
+   * JavaScript is single-threaded, but the `await` inside a read-modify-write
+   * still yields, so two overlapping callers can interleave and one update is
+   * lost. Chaining makes each operation run to completion before the next
+   * starts.
+   */
+  async update(
+    userId: string,
+    key: string,
+    mutate: (current: string | null) => string,
+  ): Promise<void> {
+    const composite = InMemoryKVStore.compositeKey(userId, key);
+    const previous = this.locks.get(composite) ?? Promise.resolve();
+
+    const run = previous.then(async () => {
+      const current = await this.get(userId, key);
+      await this.set(userId, key, mutate(current));
+    });
+
+    // The chain must survive a failed mutation, otherwise one rejection wedges
+    // every later update for this key.
+    const tail = run.catch(() => undefined);
+    this.locks.set(composite, tail);
+
+    try {
+      await run;
+    } finally {
+      // Only the last writer clears the entry, so the map does not grow without
+      // bound while a queue is still draining.
+      if (this.locks.get(composite) === tail) this.locks.delete(composite);
+    }
   }
 }
 
@@ -85,6 +139,51 @@ export class PostgresKVStore implements KVStore {
     const db = await getDbAsync();
     await db.query(`DELETE FROM user_memory_kv WHERE user_id = $1 AND key = $2`, [userId, key]);
   }
+
+  /**
+   * Read-modify-write serialised by a transaction-scoped advisory lock.
+   *
+   * `SELECT ... FOR UPDATE` is the usual tool, but it can only lock a row that
+   * already exists, and the first interaction for a user is exactly the case
+   * where it does not. An advisory lock keyed on (user_id, key) covers the
+   * create and the update path identically, is held cluster-wide so it works
+   * across replicas, and is released automatically on commit or rollback.
+   *
+   * Hash collisions between distinct keys are possible and harmless: two
+   * unrelated keys would serialise against each other, costing a little
+   * concurrency but never correctness.
+   */
+  async update(
+    userId: string,
+    key: string,
+    mutate: (current: string | null) => string,
+  ): Promise<void> {
+    const { transaction } = await import("../../shared/db.js");
+    await transaction(async (client) => {
+      await client.query(`SELECT pg_advisory_xact_lock($1, hashtext($2))`, [
+        ADVISORY_LOCK_NAMESPACE,
+        // Unit Separator rather than NUL: Postgres rejects 0x00 in a text value.
+        `${userId}\u001f${key}`,
+      ]);
+
+      const existing = await client.query(
+        `SELECT value FROM user_memory_kv
+         WHERE user_id = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > NOW())`,
+        [userId, key],
+      );
+      const row = existing.rows[0] as { value: string } | undefined;
+
+      await client.query(
+        `INSERT INTO user_memory_kv (user_id, key, value, expires_at, updated_at)
+         VALUES ($1, $2, $3, NULL, NOW())
+         ON CONFLICT (user_id, key) DO UPDATE
+           SET value = EXCLUDED.value,
+               expires_at = NULL,
+               updated_at = NOW()`,
+        [userId, key, mutate(row ? row.value : null)],
+      );
+    });
+  }
 }
 
 /** Pick a backend from the environment. */
@@ -102,15 +201,8 @@ export class MemoryStore {
   constructor(private readonly kv: KVStore) {}
 
   async getMemory(userId: string): Promise<UserMemory | null> {
-    const raw = await this.kv.get(userId, MEMORY_KEY);
-    if (raw === null) return null;
-    try {
-      return JSON.parse(raw) as UserMemory;
-    } catch {
-      // A corrupt record should not take the request down; treat it as absent.
-      console.warn(`[memory] Discarding unparsable memory record for user ${userId}`);
-      return null;
-    }
+    // A corrupt record must not take the request down; it is treated as absent.
+    return MemoryStore.parse(await this.kv.get(userId, MEMORY_KEY), userId);
   }
 
   async setMemory(userId: string, memory: UserMemory): Promise<void> {
@@ -124,6 +216,9 @@ export class MemoryStore {
   /**
    * Append an interaction summary, retaining only the most recent
    * `maxInteractions`. Creates the record if the user has no memory yet.
+   *
+   * Goes through the store's atomic `update` rather than get-then-set, so two
+   * concurrent turns from the same user cannot overwrite each other's entry.
    */
   async appendInteraction(
     userId: string,
@@ -131,15 +226,28 @@ export class MemoryStore {
     role = "user",
     maxInteractions = MAX_INTERACTIONS,
   ): Promise<void> {
-    const existing = await this.getMemory(userId);
-    const memory: UserMemory = existing ?? {
-      userId,
-      role,
-      preferences: {},
-      recentInteractions: [],
-    };
+    await this.kv.update(userId, MEMORY_KEY, (raw) => {
+      const existing = MemoryStore.parse(raw, userId);
+      const memory: UserMemory = existing ?? {
+        userId,
+        role,
+        preferences: {},
+        recentInteractions: [],
+      };
 
-    const interactions = [...memory.recentInteractions, summary].slice(-maxInteractions);
-    await this.setMemory(userId, { ...memory, recentInteractions: interactions });
+      const interactions = [...memory.recentInteractions, summary].slice(-maxInteractions);
+      return JSON.stringify({ ...memory, recentInteractions: interactions });
+    });
+  }
+
+  /** Decode a stored record, treating a corrupt one as absent. */
+  private static parse(raw: string | null, userId: string): UserMemory | null {
+    if (raw === null) return null;
+    try {
+      return JSON.parse(raw) as UserMemory;
+    } catch {
+      console.warn(`[memory] Discarding unparsable memory record for user ${userId}`);
+      return null;
+    }
   }
 }

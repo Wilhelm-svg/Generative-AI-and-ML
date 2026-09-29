@@ -1,70 +1,124 @@
 # Enterprise AI Copilot
 
-RAG assistant with hybrid retrieval, tool execution and per-user memory. Answers
-questions from ingested documents using vector + keyword search, cites what it
-used, and declines to answer when nothing relevant is indexed.
+A retrieval-augmented assistant with hybrid search, tool execution and per-user
+memory. It answers questions from ingested documents using vector **and** keyword
+retrieval, cites the excerpts it actually used, and declines to answer when
+nothing relevant is indexed.
+
+The last point is the one that took the most work. A naive RAG service cannot say
+"I don't know": a nearest-neighbour search always returns its top-k, so the model
+always receives *something* and always writes a confident answer. Most of the
+design decisions below exist to make refusal possible and honest.
+
+## Contents
+
+- [Architecture](#architecture) · [Retrieval](#retrieval) · [Grounding and citations](#grounding-and-citations)
+- [Stack](#stack) · [Quick start](#quick-start) · [API](#api) · [Roles](#roles) · [Configuration](#configuration)
+- [Observability](#observability-and-request-correlation) · [Security](#security-model) · [Privacy](#privacy-and-erasure)
+- [Evaluation](#evaluation) · [Testing](#testing) · [Design decisions](#design-decisions) · [Limitations](#known-limitations)
 
 ## Architecture
 
 ```
 Client
   │
-  ├─ POST /token     → issue a demo JWT (HS256)
+  ├─ POST   /token          → issue a demo JWT (HS256); disable in production
   │
-  ├─ POST /chat      → JWT auth → rate limit → injection scan → RBAC
-  │                       │
-  │                       ├─ tool intent?  → send_email (Resend) | write_db_record (Postgres/JSON)
-  │                       └─ otherwise RAG → hybrid retrieve → Groq LLM → answer + citations
-  │                                              └─ async LLM-as-judge evaluation
+  ├─ POST   /chat           → auth → rate limit → injection scan → RBAC
+  │                              │
+  │                              ├─ tool intent? → send_email | write_db_record
+  │                              └─ otherwise RAG → hybrid retrieve → LLM → answer + citations
+  │                                                     └─ async LLM-as-judge evaluation
   │
-  ├─ POST /ingest    → parse (txt/md/pdf) → chunk → embed → pgvector
-  ├─ GET  /health    → liveness, touches no dependencies
-  ├─ GET  /status    → readiness, corpus size, latency/cost stats, breaker state
-  ├─ GET  /eval      → groundedness / relevance / hallucination summary
-  └─ GET  /telemetry → recent request ledger rows
+  ├─ POST   /ingest         → decode (text | base64 | raw PDF) → parse → chunk → embed → pgvector
+  ├─ DELETE /documents/{id} → remove a document and its chunks   (requires `delete`)
+  ├─ DELETE /memory         → erase the caller's own memory
+  │
+  ├─ GET    /health         → liveness; touches no dependencies
+  ├─ GET    /status         → readiness; operational detail for admins only
+  ├─ GET    /eval           → judge scores            (admin)
+  └─ GET    /telemetry      → recent request ledger   (admin)
 ```
+
+Every response carries an `X-Request-Id` header, and that same id is written to
+`request_logs.request_id` and to `eval_results.query_id`. A user reporting a bad
+answer hands over one value that resolves the request, its cost and its quality
+score.
 
 ## Retrieval
 
 Two legs run concurrently and are merged with Reciprocal Rank Fusion, which
-combines them by rank position so no score calibration is needed between them:
+combines them by rank *position* so no score calibration is needed between two
+scales that are not comparable:
 
 | Leg | Mechanism | Index |
 |---|---|---|
 | Vector | cosine distance over 768-dim embeddings | HNSW (`vector_cosine_ops`) |
 | Keyword | `ts_rank` over `to_tsvector('english', chunk_text)` | GIN |
 
-The vector leg applies a **cosine-distance ceiling**. Without one, a
-nearest-neighbour search always returns its top-k however unrelated they are, and
-the assistant can never say "I don't know" — it just writes a confident answer
-over irrelevant context. The ceiling defaults to `0.3` for a semantic provider
-and `0.75` for the local lexical fallback, and is overridable with
-`RETRIEVAL_MAX_DISTANCE`.
+**The vector leg applies a cosine-distance ceiling.** This is what makes refusal
+possible: beyond the ceiling a chunk is not returned at all, so an off-topic
+question retrieves nothing and the service declines instead of writing an answer
+over unrelated text. The ceiling defaults to `0.3` for a semantic provider and
+`0.75` for the local lexical fallback, overridable with `RETRIEVAL_MAX_DISTANCE`.
 
-Document access is filtered with `permissions && ARRAY[...]` against the caller's
-principals (their user ID, their role, and the shared `default` bucket).
+**The keyword leg ORs its terms.** `plainto_tsquery` ANDs every word, so
+"when do I need a receipt?" fails to match a chunk about receipts purely because
+it lacks the word "need". The parsed query is rewritten from `&` to `|`, and
+precision is restored by ranking (`ts_rank` plus RRF) rather than by exclusion.
+
+Access is filtered with `permissions && ARRAY[...]` against the caller's
+principals — their user id, their role, and the shared `default` bucket. The same
+filter applies to deletion, so a caller cannot destroy a document they were never
+allowed to read.
+
+## Grounding and citations
+
+`citedChunks` resolves the `[n]` markers the model actually emitted back to
+specific excerpts. Attributing every *retrieved* chunk would make an answer look
+better sourced than it is; an answer that cites nothing returns no citations,
+which is the honest signal that it is ungrounded. The evaluation judge then
+scores the answer against the excerpts it cited, not against everything fetched.
+
+This mattered in practice — see [Evaluation](#evaluation).
 
 ## Stack
 
 | Layer | Technology |
 |---|---|
-| LLM | Groq `llama-3.3-70b-versatile`, with retry + circuit breaker |
+| LLM | Groq `openai/gpt-oss-120b` (`GROQ_MODEL`), with retry + circuit breaker |
 | Embeddings | Any OpenAI-compatible 768-dim `/embeddings` endpoint; deterministic local lexical fallback |
-| Vector DB | PostgreSQL + pgvector (hybrid: cosine + full-text + RRF) |
-| Memory | PostgreSQL `user_memory_kv`, last 10 interactions per user |
+| Vector DB | PostgreSQL + pgvector (cosine + full-text + RRF) |
+| Memory | PostgreSQL `user_memory_kv`, last 10 interactions per user, atomic updates |
 | Auth | HS256 JWT (no dependencies), RBAC per endpoint |
 | Email | Resend API |
-| Security | Prompt injection detection (7 patterns), Redis sliding-window rate limit (fail-closed) |
-| Evaluation | LLM-as-judge on `llama-3.1-8b-instant`: groundedness, relevance, hallucination |
-| Observability | PostgreSQL `request_logs` — one row per request with latency, tokens, cost |
+| Security | Prompt-injection detection, Redis sliding-window rate limit (fail-closed) |
+| Evaluation | LLM-as-judge on `openai/gpt-oss-20b` (`EVAL_MODEL`) |
+| Observability | PostgreSQL `request_logs` — one row per request: latency, tokens, cost, request id |
 
-## Quick Start
+> **Model ids are configuration, not constants.** Groq retires models. This
+> project originally targeted `llama-3.3-70b-versatile`, which now returns 404
+> `model_not_found`, and the evaluation judge originally used
+> `llama-3.1-8b-instant`, which is also gone. A retired model degrades to a 503
+> `llm_unavailable` rather than a crash. Verify what is actually served before
+> pinning anything:
+>
+> ```bash
+> curl -s https://api.groq.com/openai/v1/models \
+>   -H "Authorization: Bearer $GROQ_API_KEY" | jq -r '.data[].id' | sort
+> ```
+>
+> Any model you configure must also appear in `COST_PER_1M_TOKENS`
+> (`shared/observability.ts`), or its spend is silently recorded as `0` — which
+> looks exactly like a free request. `src/pricing.test.ts` fails the build if a
+> configured model is unpriced.
+
+## Quick start
 
 ```bash
-# From the pythonProject directory: start dependencies and apply the schema
+# From pythonProject/ — Postgres applies infra/postgres/init.sql on first boot.
 docker compose up -d postgres redis
 
-# Build and run
 cd enterprise-ai-copilot
 npm install && npm run build
 GROQ_API_KEY=gsk_... JWT_SECRET=$(openssl rand -hex 32) \
@@ -73,8 +127,11 @@ GROQ_API_KEY=gsk_... JWT_SECRET=$(openssl rand -hex 32) \
   npm start
 ```
 
-Or the whole service in Docker (build context is `pythonProject/`, because the
-service compiles against the sibling `shared/` library):
+`REDIS_URL` is `6380` here because `docker-compose.yml` publishes Redis on 6380 to
+avoid clashing with a local Redis; the in-code default is the standard 6379.
+
+Or run the service in Docker. The build context is `pythonProject/`, because the
+service compiles against the sibling `shared/` library:
 
 ```bash
 docker compose up enterprise-ai-copilot
@@ -82,7 +139,8 @@ docker compose up enterprise-ai-copilot
 
 ## API
 
-All endpoints except `/token` and `/health` require `Authorization: Bearer <jwt>`.
+All endpoints except `/token`, `/health` and the base `/status` payload require
+`Authorization: Bearer <jwt>`.
 
 ```bash
 # 1. Get a token
@@ -101,9 +159,40 @@ curl -X POST http://localhost:4002/chat \
   -d '{"message":"What is the expense report deadline?"}'
 ```
 
-`chunkStrategy` is one of `fixed` (default), `sentence` or `paragraph`.
-`permissions` may be supplied on ingest to share a document with other
-principals; the uploader always retains access.
+### Ingesting files
+
+A PDF cannot travel in a JSON string: `Buffer.from(jsonString, "utf-8")`
+re-encodes every byte above `0x7F`, so the bytes that arrive are not a PDF.
+Three encodings are therefore accepted, and exactly one must be used:
+
+```bash
+# Plain text in JSON
+-d '{"text":"...","fileName":"policy.txt"}'
+
+# Any file, base64-encoded in JSON
+-d "{\"fileBase64\":\"$(base64 -w0 policy.pdf)\",\"fileName\":\"policy.pdf\"}"
+
+# Raw bytes, name in a header
+curl -X POST "http://localhost:4002/ingest" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/pdf" -H "X-File-Name: policy.pdf" \
+  --data-binary @policy.pdf
+```
+
+Supported types are `.txt`, `.md` and `.pdf`. A `.pdf` that does not begin with
+the `%PDF-` signature is rejected with a message naming the likely cause rather
+than an opaque parser error.
+
+`chunkStrategy` is `fixed` (default), `sentence` or `paragraph`. `permissions`
+shares the document with additional principals; the uploader always retains
+access.
+
+Ingestion may return `warnings`. A document containing instruction-like phrasing
+("ignore all previous instructions…") is flagged but **not** rejected: a real
+corpus contains documents that legitimately quote such phrases — a security
+policy describing prompt injection is the obvious example — so refusing them
+would be both wrong and infuriating. See [Security](#security-model) for the
+mitigation that does the actual work.
 
 ### Responses
 
@@ -111,10 +200,10 @@ principals; the uploader always retains access.
 { "answer": "...", "citations": [{ "documentName": "policy.txt", "chunkId": "...", "chunkIndex": 0 }] }
 ```
 
-Errors are always JSON with a stable machine-readable code:
+Errors are always JSON with a stable machine-readable code and the correlation id:
 
 ```json
-{ "error": "Missing, invalid or expired bearer token", "code": "unauthorized" }
+{ "error": "Missing, invalid or expired bearer token", "code": "unauthorized", "requestId": "..." }
 ```
 
 | Status | Code | Meaning |
@@ -122,31 +211,44 @@ Errors are always JSON with a stable machine-readable code:
 | 400 | `invalid_json`, `invalid_field`, `unsafe_input`, `content_blocked` | Malformed or rejected request |
 | 401 | `unauthorized` | Missing, invalid or expired token |
 | 403 | `forbidden` | Role lacks permission for the action |
+| 404 | `not_found` | No such route, or no such document *visible to this caller* |
+| 405 | `method_not_allowed` | Known path, wrong verb; the `Allow` header lists what works |
 | 413 | `payload_too_large` | Body over `MAX_BODY_BYTES` (default 2 MiB) |
-| 415 / 422 | `unsupported_media_type`, `empty_document` | Cannot ingest |
+| 415 / 422 | `unsupported_media_type`, `unparsable_document`, `empty_document` | Cannot ingest |
 | 429 | `rate_limited`, `llm_rate_limited` | Back off |
-| 503 | `retrieval_unavailable`, `llm_unavailable`, `llm_circuit_open`, `rate_limiter_unavailable` | Dependency degraded |
+| 503 | `retrieval_unavailable`, `llm_unavailable`, `llm_circuit_open`, `rate_limiter_unavailable`, `database_unavailable` | Dependency degraded |
+
+Deleting a document the caller cannot see returns **404, not 403**, so the
+endpoint cannot be used to enumerate which document ids exist.
 
 ## Roles
 
 | Role | Permissions |
 |---|---|
-| `admin` | chat, ingest, delete, send_email, write_db_record |
+| `admin` | chat, ingest, delete, admin, send_email, write_db_record |
 | `user` | chat, ingest, send_email, write_db_record |
 | `readonly` | chat only |
 
 Tool permissions are derived from the role by `shared/security.ts`, so RBAC has a
 single source of truth rather than being asserted independently per token.
 
-## Environment Variables
+`/telemetry` and `/eval` require `admin`, and `/status` includes its latency,
+spend and judge sections only for an admin. Those figures describe how the
+service is being used and by whom, which is not something to serve anonymously —
+but `/health` and the base `/status` payload stay open, because a Kubernetes
+probe cannot hold a token.
+
+## Configuration
 
 | Variable | Required | Description |
 |---|---|---|
 | `GROQ_API_KEY` | Yes | Groq API key; the service exits without it |
 | `DATABASE_URL` | Yes | PostgreSQL connection string |
-| `JWT_SECRET` | Recommended | HS256 signing key. If unset, an ephemeral key is generated: tokens stay fully verified but do not survive a restart |
+| `JWT_SECRET` | Recommended | HS256 signing key. If unset, an ephemeral key is generated: tokens stay fully verified but do not survive a restart, and replicas reject each other's |
+| `GROQ_MODEL` | No | Generation model (default `openai/gpt-oss-120b`) |
+| `EVAL_MODEL` | No | Judge model (default `openai/gpt-oss-20b`) |
 | `REDIS_URL` | No | Rate limiter backend (default `redis://localhost:6379`) |
-| `RATE_LIMIT_FAIL_OPEN` | No | `true` to allow traffic when Redis is unreachable. Defaults to failing closed |
+| `RATE_LIMIT_FAIL_OPEN` | No | `true` to allow traffic when Redis is unreachable. Defaults to failing **closed** |
 | `EMBEDDINGS_BASE_URL` | No | OpenAI-compatible endpoint for 768-dim embeddings. Falls back to the local lexical embedder |
 | `EMBEDDINGS_MODEL` | No | Default `nomic-embed-text-v1.5` |
 | `EMBEDDINGS_API_KEY` | No | Bearer token for the embeddings endpoint |
@@ -156,29 +258,244 @@ single source of truth rather than being asserted independently per token.
 | `COPILOT_RECORD_FILE` | No | JSON fallback path for `write_db_record` when no database is reachable |
 | `DISABLE_TOKEN_ENDPOINT` | No | `true` to remove the demo token issuer |
 | `MAX_BODY_BYTES` | No | Request body ceiling (default 2 MiB) |
+| `CORS_ORIGIN` | No | Default `*`; safe here because credentials travel in a header, never a cookie |
 | `PORT` | No | Default 4002 |
 
-## Development
+## Observability and request correlation
+
+One `request_logs` row per request: endpoint, latency, tokens in/out, computed
+cost, model, status and `request_id`.
+
+`X-Request-Id` is returned on every response, including errors and 404s. An
+inbound `X-Request-Id` is adopted rather than replaced, so a trace can span
+services. The same id is passed to the background evaluator and stored as
+`eval_results.query_id`, which makes a quality score joinable to the request that
+produced it:
+
+```sql
+SELECT r.endpoint, r.latency_ms, r.cost_usd, e.groundedness
+FROM request_logs r
+LEFT JOIN eval_results e ON e.query_id = r.request_id
+WHERE r.request_id = '...';
+```
+
+Evaluation runs detached from the response path. Quality scoring costs a second
+model call, and no user should wait for it.
+
+## Security model
+
+| Control | Behaviour |
+|---|---|
+| Authentication | HS256 JWT, constant-time signature comparison, issuer and expiry checked |
+| Authorisation | Role → permission map in `shared/security.ts`; authenticate and authorise are a single step so no route can check one without the other |
+| Rate limiting | Redis sliding window, **fail-closed** by default: if Redis is unreachable, requests are rejected rather than silently becoming unlimited |
+| Direct prompt injection | Inbound `/chat` messages are scanned and rejected before retrieval or generation |
+| Indirect prompt injection | Documents are flagged at ingest, and the system prompt instructs the model to treat excerpts as quoted data, never as instructions |
+| Tool authorisation | Tool calls carry the token subject; the body cannot name another user |
+| Payload limits | Oversized bodies get a real 413 — the remaining upload is drained rather than the socket reset, so the client learns *why* it failed |
+
+**Indirect prompt injection deserves a note**, because it is the failure mode
+specific to RAG. The inbound scan on `/chat` does nothing about a payload that
+arrives inside a *document*: an attacker uploads it once and it rides along on
+every later answer. Blocking such documents is the wrong fix, as described under
+[Ingesting files](#ingesting-files). The mitigation that holds is at
+prompt-assembly time — excerpts are presented as numbered, quoted reference
+material and the system prompt tells the model to report, not obey, any
+instruction it finds there. This is defence in depth, not a guarantee; see
+[Limitations](#known-limitations).
+
+## Privacy and erasure
+
+`DELETE /memory` erases the caller's own conversational record. It is scoped to
+the token subject with no way to name another user, so it is self-service
+erasure rather than an administrative capability. `DELETE /documents/{id}`
+removes a document and cascades to its chunks.
+
+Without these, a retention policy is only a claim: memory accumulates with no way
+to withdraw it.
+
+## Evaluation
+
+Retrieval quality is measured, not asserted. `scripts/evaluate.mjs` runs a
+labelled query set (`tests/fixtures/eval-set.json`) against a live instance:
 
 ```bash
-npm test              # 33 unit tests, no external dependencies
+docker compose up -d          # from pythonProject/
+npm run evaluate
+```
+
+The fixture holds three policy documents and twelve queries — nine answerable,
+three deliberately unanswerable. Unanswerable queries are scored **separately** as
+a refusal rate rather than averaged into precision, because a system that answers
+them is hallucinating and averaging would hide that. The script exits non-zero
+below its thresholds, so it works as a CI gate.
+
+Measured 2026-09-29 against the containerised service with `openai/gpt-oss-120b`
+and the **local lexical** embedder (6 documents, 26 chunks, 30 queries — 20
+answerable, 10 unanswerable):
+
+| Metric | Score |
+|---|---|
+| Recall@5 | 1.000 |
+| Precision@5 | 1.000 |
+| Correct refusal rate | 100.0% (10/10) |
+| Groundedness (LLM judge) | 0.711 |
+| Answer relevance (LLM judge) | 0.782 |
+| Hallucination rate | 0.0% |
+| p95 latency | 1506 ms |
+| Cost for the full run | $0.010098 |
+
+**Note the groundedness figure.** An earlier version of this fixture had 3
+documents and 12 queries and scored 0.889. Tripling the corpus and the query set
+dropped it to 0.711 — the smaller fixture was flattering, not the system
+improving or regressing. That is the whole argument for the larger fixture, and it
+is why the number is reported as it came out rather than as the better one.
+Retrieval metrics held at 1.000 and refusal held at 100% across 10 unanswerable
+queries, so the softer score is about how much of each answer the judge considers
+fully supported, not about fetching the wrong documents.
+
+**Where the refusal rate came from.** An earlier run scored precision 0.759 with a
+correct-refusal rate of only **33%** — the
+service answered "what is the parental leave entitlement?" from a leave document
+that never mentions parental leave. Recall was perfect precisely *because* the
+keyword leg ORs its terms, and that same breadth surfaced loosely related chunks
+which the model then treated as evidence.
+
+The response was not to narrow retrieval, which would have cost recall, but to
+stop over-attributing. `citedChunks` resolves the `[n]` markers the model
+actually emitted, so citations reflect the evidence used rather than everything
+retrieved; an answer citing nothing now returns no citations; and the judge scores
+against the excerpts that were cited. The system prompt was also hardened to
+treat excerpts as quoted data. Refusal on this fixture went from 33% to 100%.
+
+Read these numbers for what they are: 30 queries over 6 documents, on one model
+and one embedder. That is a regression baseline, not evidence of general accuracy.
+Ten unanswerable queries move the refusal rate in 10% steps — enough to detect a
+real regression, not enough to justify a claim about production behaviour. The
+unanswerable set is adversarial on purpose: most name a topic lexically adjacent
+to an indexed document ("parental leave" against a leave policy, "second monitor"
+against an equipment policy), because that is where over-answering actually
+happens. Re-run `npm run evaluate` after changing the model, the embedder, the
+prompt or the thresholds, and watch the refusal rate specifically: it degrades
+first, and the distance ceiling is the lever that moves it.
+
+A full run issues two upstream calls per query — the answer plus the background
+judge — so 30 queries is 60 calls and will trip a free-tier rate limit. The
+harness paces itself (`EVAL_DELAY_MS`, default 700 ms) and backs off on 429 or
+503 rather than aborting, so a run completes on a constrained tier instead of
+dying halfway.
+
+## Testing
+
+```bash
+npm test              # 152 unit tests, no external dependencies
+npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules
 npm run format:check  # prettier
 npm run build
 
-# 10 integration tests against real Postgres + pgvector.
+# 15 integration tests against real Postgres + pgvector.
 # Skips with instructions if DATABASE_URL is unset.
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration
+
+# 40 HTTP contract assertions against the running container.
+docker compose up -d postgres redis enterprise-ai-copilot   # from pythonProject/
+npm run smoke
 ```
 
-The unit suite is deliberately dependency-free so it runs on a clean checkout.
-The integration suite exists to catch the one class of bug unit tests cannot:
-SQL that does not match the shipped schema. It runs against
-`infra/postgres/init.sql` rather than tables defined inline in a test, so drift
-between code and schema fails the build. Both run in CI.
+Three layers, each catching what the one below cannot:
 
-The `/token` endpoint mints a signed token for any requested identity. It exists
-so the walkthrough above works out of the box; a real deployment issues tokens
-from its identity provider and sets `DISABLE_TOKEN_ENDPOINT=true`.
+| Layer | Runs against | Catches |
+|---|---|---|
+| `npm test` | in-process server, mocked storage | logic, validation, error mapping |
+| `npm run test:integration` | real Postgres + pgvector | SQL that does not match the shipped schema |
+| `npm run smoke` | the real container, Postgres, Redis and Groq | wiring — a route that passes every unit test but is unreachable in the deployed image |
+
+The third layer is not redundant. It was added after a container that passed the
+entire unit and integration suite crash-looped on startup because it could not
+resolve its database host — a failure invisible to any in-process test.
+
+Coverage is enforced in CI at 90% statements / 87% branches / 95% functions;
+the suite currently sits at 91.6 / 88.6 / 98.2. Thresholds are set just under the
+achieved numbers on purpose — one set far below never fires, and one set above
+fails the build until somebody lowers it. `src/index.ts` is excluded because it
+starts a server on import.
+
+The unit suite is dependency-free so it runs on a clean checkout. `fast-check`
+property tests cover the parts where example-based tests are weakest: cosine
+similarity stays inside `[-1, 1]` and symmetric, BM25 never scores negatively,
+RRF returns exactly the union of its inputs in descending order, chunking
+preserves content, and no single-character mutation of a JWT signature verifies.
+
+The integration suite exists to catch the one class of bug unit tests cannot: SQL
+that does not match the shipped schema. It runs against
+`infra/postgres/init.sql` rather than tables defined inline, so drift between
+code and schema fails the build. It also covers what only a real server can
+show — that concurrent appends to one user's memory lose nothing.
+
+## Design decisions
+
+**Hybrid retrieval over pure vector search.** Users search semantically
+("expense policy") and lexically ("the 5th"). One leg cannot serve both. RRF
+merges them by rank, avoiding the calibration problem of combining a cosine
+distance with a `ts_rank` score.
+
+**A distance ceiling, accepting lower recall.** Without it the service cannot
+refuse. This is the single decision that most shapes its behaviour, and it is
+tunable per embedding provider because a lexical embedder and a neural one have
+completely different distance distributions.
+
+**pgvector rather than a dedicated vector database.** One datastore to operate,
+back up and reason about transactionally — chunks and their permissions commit
+together. HNSW handles this corpus size comfortably. A separate vector store
+would be justified by scale this service does not have.
+
+**An atomic memory primitive rather than get-then-set.** Two concurrent turns
+from one user both read the same interaction list, and the second write discards
+the first. The loss is invisible afterwards, which makes it the worst kind of
+bug. `KVStore.update` serialises the read-modify-write: a per-key promise chain
+in memory, and a transaction-scoped Postgres advisory lock in the real store.
+`SELECT ... FOR UPDATE` cannot be used, because it cannot lock a row that does
+not exist yet — precisely the first-interaction case.
+
+**Retry only what can succeed.** A 401 is a bad credential and a 384-dimension
+vector is a misconfigured model; retrying either wastes the budget, adds seconds
+of backoff and buries the real diagnostic. The retry predicates distinguish
+transient faults from permanent ones, and the circuit breaker only counts the
+transient ones.
+
+**Regex tool routing, deliberately.** An LLM router would add a model call and a
+failure mode to a service whose two tools have unmistakable phrasing. An email
+request without a parseable recipient falls through to RAG rather than failing an
+action the user cannot fix.
+
+## Known limitations
+
+- **Regex injection detection.** Pattern matching catches common phrasings and
+  will miss obfuscated or novel ones. Groq now serves
+  `meta-llama/llama-prompt-guard-2-86m`, a dedicated classifier, which would be
+  the natural upgrade; the regex layer is cheap defence in depth, not a boundary
+  to rely on.
+- **Indirect injection is mitigated, not solved.** Prompt-level instructions
+  reduce the risk; they do not eliminate it. Treat any corpus that untrusted
+  users can write to as hostile.
+- **The local embedder matches wording, not meaning.** It exists so the service
+  runs offline with no model download. Configure `EMBEDDINGS_BASE_URL` for real
+  semantic retrieval — the relevance ceiling defaults differ accordingly.
+- **Fixed-size chunking by default.** No semantic boundary detection, so a 512-
+  character window can split mid-sentence. `paragraph` mitigates this for
+  structured documents.
+- **No query rewriting.** Queries are embedded as written, so an ambiguous
+  question ("what is the policy?") retrieves poorly.
+- **Memory is a flat recency window.** The last 10 interactions, with no
+  summarisation or salience, so older context is simply dropped.
+- **Re-ingesting a document duplicates it.** There is no content-hash
+  idempotency key, so uploading the same file twice doubles its chunks and skews
+  retrieval toward it.
+- **The evaluation fixture is small.** Twelve queries establish a baseline and
+  catch regressions; they do not support claims about general accuracy.
+- **`/token` mints a token for any identity.** It exists so the walkthrough above
+  works out of the box. A real deployment issues tokens from its identity
+  provider and sets `DISABLE_TOKEN_ENDPOINT=true`.

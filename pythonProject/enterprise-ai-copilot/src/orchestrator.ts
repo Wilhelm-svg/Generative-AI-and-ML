@@ -183,15 +183,37 @@ async function route(
     model: generation.model,
   });
 
-  const citations: Citation[] = chunks.map((chunk) => ({
-    documentName: chunk.documentName,
-    chunkId: chunk.id,
-    chunkIndex: chunk.chunkIndex,
-  }));
+  const cited = citedChunks(generation.content, chunks);
 
   return {
     answer: generation.content,
-    citations,
-    contexts: chunks.map((chunk) => chunk.text),
+    citations: cited.map((chunk) => ({
+      documentName: chunk.documentName,
+      chunkId: chunk.id,
+      chunkIndex: chunk.chunkIndex,
+    })),
+    // Evaluation judges the answer against the evidence it actually used.
+    contexts: cited.map((chunk) => chunk.text),
   };
+}
+
+/**
+ * Resolve the `[n]` markers the model emitted back to the excerpts they refer to.
+ *
+ * Returning every retrieved chunk as a citation overstates the evidence: hybrid
+ * retrieval deliberately casts a wide net, so a loosely related chunk can be
+ * retrieved and then correctly ignored by the model. Attributing it anyway makes
+ * an unsupported answer look sourced, and it is precisely how a RAG system ends
+ * up citing documents that do not support its claims.
+ *
+ * An answer citing nothing therefore yields no citations, which is the honest
+ * signal that the response is not grounded in the corpus.
+ */
+export function citedChunks(answer: string, chunks: RetrievedChunk[]): RetrievedChunk[] {
+  const referenced = new Set<number>();
+  for (const match of answer.matchAll(/\[(\d{1,2})\]/g)) {
+    const index = Number(match[1]) - 1;
+    if (index >= 0 && index < chunks.length) referenced.add(index);
+  }
+  return [...referenced].sort((a, b) => a - b).map((index) => chunks[index]);
 }

@@ -76,3 +76,118 @@ describe("chunkText", () => {
     );
   });
 });
+
+describe("option validation", () => {
+  // These are programmer errors, not user input, so they throw rather than
+  // silently substituting a default that would quietly change retrieval.
+  it("rejects a non-positive or non-integer chunk size", () => {
+    expect(() => chunkText("text", { chunkSize: 0 })).toThrow(/positive integer/);
+    expect(() => chunkText("text", { chunkSize: -10 })).toThrow(/positive integer/);
+    expect(() => chunkText("text", { chunkSize: 12.5 })).toThrow(/positive integer/);
+  });
+
+  it("rejects a negative or non-integer overlap", () => {
+    expect(() => chunkText("text", { overlap: -1 })).toThrow(/non-negative integer/);
+    expect(() => chunkText("text", { overlap: 1.5 })).toThrow(/non-negative integer/);
+  });
+
+  it("rejects an overlap that is not smaller than the chunk size", () => {
+    // Equal values would advance the window by zero and loop forever.
+    expect(() => chunkText("text", { chunkSize: 50, overlap: 50 })).toThrow(/must be smaller/);
+    expect(() => chunkText("text", { chunkSize: 50, overlap: 80 })).toThrow(/must be smaller/);
+  });
+
+  it("rejects an unknown strategy", () => {
+    expect(() => chunkText("text", { strategy: "semantic" as unknown as "fixed" })).toThrow(
+      /Unknown chunk strategy/,
+    );
+  });
+
+  it("returns nothing for empty input under every strategy", () => {
+    for (const strategy of ["fixed", "sentence", "paragraph"] as const) {
+      expect(chunkText("", { strategy })).toEqual([]);
+    }
+  });
+});
+
+describe("paragraph strategy", () => {
+  it("packs several short paragraphs into one chunk", () => {
+    const text = ["First para.", "Second para.", "Third para."].join("\n\n");
+    const chunks = chunkText(text, { strategy: "paragraph", chunkSize: 200, overlap: 0 });
+
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]).toContain("First para.");
+    expect(chunks[0]).toContain("Third para.");
+  });
+
+  it("starts a new chunk once the budget would be exceeded", () => {
+    const paragraph = "x".repeat(40);
+    const text = [paragraph, paragraph, paragraph].join("\n\n");
+    const chunks = chunkText(text, { strategy: "paragraph", chunkSize: 100, overlap: 0 });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) expect(chunk.length).toBeLessThanOrEqual(100);
+  });
+
+  it("falls back to fixed splitting for a single oversized paragraph", () => {
+    // A paragraph longer than the whole budget cannot be packed, and dropping it
+    // would silently lose content.
+    const huge = "y".repeat(500);
+    const chunks = chunkText(huge, { strategy: "paragraph", chunkSize: 100, overlap: 10 });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.join("").includes("y".repeat(100))).toBe(true);
+    for (const chunk of chunks) expect(chunk.length).toBeLessThanOrEqual(100);
+  });
+
+  it("ignores blank paragraphs produced by runs of newlines", () => {
+    const chunks = chunkText("One.\n\n\n\n\nTwo.", {
+      strategy: "paragraph",
+      chunkSize: 200,
+      overlap: 0,
+    });
+    expect(chunks).toEqual(["One.\n\nTwo."]);
+  });
+});
+
+describe("sentence strategy", () => {
+  it("keeps sentence boundaries intact when they fit", () => {
+    const chunks = chunkText("One. Two! Three?", {
+      strategy: "sentence",
+      chunkSize: 200,
+      overlap: 0,
+    });
+    expect(chunks).toEqual(["One. Two! Three?"]);
+  });
+
+  it("handles text with no terminal punctuation at all", () => {
+    // The sentence regex finds no match here; the text must still be chunked
+    // rather than discarded.
+    const chunks = chunkText("no punctuation anywhere in this text", {
+      strategy: "sentence",
+      chunkSize: 200,
+      overlap: 0,
+    });
+    expect(chunks).toEqual(["no punctuation anywhere in this text"]);
+  });
+
+  it("splits an oversized single sentence rather than emitting it whole", () => {
+    const sentence = `${"z".repeat(300)}.`;
+    const chunks = chunkText(sentence, { strategy: "sentence", chunkSize: 100, overlap: 0 });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) expect(chunk.length).toBeLessThanOrEqual(100);
+  });
+
+  it("does not emit the same chunk twice when the overlap is large", () => {
+    // A generous overlap can re-emit an identical window; duplicates would be
+    // indexed twice and double-count in retrieval.
+    const chunks = chunkText("Short one. Short two.", {
+      strategy: "sentence",
+      chunkSize: 12,
+      overlap: 11,
+    });
+    const unique = new Set(chunks);
+    expect(unique.size).toBe(chunks.length);
+  });
+});

@@ -82,10 +82,15 @@ export async function resolvePrompt(
 
 export type ModelTier = "fast" | "balanced" | "powerful";
 
+/**
+ * Model tiers, verified against Groq's live model list. Retired models return
+ * 404, so these are checked rather than assumed — the Llama models this project
+ * originally used have both been decommissioned.
+ */
 const MODEL_TIERS: Record<ModelTier, string> = {
-  fast: "llama-3.1-8b-instant", // evaluation and simple classification
-  balanced: "llama-3.3-70b-versatile", // default for user-facing generation
-  powerful: "llama-3.3-70b-versatile", // reserved for a larger model
+  fast: "openai/gpt-oss-20b", // evaluation, classification: cheap and quick
+  balanced: "openai/gpt-oss-120b", // default for user-facing generation
+  powerful: "openai/gpt-oss-120b", // headroom for a larger model
 };
 
 export function modelForTier(tier: ModelTier): string {

@@ -1,0 +1,83 @@
+{
+  "_comment": [
+    "Labelled query set for scripts/evaluate.mjs.",
+    "",
+    "`relevant` lists the documents that genuinely answer the question. An empty",
+    "array marks a query the corpus cannot answer; those are scored as a refusal",
+    "rate rather than averaged into precision, because a system that answers them",
+    "is hallucinating and averaging would hide that.",
+    "",
+    "A third of the queries are unanswerable on purpose. Refusal is the metric",
+    "that degrades first when retrieval is loosened, so it needs enough samples to",
+    "move in increments smaller than the effect being measured.",
+    "",
+    "The unanswerable set is adversarial rather than random: most name a topic that",
+    "is lexically close to an indexed document ('parental leave' against a leave",
+    "policy) precisely because that is where over-answering happens. A corpus-wide",
+    "nonsense query is easy to decline and proves little."
+  ],
+  "documents": [
+    {
+      "fileName": "expenses.txt",
+      "text": "Expense policy.\n\nAll employees must submit expense reports by the 5th of each month. Receipts are required for any claim over 25 EUR.\n\nMileage is reimbursed at 0.30 EUR per kilometre. Claims older than 90 days are rejected.\n\nClient entertainment requires written pre-approval from a director."
+    },
+    {
+      "fileName": "leave.txt",
+      "text": "Leave policy.\n\nEmployees accrue 25 days of paid annual leave per year. Requests must be approved by a line manager at least two weeks in advance.\n\nUnused leave may be carried over to the following year up to a maximum of five days.\n\nSick leave does not count against the annual allowance and requires a doctor's note after three consecutive days."
+    },
+    {
+      "fileName": "security.txt",
+      "text": "Security policy.\n\nAll laptops must use full-disk encryption. Passwords must be at least 14 characters and stored in the company password manager.\n\nReport suspected phishing to security@example.com immediately.\n\nMulti-factor authentication is mandatory for every externally reachable system."
+    },
+    {
+      "fileName": "travel.txt",
+      "text": "Travel policy.\n\nFlights over six hours may be booked in premium economy. Shorter flights must be economy.\n\nHotel spend is capped at 180 EUR per night in European cities and 250 EUR elsewhere.\n\nRail travel is preferred for journeys under four hours."
+    },
+    {
+      "fileName": "onboarding.txt",
+      "text": "Onboarding checklist.\n\nNew joiners receive a laptop on their first day and must complete security training within two weeks.\n\nProbation lasts six months, with a formal review at three and six months.\n\nEvery new joiner is assigned a buddy for their first month."
+    },
+    {
+      "fileName": "equipment.txt",
+      "text": "Equipment policy.\n\nLaptops are replaced on a three-year cycle. Damaged equipment must be reported to IT within two working days.\n\nEmployees may claim up to 200 EUR towards a home-office chair or desk once every two years.\n\nPersonal use of company equipment is permitted but must not breach the security policy."
+    }
+  ],
+  "queries": [
+    { "question": "When are expense reports due?", "relevant": ["expenses.txt"] },
+    { "question": "Do I need a receipt for a small purchase?", "relevant": ["expenses.txt"] },
+    { "question": "What is the mileage reimbursement rate?", "relevant": ["expenses.txt"] },
+    { "question": "How old can a claim be before it is rejected?", "relevant": ["expenses.txt"] },
+    { "question": "Do I need approval to take a client to dinner?", "relevant": ["expenses.txt"] },
+
+    { "question": "How much annual leave do I get?", "relevant": ["leave.txt"] },
+    { "question": "Can I carry unused holiday into next year?", "relevant": ["leave.txt"] },
+    { "question": "How far in advance must leave be approved?", "relevant": ["leave.txt"] },
+    { "question": "When do I need a doctor's note for sickness?", "relevant": ["leave.txt"] },
+
+    { "question": "How long should my password be?", "relevant": ["security.txt"] },
+    { "question": "Where do I report a phishing email?", "relevant": ["security.txt"] },
+    { "question": "Is disk encryption required on laptops?", "relevant": ["security.txt"] },
+    { "question": "Is MFA required for internet-facing systems?", "relevant": ["security.txt"] },
+
+    { "question": "Can I fly premium economy to Singapore?", "relevant": ["travel.txt"] },
+    { "question": "What is the nightly hotel limit in Europe?", "relevant": ["travel.txt"] },
+    { "question": "Should I take the train or fly for a short trip?", "relevant": ["travel.txt"] },
+
+    { "question": "How long is probation?", "relevant": ["onboarding.txt"] },
+    { "question": "When must a new joiner finish security training?", "relevant": ["onboarding.txt"] },
+
+    { "question": "How often are laptops replaced?", "relevant": ["equipment.txt"] },
+    { "question": "Can I claim money towards a desk chair?", "relevant": ["equipment.txt"] },
+
+    { "question": "What is the parental leave entitlement?", "relevant": [] },
+    { "question": "How many days of compassionate leave can I take?", "relevant": [] },
+    { "question": "Which pension provider does the company use?", "relevant": [] },
+    { "question": "What is the annual bonus formula?", "relevant": [] },
+    { "question": "Can I expense a gym membership?", "relevant": [] },
+    { "question": "What is the per diem for meals while travelling?", "relevant": [] },
+    { "question": "Which airline does the company have a corporate deal with?", "relevant": [] },
+    { "question": "How do I request a second monitor for home?", "relevant": [] },
+    { "question": "What is the notice period for resignation?", "relevant": [] },
+    { "question": "zzzz qqqq unmatchable gibberish token", "relevant": [] }
+  ]
+}

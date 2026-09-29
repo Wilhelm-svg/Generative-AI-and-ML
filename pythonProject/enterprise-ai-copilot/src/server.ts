@@ -1,25 +1,34 @@
 /**
  * HTTP API.
  *
- * Endpoints:
- *   POST /token     issue a demo JWT (see note below)
- *   POST /chat      RAG answer or tool action            [auth, rbac: chat]
- *   POST /ingest    chunk, embed and index a document    [auth, rbac: ingest]
- *   GET  /health    liveness, no dependencies touched
- *   GET  /status    readiness plus observability and evaluation summaries
- *   GET  /eval      evaluation summary
- *   GET  /telemetry recent request ledger rows
+ * | Method | Path            | Auth  | Permission | Purpose                            |
+ * |--------|-----------------|-------|------------|------------------------------------|
+ * | POST   | /token          | –     | –          | issue a demo JWT (see handleToken) |
+ * | POST   | /chat           | JWT   | chat       | RAG answer or tool action          |
+ * | POST   | /ingest         | JWT   | ingest     | chunk, embed and index a document  |
+ * | DELETE | /documents/{id} | JWT   | delete     | remove a document and its chunks   |
+ * | DELETE | /memory         | JWT   | chat       | erase the caller's own memory      |
+ * | GET    | /health         | –     | –          | liveness, touches no dependencies  |
+ * | GET    | /status         | opt.  | admin      | readiness; detail for admins       |
+ * | GET    | /eval           | JWT   | admin      | evaluation summary                 |
+ * | GET    | /telemetry      | JWT   | admin      | recent request ledger rows         |
  *
- * Errors are always JSON of the shape `{ error, code }`.
+ * Two conventions hold for every response:
+ *
+ *   - errors are JSON of the shape `{ error, code, requestId }`;
+ *   - every response carries an `X-Request-Id` header, and that same id is
+ *     written to `request_logs.request_id`, so a caller reporting a failure
+ *     hands over the one value needed to find the server-side record.
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { authenticate, generateToken } from "./auth.js";
+import { randomUUID } from "node:crypto";
+import { authenticate, generateToken, type TokenPayload } from "./auth.js";
 import { handleChat, type OrchestratorDeps } from "./orchestrator.js";
-import { ingestDocument, countChunks } from "./vectordb.js";
+import { countChunks, deleteDocument, ingestDocument } from "./vectordb.js";
 import { isChunkStrategy, DEFAULT_CHUNK_SIZE, DEFAULT_OVERLAP } from "./chunking.js";
 import { HttpError, toErrorResponse } from "./errors.js";
-import { ROLES, securityCheck, type Role } from "../../shared/security.js";
+import { hasPermission, ROLES, securityCheck, type Role } from "../../shared/security.js";
 import { withObservability, getStats } from "../../shared/observability.js";
 import { getEvalSummary } from "../../shared/evaluation.js";
 import { circuitState } from "../../shared/llmops.js";
@@ -28,6 +37,8 @@ import type { ChatResponse } from "./types.js";
 const PROJECT = "enterprise-ai-copilot";
 
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+const REQUEST_ID_HEADER = "x-request-id";
 
 /** Request body ceiling. Documents are the largest legitimate payload. */
 function maxBodyBytes(): number {
@@ -46,15 +57,19 @@ function maxBodyBytes(): number {
  * anyway. `Access-Control-Allow-Credentials` is never sent, so cookie-based
  * requests stay blocked.
  *
- * Set CORS_ORIGIN to pin the API to a single origin in deployments where the
- * browser origin is known.
+ * Read per-response rather than captured at import time, so that configuration
+ * does not depend on module load order.
  */
-const CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": process.env.CORS_ORIGIN ?? "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
-  Vary: "Origin",
-};
+function corsHeaders(): Record<string, string> {
+  return {
+    "Access-Control-Allow-Origin": process.env.CORS_ORIGIN ?? "*",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name",
+    // Lets a browser read the correlation id, which is the point of returning it.
+    "Access-Control-Expose-Headers": "X-Request-Id",
+    Vary: "Origin",
+  };
+}
 
 export interface ServerDeps extends OrchestratorDeps {
   /** Generation model name, reported by /status. */
@@ -62,53 +77,95 @@ export interface ServerDeps extends OrchestratorDeps {
   /**
    * Called after a successful RAG answer so quality can be scored out of band.
    * Fire-and-forget: evaluation must never delay or fail the response.
+   *
+   * `requestId` ties the resulting eval_results row back to the request_logs row
+   * for the same call.
    */
-  evaluateResponse?(input: { question: string; answer: string; contexts: string[] }): void;
+  evaluateResponse?(input: {
+    question: string;
+    answer: string;
+    contexts: string[];
+    requestId: string;
+  }): void;
+}
+
+/** Per-request state threaded through the handlers. */
+interface RequestContext {
+  requestId: string;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
-function sendJSON(response: ServerResponse, status: number, body: unknown): void {
+function sendJSON(
+  response: ServerResponse,
+  context: RequestContext,
+  status: number,
+  body: unknown,
+): void {
   const payload = JSON.stringify(body);
   response.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
-    ...CORS_HEADERS,
+    "X-Request-Id": context.requestId,
+    ...corsHeaders(),
   });
   response.end(payload);
 }
 
-function sendError(response: ServerResponse, error: unknown): void {
+function sendError(response: ServerResponse, context: RequestContext, error: unknown): void {
   const { status, body } = toErrorResponse(error);
-  if (status >= 500) console.error(`[server] ${body.code}: ${body.error}`);
-  sendJSON(response, status, body);
+  // Correlation is only useful if the id appears on both sides of the call.
+  if (status >= 500) {
+    console.error(`[server] ${context.requestId} ${body.code}: ${body.error}`);
+  }
+  sendJSON(response, context, status, { ...body, requestId: context.requestId });
 }
 
-/** Read the body, refusing anything over the size ceiling. */
-function readBody(request: IncomingMessage): Promise<string> {
+/**
+ * Read the body, refusing anything over the size ceiling.
+ *
+ * On overflow the remaining upload is drained and discarded rather than the
+ * socket being destroyed. Destroying it mid-upload means the client sees a
+ * connection reset instead of the 413 — it never learns *why* the call failed,
+ * which turns a clear "your document is too big" into an apparent network fault.
+ * Draining costs the remaining bandwidth of a request the client is already
+ * sending, and buys a response the client can act on.
+ */
+function readBodyBuffer(request: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     const limit = maxBodyBytes();
     let total = 0;
+    let rejected = false;
 
     request.on("data", (chunk: Buffer) => {
+      if (rejected) return;
       total += chunk.length;
       if (total > limit) {
+        rejected = true;
+        // Release what was buffered; it is never going to be used.
+        chunks.length = 0;
+        // Keep consuming without buffering so the request completes and the
+        // response can be written on the same connection.
+        request.resume();
         reject(
           new HttpError(413, "payload_too_large", `Request body exceeds the ${limit} byte limit`),
         );
-        request.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
-    request.on("error", reject);
+    request.on("end", () => {
+      if (!rejected) resolve(Buffer.concat(chunks));
+    });
+    request.on("error", (error) => {
+      if (!rejected) reject(error);
+    });
   });
 }
 
 async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
-  const raw = await readBody(request);
+  const raw = (await readBodyBuffer(request)).toString("utf-8");
   if (raw.trim().length === 0) {
     throw new HttpError(400, "empty_body", "Request body is required");
   }
@@ -131,6 +188,24 @@ function bearerToken(request: IncomingMessage): string | undefined {
   return scheme?.toLowerCase() === "bearer" ? token : undefined;
 }
 
+/**
+ * Authenticate, then check the role may perform `action`.
+ *
+ * Kept as one step so that no endpoint can accidentally authenticate without
+ * authorising — the failure mode where any valid token reaches an admin route.
+ */
+function authorize(request: IncomingMessage, action: string): TokenPayload {
+  const token = authenticate(bearerToken(request));
+  if (!hasPermission(token.role, action)) {
+    throw new HttpError(
+      403,
+      "forbidden",
+      `Role '${token.role}' is not permitted to perform '${action}'`,
+    );
+  }
+  return token;
+}
+
 function requireString(body: Record<string, unknown>, field: string, maxLength: number): string {
   const value = body[field];
   if (typeof value !== "string" || value.trim().length === 0) {
@@ -151,6 +226,20 @@ function optionalStringArray(body: Record<string, unknown>, field: string): stri
   return value as string[];
 }
 
+/** Reject a file name that could escape the name it claims to be. */
+function sanitizeFileName(value: string | undefined, fallback: string): string {
+  const trimmed = (value ?? "").trim();
+  if (trimmed.length === 0) return fallback;
+  if (trimmed.length > 255 || /[/\\\u0000]/.test(trimmed)) {
+    throw new HttpError(
+      400,
+      "invalid_field",
+      "File name must be at most 255 characters and contain no path separators",
+    );
+  }
+  return trimmed;
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────
 
 /**
@@ -161,7 +250,11 @@ function optionalStringArray(body: Record<string, unknown>, field: string): stri
  * identity provider. It exists so the documented curl walkthrough works out of
  * the box; set DISABLE_TOKEN_ENDPOINT=true to remove it.
  */
-async function handleToken(request: IncomingMessage, response: ServerResponse): Promise<void> {
+async function handleToken(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: RequestContext,
+): Promise<void> {
   if (process.env.DISABLE_TOKEN_ENDPOINT === "true") {
     throw new HttpError(404, "not_found", "The demo token endpoint is disabled");
   }
@@ -175,7 +268,7 @@ async function handleToken(request: IncomingMessage, response: ServerResponse): 
   }
 
   const expiresInSeconds = 3600;
-  sendJSON(response, 200, {
+  sendJSON(response, context, 200, {
     token: generateToken({ userId, role }, expiresInSeconds),
     tokenType: "Bearer",
     expiresIn: expiresInSeconds,
@@ -186,6 +279,7 @@ async function handleToken(request: IncomingMessage, response: ServerResponse): 
 async function handleChatRequest(
   request: IncomingMessage,
   response: ServerResponse,
+  context: RequestContext,
   deps: ServerDeps,
 ): Promise<void> {
   const body = await readJsonBody(request);
@@ -202,12 +296,22 @@ async function handleChatRequest(
   }
 
   const result = await withObservability(
-    { project: PROJECT, endpoint: "/chat", userId: token.userId },
+    {
+      project: PROJECT,
+      endpoint: "/chat",
+      userId: token.userId,
+      requestId: context.requestId,
+    },
     (observability) => handleChat({ message }, deps, token, observability),
   );
 
   if (result.contexts && result.contexts.length > 0 && deps.evaluateResponse) {
-    deps.evaluateResponse({ question: message, answer: result.answer, contexts: result.contexts });
+    deps.evaluateResponse({
+      question: message,
+      answer: result.answer,
+      contexts: result.contexts,
+      requestId: context.requestId,
+    });
   }
 
   // `contexts` is internal plumbing for evaluation; the client contract is
@@ -217,16 +321,96 @@ async function handleChatRequest(
     citations: result.citations,
     ...(result.toolResult ? { toolResult: result.toolResult } : {}),
   };
-  sendJSON(response, 200, clientResponse);
+  sendJSON(response, context, 200, clientResponse);
+}
+
+/**
+ * Decode the document bytes from the request.
+ *
+ * Three encodings are accepted, because a JSON string cannot carry a PDF:
+ * `Buffer.from(jsonString, "utf-8")` re-encodes every byte above 0x7F, so binary
+ * uploads have to arrive either raw or base64-encoded. Offering only the JSON
+ * `text` field is what made the documented PDF support unreachable.
+ */
+async function readDocument(
+  request: IncomingMessage,
+  url: URL,
+): Promise<{
+  fileBuffer: Buffer;
+  fileName: string;
+  chunkStrategy: string;
+  requestedPermissions: string[];
+}> {
+  const contentType = (request.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (contentType === "application/pdf" || contentType === "application/octet-stream") {
+    const fileBuffer = await readBodyBuffer(request);
+    if (fileBuffer.length === 0) {
+      throw new HttpError(400, "empty_body", "Request body is required");
+    }
+    const header = request.headers["x-file-name"];
+    return {
+      fileBuffer,
+      fileName: sanitizeFileName(
+        typeof header === "string" ? header : (url.searchParams.get("fileName") ?? undefined),
+        "document.pdf",
+      ),
+      chunkStrategy: url.searchParams.get("chunkStrategy") ?? "fixed",
+      requestedPermissions: url.searchParams.getAll("permissions"),
+    };
+  }
+
+  const body = await readJsonBody(request);
+  const hasText = typeof body.text === "string";
+  const hasBase64 = typeof body.fileBase64 === "string";
+
+  if (hasText === hasBase64) {
+    throw new HttpError(
+      400,
+      "invalid_field",
+      "Provide exactly one of 'text' (plain text) or 'fileBase64' (base64-encoded file bytes), " +
+        "or POST the raw bytes with Content-Type: application/pdf",
+    );
+  }
+
+  let fileBuffer: Buffer;
+  let defaultName: string;
+
+  if (hasText) {
+    fileBuffer = Buffer.from(requireString(body, "text", maxBodyBytes()), "utf-8");
+    defaultName = "document.txt";
+  } else {
+    const encoded = requireString(body, "fileBase64", maxBodyBytes());
+    fileBuffer = Buffer.from(encoded, "base64");
+    // Buffer.from silently discards non-base64 characters, so a typo would
+    // otherwise be indexed as truncated garbage rather than reported.
+    if (fileBuffer.length === 0 || fileBuffer.toString("base64").replace(/=+$/, "").length === 0) {
+      throw new HttpError(400, "invalid_field", "Field 'fileBase64' is not valid base64");
+    }
+    defaultName = "document.pdf";
+  }
+
+  return {
+    fileBuffer,
+    fileName: sanitizeFileName(
+      typeof body.fileName === "string" ? body.fileName : undefined,
+      defaultName,
+    ),
+    // A non-string value is passed through verbatim so the caller is told the
+    // field is wrong, rather than having a default silently substituted.
+    chunkStrategy: body.chunkStrategy === undefined ? "fixed" : String(body.chunkStrategy),
+    requestedPermissions: optionalStringArray(body, "permissions") ?? [],
+  };
 }
 
 async function handleIngest(
   request: IncomingMessage,
   response: ServerResponse,
+  context: RequestContext,
+  url: URL,
   deps: ServerDeps,
 ): Promise<void> {
-  const body = await readJsonBody(request);
-  const token = authenticate(bearerToken(request));
+  const token = authorize(request, "ingest");
 
   const security = await securityCheck("", token.userId, PROJECT, token.role, "ingest");
   if (!security.passed) {
@@ -237,14 +421,12 @@ async function handleIngest(
     );
   }
 
-  const text = requireString(body, "text", maxBodyBytes());
-  const fileName =
-    typeof body.fileName === "string" && body.fileName.trim().length > 0
-      ? body.fileName.trim()
-      : "document.txt";
+  const { fileBuffer, fileName, chunkStrategy, requestedPermissions } = await readDocument(
+    request,
+    url,
+  );
 
-  const strategy = body.chunkStrategy ?? "fixed";
-  if (!isChunkStrategy(strategy)) {
+  if (!isChunkStrategy(chunkStrategy)) {
     throw new HttpError(
       400,
       "invalid_field",
@@ -253,24 +435,82 @@ async function handleIngest(
   }
 
   // The uploader is always granted access; extra principals may be added.
-  const requested = optionalStringArray(body, "permissions") ?? [];
-  const permissions = [...new Set([token.userId, ...requested])];
+  const permissions = [...new Set([token.userId, ...requestedPermissions])];
 
   const result = await withObservability(
-    { project: PROJECT, endpoint: "/ingest", userId: token.userId },
+    {
+      project: PROJECT,
+      endpoint: "/ingest",
+      userId: token.userId,
+      requestId: context.requestId,
+    },
     () =>
-      ingestDocument(
-        { fileBuffer: Buffer.from(text, "utf-8"), fileName, permissions },
-        deps.embedder,
-        {
-          strategy,
-          chunkSize: DEFAULT_CHUNK_SIZE,
-          overlap: DEFAULT_OVERLAP,
-        },
-      ),
+      ingestDocument({ fileBuffer, fileName, permissions }, deps.embedder, {
+        strategy: chunkStrategy,
+        chunkSize: DEFAULT_CHUNK_SIZE,
+        overlap: DEFAULT_OVERLAP,
+      }),
   );
 
-  sendJSON(response, 201, { message: "Document ingested", ...result, permissions });
+  sendJSON(response, context, 201, { message: "Document ingested", ...result, permissions });
+}
+
+/**
+ * Delete a document.
+ *
+ * Returns 404 for a document the caller cannot see, rather than 403, so the
+ * endpoint cannot be used to enumerate which document ids exist.
+ */
+async function handleDeleteDocument(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: RequestContext,
+  documentId: string,
+): Promise<void> {
+  const token = authorize(request, "delete");
+
+  const result = await withObservability(
+    {
+      project: PROJECT,
+      endpoint: "/documents/{id}",
+      userId: token.userId,
+      requestId: context.requestId,
+    },
+    () => deleteDocument(documentId, [token.userId, token.role, "default"]),
+  );
+
+  if (!result) {
+    throw new HttpError(404, "not_found", `No document '${documentId}' visible to this caller`);
+  }
+  sendJSON(response, context, 200, { message: "Document deleted", ...result });
+}
+
+/**
+ * Erase the caller's own conversational memory.
+ *
+ * Scoped to the token subject with no way to name another user, so this is
+ * self-service erasure rather than an administrative capability. Without it the
+ * retention story is only a claim: memory accumulates with no way to withdraw it.
+ */
+async function handleDeleteMemory(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: RequestContext,
+  deps: ServerDeps,
+): Promise<void> {
+  const token = authorize(request, "chat");
+
+  await withObservability(
+    {
+      project: PROJECT,
+      endpoint: "/memory",
+      userId: token.userId,
+      requestId: context.requestId,
+    },
+    () => deps.memoryStore.clearMemory(token.userId),
+  );
+
+  sendJSON(response, context, 200, { message: "Memory erased", userId: token.userId });
 }
 
 /**
@@ -280,18 +520,23 @@ async function handleIngest(
  * database is unreachable. A readiness endpoint that returns 200 while its
  * datastore is down is worse than having none: it tells a load balancer to keep
  * sending traffic to an instance that cannot serve it.
+ *
+ * The base payload stays unauthenticated because a Kubernetes probe cannot hold
+ * a token. Spend and latency figures are operational data and are only included
+ * for an authenticated admin.
  */
-async function handleStatus(response: ServerResponse, deps: ServerDeps): Promise<void> {
-  const [corpus, stats, evaluation] = await Promise.all([
-    countChunks().then(
-      (value) => ({ ok: true as const, value }),
-      (error: Error) => ({ ok: false as const, error: error.message }),
-    ),
-    getStats(PROJECT).catch(() => null),
-    getEvalSummary(PROJECT).catch(() => null),
-  ]);
+async function handleStatus(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: RequestContext,
+  deps: ServerDeps,
+): Promise<void> {
+  const corpus = await countChunks().then(
+    (value) => ({ ok: true as const, value }),
+    (error: Error) => ({ ok: false as const, error: error.message }),
+  );
 
-  const body = {
+  const body: Record<string, unknown> = {
     status: corpus.ok ? "ok" : "degraded",
     service: PROJECT,
     model: deps.model,
@@ -302,53 +547,108 @@ async function handleStatus(response: ServerResponse, deps: ServerDeps): Promise
     ...(corpus.ok
       ? { corpus: corpus.value }
       : { error: corpus.error, code: "database_unavailable" }),
-    observability: stats,
-    evaluation,
   };
 
-  sendJSON(response, corpus.ok ? 200 : 503, body);
+  if (isAdmin(request)) {
+    const [stats, evaluation] = await Promise.all([
+      getStats(PROJECT).catch(() => null),
+      getEvalSummary(PROJECT).catch(() => null),
+    ]);
+    body.observability = stats;
+    body.evaluation = evaluation;
+  }
+
+  sendJSON(response, context, corpus.ok ? 200 : 503, body);
 }
 
-async function handleTelemetry(response: ServerResponse): Promise<void> {
+/** Whether the request carries a valid admin token. Never throws. */
+function isAdmin(request: IncomingMessage): boolean {
+  try {
+    const token = authenticate(bearerToken(request));
+    return hasPermission(token.role, "admin");
+  } catch {
+    return false;
+  }
+}
+
+async function handleEval(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: RequestContext,
+): Promise<void> {
+  authorize(request, "admin");
+  const evaluation = await getEvalSummary(PROJECT).catch((error: Error) => ({
+    error: error.message,
+  }));
+  sendJSON(response, context, 200, { project: PROJECT, evaluation });
+}
+
+/**
+ * Recent request ledger.
+ *
+ * Admin-only: latency, spend and per-endpoint volume describe how the service is
+ * being used and by whom, which is not something to hand to an anonymous caller.
+ */
+async function handleTelemetry(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: RequestContext,
+  url: URL,
+): Promise<void> {
+  authorize(request, "admin");
+
+  const requested = Number(url.searchParams.get("limit") ?? 50);
+  const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 500) : 50;
+
   const { getDbAsync } = await import("../../shared/db.js");
   const db = await getDbAsync();
   const result = await db.query(
-    `SELECT id, endpoint, latency_ms, tokens_in, tokens_out, cost_usd, model, status, created_at
+    `SELECT id, request_id, endpoint, latency_ms, tokens_in, tokens_out, cost_usd, model,
+            status, created_at
      FROM request_logs
      WHERE project = $1
      ORDER BY created_at DESC
-     LIMIT 50`,
-    [PROJECT],
+     LIMIT $2`,
+    [PROJECT, limit],
   );
 
-  sendJSON(
-    response,
-    200,
-    result.rows.map((row) => ({
-      queryId: String(row.id),
-      timestamp: (row.created_at as Date).toISOString(),
-      endpoint: row.endpoint as string,
-      latencyMs: Number(row.latency_ms ?? 0),
-      success: row.status === "success",
-      modelId: (row.model as string | null) ?? null,
-      tokensIn: Number(row.tokens_in ?? 0),
-      tokensOut: Number(row.tokens_out ?? 0),
-      costUsd: Number(row.cost_usd ?? 0),
-    })),
-  );
+  const stats = await getStats(PROJECT).catch(() => null);
+  const requests = result.rows.map((row) => ({
+    queryId: String(row.id),
+    requestId: (row.request_id as string | null) ?? null,
+    timestamp: (row.created_at as Date).toISOString(),
+    endpoint: row.endpoint as string,
+    latencyMs: Number(row.latency_ms ?? 0),
+    success: row.status === "success",
+    modelId: (row.model as string | null) ?? null,
+    tokensIn: Number(row.tokens_in ?? 0),
+    tokensOut: Number(row.tokens_out ?? 0),
+    costUsd: Number(row.cost_usd ?? 0),
+  }));
+
+  sendJSON(response, context, 200, { project: PROJECT, observability: stats, requests });
 }
 
 // ── Router ────────────────────────────────────────────────────────────────
 
-const ROUTES = [
-  "POST /token",
-  "POST /chat",
-  "POST /ingest",
-  "GET /health",
-  "GET /status",
-  "GET /eval",
-  "GET /telemetry",
-] as const;
+/** Path patterns, used to distinguish "no such route" from "wrong method". */
+const ROUTE_TABLE: { method: string; path: string | RegExp; label: string }[] = [
+  { method: "POST", path: "/token", label: "POST /token" },
+  { method: "POST", path: "/chat", label: "POST /chat" },
+  { method: "POST", path: "/ingest", label: "POST /ingest" },
+  { method: "DELETE", path: /^\/documents\/[^/]+$/, label: "DELETE /documents/{id}" },
+  { method: "DELETE", path: "/memory", label: "DELETE /memory" },
+  { method: "GET", path: "/health", label: "GET /health" },
+  { method: "GET", path: "/status", label: "GET /status" },
+  { method: "GET", path: "/eval", label: "GET /eval" },
+  { method: "GET", path: "/telemetry", label: "GET /telemetry" },
+];
+
+const ROUTES = ROUTE_TABLE.map((route) => route.label);
+
+function pathMatches(pattern: string | RegExp, path: string): boolean {
+  return typeof pattern === "string" ? pattern === path : pattern.test(path);
+}
 
 export function createCopilotServer(deps: ServerDeps): Server {
   return createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -361,44 +661,86 @@ async function handle(
   response: ServerResponse,
   deps: ServerDeps,
 ): Promise<void> {
+  // Honour a caller-supplied id so a correlation id can span services, but
+  // bound its length: it is echoed in a response header.
+  const inbound = request.headers[REQUEST_ID_HEADER];
+  const context: RequestContext = {
+    requestId:
+      typeof inbound === "string" && inbound.length > 0 && inbound.length <= 200
+        ? inbound
+        : randomUUID(),
+  };
+
   const method = request.method ?? "GET";
-  // Ignore the query string when routing.
-  const path = (request.url ?? "/").split("?")[0].replace(/\/+$/, "") || "/";
+  const url = new URL(request.url ?? "/", "http://localhost");
+  const path = url.pathname.replace(/\/+$/, "") || "/";
 
   if (method === "OPTIONS") {
-    response.writeHead(204, CORS_HEADERS);
+    response.writeHead(204, { "X-Request-Id": context.requestId, ...corsHeaders() });
     response.end();
     return;
   }
 
   try {
-    if (method === "POST" && path === "/token") return await handleToken(request, response);
-    if (method === "POST" && path === "/chat")
-      return await handleChatRequest(request, response, deps);
-    if (method === "POST" && path === "/ingest") return await handleIngest(request, response, deps);
+    if (method === "POST" && path === "/token") {
+      return await handleToken(request, response, context);
+    }
+    if (method === "POST" && path === "/chat") {
+      return await handleChatRequest(request, response, context, deps);
+    }
+    if (method === "POST" && path === "/ingest") {
+      return await handleIngest(request, response, context, url, deps);
+    }
+    if (method === "DELETE" && path.startsWith("/documents/")) {
+      return await handleDeleteDocument(
+        request,
+        response,
+        context,
+        decodeURIComponent(path.slice("/documents/".length)),
+      );
+    }
+    if (method === "DELETE" && path === "/memory") {
+      return await handleDeleteMemory(request, response, context, deps);
+    }
 
     if (method === "GET" && path === "/health") {
-      return sendJSON(response, 200, {
+      return sendJSON(response, context, 200, {
         status: "healthy",
         service: PROJECT,
         timestamp: new Date().toISOString(),
       });
     }
-    if (method === "GET" && path === "/status") return await handleStatus(response, deps);
-    if (method === "GET" && path === "/eval") {
-      const evaluation = await getEvalSummary(PROJECT).catch((error: Error) => ({
-        error: error.message,
-      }));
-      return sendJSON(response, 200, { project: PROJECT, evaluation });
+    if (method === "GET" && path === "/status") {
+      return await handleStatus(request, response, context, deps);
     }
-    if (method === "GET" && path === "/telemetry") return await handleTelemetry(response);
+    if (method === "GET" && path === "/eval") {
+      return await handleEval(request, response, context);
+    }
+    if (method === "GET" && path === "/telemetry") {
+      return await handleTelemetry(request, response, context, url);
+    }
 
-    sendJSON(response, 404, {
+    // A known path reached with the wrong verb is a client mistake worth naming
+    // precisely; 404 would send the caller looking for a route that does exist.
+    const allowed = ROUTE_TABLE.filter((route) => pathMatches(route.path, path)).map(
+      (route) => route.method,
+    );
+    if (allowed.length > 0) {
+      response.setHeader("Allow", [...new Set([...allowed, "OPTIONS"])].join(", "));
+      throw new HttpError(
+        405,
+        "method_not_allowed",
+        `${method} is not supported for ${path}; allowed: ${allowed.join(", ")}`,
+      );
+    }
+
+    sendJSON(response, context, 404, {
       error: `No route for ${method} ${path}`,
       code: "not_found",
+      requestId: context.requestId,
       endpoints: ROUTES,
     });
   } catch (error) {
-    sendError(response, error);
+    sendError(response, context, error);
   }
 }

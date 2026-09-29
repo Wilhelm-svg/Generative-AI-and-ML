@@ -14,7 +14,8 @@ async function llmJudge(prompt: string, apiKey: string): Promise<string> {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
-      model: "llama-3.1-8b-instant", // Use small model for evaluation (cost-aware)
+      // Small model: evaluation runs on every response, so it must stay cheap.
+      model: process.env.EVAL_MODEL ?? "openai/gpt-oss-20b",
       messages: [{ role: "user", content: prompt }],
       temperature: 0,
       max_tokens: 256,

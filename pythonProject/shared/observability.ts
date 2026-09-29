@@ -9,17 +9,38 @@
 
 import { getDbAsync } from "./db.js";
 
-/** Groq list prices in USD per 1M tokens. */
-const COST_PER_1M_TOKENS: Record<string, { input: number; output: number }> = {
-  "llama-3.3-70b-versatile": { input: 0.59, output: 0.79 },
-  "llama-3.1-8b-instant": { input: 0.05, output: 0.08 },
-  "mixtral-8x7b-32768": { input: 0.24, output: 0.24 },
+/**
+ * Groq list prices in USD per 1M tokens.
+ *
+ * An unpriced model yields a cost of 0, which would quietly under-report spend,
+ * so `logRequest` warns once per unknown model rather than staying silent.
+ */
+export const COST_PER_1M_TOKENS: Readonly<Record<string, { input: number; output: number }>> = {
+  "openai/gpt-oss-120b": { input: 0.15, output: 0.75 },
+  "openai/gpt-oss-20b": { input: 0.1, output: 0.5 },
+  "qwen/qwen3.8-27b": { input: 0.29, output: 0.59 },
 };
+
+/**
+ * Whether spend for `model` can be attributed at all.
+ *
+ * Exposed so that callers and tests can assert the pricing table covers the
+ * models actually in use. A model missing from the table costs 0, which looks
+ * like a correct number rather than an absent one — so it is worth checking
+ * deliberately instead of discovering it from a suspiciously cheap invoice.
+ */
+export function isPricedModel(model: string): boolean {
+  return Object.prototype.hasOwnProperty.call(COST_PER_1M_TOKENS, model);
+}
+
+const unpricedModels = new Set<string>();
 
 export interface RequestMetrics {
   project: string;
   endpoint: string;
   userId?: string;
+  /** Correlation id echoed to the caller as X-Request-Id. */
+  requestId?: string;
   latencyMs: number;
   tokensIn?: number;
   tokensOut?: number;
@@ -30,8 +51,18 @@ export interface RequestMetrics {
 
 export function computeCost(model?: string, tokensIn = 0, tokensOut = 0): number {
   if (!model) return 0;
-  const pricing = COST_PER_1M_TOKENS[model];
-  if (!pricing) return 0;
+  // Guarded lookup: a plain `table[model]` also answers for inherited property
+  // names such as "constructor", which would yield a NaN cost rather than 0.
+  const pricing = isPricedModel(model) ? COST_PER_1M_TOKENS[model] : undefined;
+  if (!pricing) {
+    // Report an unpriced model once: silently costing it at zero would make the
+    // spend figures look correct while being wrong.
+    if (!unpricedModels.has(model)) {
+      unpricedModels.add(model);
+      console.warn(`[observability] No price for model '${model}' — cost will be recorded as 0.`);
+    }
+    return 0;
+  }
   return (tokensIn / 1_000_000) * pricing.input + (tokensOut / 1_000_000) * pricing.output;
 }
 
@@ -41,9 +72,10 @@ export async function logRequest(metrics: RequestMetrics): Promise<void> {
     const db = await getDbAsync();
     await db.query(
       `INSERT INTO request_logs
-         (project, endpoint, user_id, latency_ms, tokens_in, tokens_out, cost_usd, model, status, error_msg)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+         (request_id, project, endpoint, user_id, latency_ms, tokens_in, tokens_out, cost_usd, model, status, error_msg)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
       [
+        metrics.requestId ?? null,
         metrics.project,
         metrics.endpoint,
         metrics.userId ?? null,

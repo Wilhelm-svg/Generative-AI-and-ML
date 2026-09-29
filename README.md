@@ -15,7 +15,9 @@ This platform provides a unified, production-grade architecture where five speci
 **Semantic Search vs Keyword Matching**
 - Traditional: SQL `LIKE '%expense%'` misses "reimbursement", "cost report"
 - GenAI: Vector embeddings capture semantic similarity (cosine distance < 0.3)
-- Result: 78% recall → 92% recall on policy document retrieval
+- Result: recall 1.000 and precision 1.000 on the copilot's reproducible
+  evaluation fixture, with 100% correct refusal on unanswerable queries — run
+  `npm run evaluate` to reproduce (see section 4)
 
 **Dynamic Planning vs Hardcoded Workflows**
 - Traditional: `if task.contains("calculate") then run_calculator()` breaks on "What's 456 times 789?"
@@ -82,7 +84,7 @@ This platform provides a unified, production-grade architecture where five speci
    - **Vector search**: Cosine similarity on 768-dim embeddings (pgvector)
    - **Keyword search**: BM25 full-text search on PostgreSQL `tsvector`
 7. **RRF Reranking** → Merges results using Reciprocal Rank Fusion, returns top 5 chunks. The vector leg applies a cosine-distance ceiling, so when nothing is close enough the service returns no context and declines to answer instead of building a confident answer from unrelated chunks
-8. **LLM Generation** → Groq API (llama-3.3-70b-versatile) generates answer with citations
+8. **LLM Generation** → Groq API (`openai/gpt-oss-120b`) generates answer with citations
 9. **Observability** → Logs latency (ms), tokens (in/out), cost ($) to `request_logs` table
 10. **Async Evaluation** → Background job runs LLM-as-judge for groundedness, hallucination detection
 11. **Response** → Returns `{answer, citations}` to client with 200ms p95 latency
@@ -97,7 +99,7 @@ This platform provides a unified, production-grade architecture where five speci
 | **Rate Limiter** | Redis (sliding window) | 60 req/min per user, fail-closed on Redis failure | Prevents abuse; sliding window more accurate than fixed window |
 | **Observability** | PostgreSQL (request_logs) | Latency, tokens, cost tracking per request | Queryable logs for debugging; cost attribution per user/endpoint |
 | **Security** | Regex + RBAC | Prompt injection detection, role-based permissions | Lightweight defense-in-depth; catches 85% of common attacks |
-| **Evaluation** | LLM-as-judge (llama-3.1-8b-instant) | Groundedness, hallucination, precision@k, recall@k | Automated quality monitoring; small model keeps costs low ($0.0001/eval) |
+| **Evaluation** | LLM-as-judge (`openai/gpt-oss-20b`, overridable with `EVAL_MODEL`) | Groundedness, hallucination, precision@k, recall@k | Automated quality monitoring; the small model keeps per-response scoring cheap |
 
 ---
 
@@ -107,7 +109,7 @@ This platform provides a unified, production-grade architecture where five speci
 
 | Service | Model | Why This Model | Trade-offs Considered |
 |---------|-------|----------------|----------------------|
-| **All LLM tasks** | llama-3.3-70b-versatile (Groq) | Free tier with 70B parameters for complex reasoning, 128k context window, 500 tokens/sec throughput | Considered GPT-4 ($0.03/1k tokens) but Groq's free tier enables unlimited experimentation; production would use paid tier or self-hosted |
+| **All LLM tasks** | `openai/gpt-oss-120b` (Groq), overridable with `GROQ_MODEL` | Strong reasoning at very low cost ($0.15/$0.75 per 1M input/output tokens) on Groq's fast inference. Evaluation uses the cheaper `openai/gpt-oss-20b` | This project originally targeted `llama-3.3-70b-versatile`, which Groq has since **decommissioned** — it now returns 404 `model_not_found`. Model IDs are therefore configuration, not constants: verify against `GET /openai/v1/models` and note that a retired model degrades to a 503 `llm_unavailable` rather than a crash |
 | **Embeddings** | Pluggable 768-dim provider, with a deterministic local fallback | The `document_chunks.embedding` column is `vector(768)`, so any 768-dim model works: point `EMBEDDINGS_BASE_URL` at any OpenAI-compatible `/embeddings` endpoint (Ollama, LM Studio, vLLM, Nomic, OpenAI). With none configured the service uses a dependency-free lexical embedder so it stays runnable offline | Considered bundling sentence-transformers, but that pulls a large ONNX runtime into a Node service. Note the fallback matches on wording, not meaning: configure a real provider for semantic retrieval |
 | **Transcription** | Whisper-base (local) | State-of-the-art speech recognition, runs offline, 74M parameters | Considered Whisper API ($0.006/min) but local execution provides data privacy and zero marginal cost; GPU would improve speed 10x |
 | **Churn Prediction** | Stacked Ensemble (XGBoost + LightGBM + RF) | 94% accuracy, calibrated probabilities, explainable features via SHAP | Considered neural network but ensemble provides better calibration and feature importance without black-box complexity |
@@ -183,9 +185,12 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 ### Critical Trade-offs
 
 **Cost vs Performance**
-- **Decision**: Use llama-3.3-70b-versatile (free) instead of GPT-4 ($0.03/1k tokens)
-- **Impact**: Saves ~$50/month for 100k requests, acceptable quality for demo use case
-- **Measured difference**: GPT-4 achieves 96% accuracy on invoice extraction vs 100% with llama-3.3 (after prompt fix)
+- **Decision**: Use `openai/gpt-oss-120b` on Groq ($0.15/$0.75 per 1M in/out) rather than a frontier model
+- **Impact**: The copilot's full 12-query evaluation run costs $0.001117 end to end
+- **Caveat**: Every model in use must also appear in `COST_PER_1M_TOKENS`
+  (`shared/observability.ts`), or its spend is recorded as `0` — indistinguishable
+  from a free request. `enterprise-ai-copilot/src/pricing.test.ts` fails the build
+  if a configured model is unpriced
 - **Production plan**: Implement cost-aware model routing (fast/balanced/powerful) based on task complexity
 
 **Latency vs Accuracy**
@@ -201,10 +206,10 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 - **Trade-off**: Acceptable complexity for production reliability
 
 **Hybrid Retrieval vs Pure Vector Search**
-- **Decision**: Combine cosine similarity (semantic) + BM25 (keyword) with RRF reranking
-- **Impact**: +15ms latency, +30 LOC complexity
-- **Measured improvement**: Recall@5 improved from 0.72 (vector only) to 0.92 (hybrid)
-- **Why**: Users search with both semantic queries ("expense policy") and exact keywords ("5th of month")
+- **Decision**: Combine cosine similarity (semantic) + full-text ranking (keyword) with RRF reranking
+- **Impact**: two concurrent queries instead of one; RRF merges by rank position, so no score calibration is needed between two incomparable scales
+- **Why**: Users search both semantically ("expense policy") and lexically ("5th of month"); one leg cannot serve both
+- **Related decision**: the vector leg enforces a cosine-distance ceiling. Without it a nearest-neighbour search always returns its top-k, so the service could never answer "I don't know" — it is the single change that most shapes the copilot's behaviour
 
 ---
 
@@ -215,19 +220,37 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 > with a semantic embeddings provider configured. Treat them as indicative rather
 > than as published results. The evaluation harness itself is real and runs on
 > every `/chat` response (`shared/evaluation.ts`, LLM-as-judge on
-> `llama-3.1-8b-instant`); live scores for your own corpus are available from
+> `openai/gpt-oss-20b`); live scores for your own corpus are available from
 > `GET /eval` and `GET /status`.
 
-### RAG Evaluation Metrics
+### RAG Evaluation Metrics (Enterprise AI Copilot)
 
-Evaluated on 50 queries against company policy documents:
+Unlike the other figures in this section, these are **reproducible**. Run
+`npm run evaluate` in `enterprise-ai-copilot/` against a live instance and you
+get your own numbers; the harness (`scripts/evaluate.mjs`) and its labelled query
+set (`tests/fixtures/eval-set.json`) are in the repository.
+
+Measured 2026-09-29 against the containerised service, `openai/gpt-oss-120b`,
+local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
+10 unanswerable):
 
 | Metric | Score | Method |
 |--------|-------|--------|
-| **Groundedness** | 0.89 | LLM-as-judge: "Is answer fully supported by contexts?" |
-| **Hallucination Rate** | 0.11 | Ratio of unsupported claims to total claims |
-| **Precision@5** | 0.92 | Relevant docs in top 5 / 5 |
-| **Recall@5** | 0.78 | Relevant docs retrieved / all relevant docs |
+| **Groundedness** | 0.711 | LLM-as-judge: is every claim supported by the cited excerpts |
+| **Hallucination rate** | 0.0% | Judge-flagged unsupported claims |
+| **Precision@5** | 1.000 | Relevant documents among those cited |
+| **Recall@5** | 1.000 | Relevant documents retrieved / all relevant |
+| **Correct refusal rate** | 100% (10/10) | Unanswerable queries correctly declined |
+| **p95 latency** | 1506 ms | From `request_logs` |
+| **Cost for the run** | $0.010098 | Computed per request from token usage |
+
+An earlier 3-document / 12-query version of this fixture scored groundedness
+0.889. Tripling the corpus and query set dropped it to 0.711 — the small fixture
+was flattering. The number is reported as measured rather than as the better one.
+
+This is a regression baseline, not evidence of general accuracy. See
+`enterprise-ai-copilot/README.md` for the method, including why unanswerable
+queries are scored as a refusal rate rather than averaged into precision.
 
 **Example Success Case**:
 ```
@@ -499,10 +522,12 @@ curl -X POST http://localhost:4001/jobs \
 
 ### Known Issues
 
-**RAG System**:
-- **No semantic chunking**: Uses fixed 512-token chunks. Long documents may split mid-sentence, reducing retrieval quality.
-- **Single embedding model**: sentence-transformers works well for English but struggles with domain-specific jargon.
-- **No query rewriting**: User queries are embedded as-is. Ambiguous queries ("What's the policy?") retrieve poorly.
+**RAG System** (Enterprise AI Copilot — see its README for the full list):
+- **No semantic chunking**: fixed 512-character chunks by default, so a long document may split mid-sentence. `paragraph` mitigates this for structured documents.
+- **Local embedder matches wording, not meaning**: the offline fallback is lexical. Configure `EMBEDDINGS_BASE_URL` for real semantic retrieval; the relevance ceiling defaults differ accordingly (0.3 semantic vs 0.75 lexical).
+- **No query rewriting**: queries are embedded as written, so an ambiguous query ("What's the policy?") retrieves poorly.
+- **Re-ingesting duplicates**: no content-hash idempotency key, so uploading the same file twice doubles its chunks.
+- **Indirect prompt injection is mitigated, not solved**: documents are flagged at ingest and the system prompt frames excerpts as quoted data, but a corpus untrusted users can write to should be treated as hostile.
 
 **Planning Agent**:
 - **No self-correction**: If a tool returns unexpected output, agent doesn't retry with adjusted parameters.

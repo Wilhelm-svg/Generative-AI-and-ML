@@ -145,6 +145,20 @@ interface EmbeddingsResponse {
   data?: { embedding: number[] }[];
 }
 
+/**
+ * The provider answered, but the answer is unusable — wrong vector width, or a
+ * different number of vectors than inputs.
+ *
+ * Distinguished from a transport failure because it is deterministic: it means
+ * the configuration is wrong, not that the network hiccuped.
+ */
+export class EmbeddingContractError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EmbeddingContractError";
+  }
+}
+
 function createRemoteEmbedder(
   baseUrl: string,
   model: string,
@@ -176,13 +190,13 @@ function createRemoteEmbedder(
     const payload = (await response.json()) as EmbeddingsResponse;
     const vectors = payload.data?.map((entry) => entry.embedding);
     if (!vectors || vectors.length !== input.length) {
-      throw new Error(
+      throw new EmbeddingContractError(
         `Embeddings provider returned ${vectors?.length ?? 0} vectors for ${input.length} inputs`,
       );
     }
     for (const vector of vectors) {
       if (!Array.isArray(vector) || vector.length !== EMBEDDING_DIMENSIONS) {
-        throw new Error(
+        throw new EmbeddingContractError(
           `Model '${model}' returned ${vector?.length ?? 0}-dimension vectors, ` +
             `but the document_chunks.embedding column is vector(${EMBEDDING_DIMENSIONS}). ` +
             `Choose a ${EMBEDDING_DIMENSIONS}-dimension model or migrate the column.`,
@@ -193,6 +207,13 @@ function createRemoteEmbedder(
   }
 
   const retryable = (error: unknown): boolean => {
+    // A response that arrived but does not meet the contract is a configuration
+    // error: the wrong model is pointed at a vector(768) column, and the next two
+    // attempts will fail identically. Retrying it triples the provider bill,
+    // adds seconds of backoff to a request that cannot succeed, and buries the
+    // diagnostic message behind a second read of an already-consumed body.
+    if (error instanceof EmbeddingContractError) return false;
+
     const status = (error as { status?: number }).status;
     // Retry transient conditions only: rate limits, upstream faults, network.
     return status === undefined || status === 429 || status >= 500;

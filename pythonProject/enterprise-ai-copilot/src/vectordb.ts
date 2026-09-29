@@ -16,6 +16,7 @@
  */
 
 import { getDbAsync, transaction } from "../../shared/db.js";
+import { detectPromptInjection } from "../../shared/security.js";
 import { chunkText, type ChunkOptions } from "./chunking.js";
 import { EMBEDDING_DIMENSIONS, type Embedder } from "./embeddings.js";
 import { reciprocalRankFusion, type RankedItem } from "./ranking.js";
@@ -29,6 +30,12 @@ const INSERT_BATCH_SIZE = 100;
 const CANDIDATE_MULTIPLIER = 2;
 
 export const DEFAULT_TOP_K = 5;
+
+/** Every PDF begins with these five bytes. */
+const PDF_MAGIC = Buffer.from("%PDF-", "latin1");
+
+/** Slice size for the injection scan, below the shared detector's input cap. */
+const INJECTION_SCAN_WINDOW = 8_000;
 
 function toVectorLiteral(embedding: number[]): string {
   return `[${embedding.join(",")}]`;
@@ -44,6 +51,20 @@ async function extractText(request: IngestRequest): Promise<string> {
   }
 
   if (extension === "pdf") {
+    // Check the magic bytes before handing the buffer to the parser. The common
+    // mistake is to send a PDF through a JSON string field, which mangles every
+    // byte above 0x7F; the result is not a PDF and the resulting parser error is
+    // unintelligible. A explicit check turns that into an actionable message.
+    if (!request.fileBuffer.subarray(0, 5).equals(PDF_MAGIC)) {
+      throw new HttpError(
+        422,
+        "unparsable_document",
+        `"${request.fileName}" does not start with the %PDF- signature. ` +
+          `Send PDFs as a raw application/pdf body or as base64 in 'fileBase64' — ` +
+          `a PDF placed in the JSON 'text' field is corrupted by UTF-8 encoding.`,
+      );
+    }
+
     const pdfParse = (await import("pdf-parse")).default;
     try {
       const parsed = await pdfParse(request.fileBuffer);
@@ -69,6 +90,41 @@ export interface IngestResult {
   documentName: string;
   chunksCreated: number;
   embeddingProvider: string;
+  /** Non-fatal observations about the document, surfaced to the uploader. */
+  warnings: string[];
+}
+
+/**
+ * Flag documents that contain prompt-injection phrasing.
+ *
+ * Retrieved excerpts are fed to the model as context, so a document is an
+ * injection vector in its own right — the attacker uploads the payload once and
+ * every later question carries it. This is *indirect* prompt injection, and the
+ * inbound scan on `/chat` does nothing about it because the hostile text never
+ * appears in the user's message.
+ *
+ * Ingestion is deliberately not blocked. A legitimate corpus contains documents
+ * that quote these phrases — a security policy describing prompt injection is
+ * the obvious example — and refusing them would be both wrong and infuriating.
+ * The mitigation that actually holds is at prompt-assembly time, where excerpts
+ * are presented as quoted data rather than instructions. This flag exists so the
+ * upload is visible rather than silent.
+ */
+function documentWarnings(text: string): string[] {
+  const warnings: string[] = [];
+  // Scanned in slices: the shared detector caps the input length it will look at,
+  // and a long document would otherwise be rejected wholesale instead of scanned.
+  for (let offset = 0; offset < text.length; offset += INJECTION_SCAN_WINDOW) {
+    const verdict = detectPromptInjection(text.slice(offset, offset + INJECTION_SCAN_WINDOW));
+    if (!verdict.safe) {
+      warnings.push(
+        "This document contains instruction-like phrasing typical of prompt injection. " +
+          "It was indexed, but review it before sharing it with other principals.",
+      );
+      break;
+    }
+  }
+  return warnings;
 }
 
 /**
@@ -154,6 +210,7 @@ export async function ingestDocument(
     documentName: request.fileName,
     chunksCreated: chunks.length,
     embeddingProvider: embedder.name,
+    warnings: documentWarnings(text),
   };
 }
 
@@ -200,12 +257,21 @@ export async function hybridRetrieve(
        LIMIT $3`,
       [toVectorLiteral(queryEmbedding), principals, candidateLimit, embedder.maxCosineDistance],
     ),
+    // `plainto_tsquery` ANDs every term, so one word absent from a chunk
+    // discards it entirely — "when do I need a receipt?" fails to match a chunk
+    // about receipts purely because it lacks "need". Rewriting the parsed query
+    // from & to | gives any-term matching, and `ts_rank` plus the RRF fusion
+    // below restore precision by ranking rather than by exclusion.
     db.query(
-      `SELECT id, doc_name, chunk_index, chunk_text, permissions
-       FROM document_chunks
+      `WITH q AS (
+         SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS query
+       )
+       SELECT id, doc_name, chunk_index, chunk_text, permissions
+       FROM document_chunks, q
        WHERE permissions && $2::text[]
-         AND to_tsvector('english', chunk_text) @@ plainto_tsquery('english', $1)
-       ORDER BY ts_rank(to_tsvector('english', chunk_text), plainto_tsquery('english', $1)) DESC
+         AND q.query IS NOT NULL
+         AND to_tsvector('english', chunk_text) @@ q.query
+       ORDER BY ts_rank(to_tsvector('english', chunk_text), q.query) DESC
        LIMIT $3`,
       [query, principals, candidateLimit],
     ),
@@ -235,6 +301,58 @@ export async function hybridRetrieve(
         score: item.score,
       },
     ];
+  });
+}
+
+/** Matches the UUID form used by `documents.id`, so a malformed id is a 400 rather than a 500. */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface DeleteResult {
+  documentId: string;
+  documentName: string;
+  chunksDeleted: number;
+}
+
+/**
+ * Delete a document and its chunks.
+ *
+ * Scoped by `principals` for the same reason retrieval is: an authorisation
+ * check that only covers reads lets a caller destroy a document they were never
+ * allowed to see. A document outside the caller's principals is reported as
+ * absent rather than forbidden, so the endpoint cannot be used to probe for
+ * which document ids exist.
+ *
+ * `document_chunks` cascades from `documents`, so one delete removes both.
+ */
+export async function deleteDocument(
+  documentId: string,
+  principals: string[],
+): Promise<DeleteResult | null> {
+  if (!UUID_PATTERN.test(documentId)) {
+    throw new HttpError(400, "invalid_field", `'${documentId}' is not a valid document id`);
+  }
+  if (principals.length === 0) return null;
+
+  return transaction(async (client) => {
+    const owned = await client.query(
+      `SELECT name FROM documents WHERE id = $1 AND permissions && $2::text[]`,
+      [documentId, principals],
+    );
+    const row = owned.rows[0] as { name: string } | undefined;
+    if (!row) return null;
+
+    // Counted before the delete, because the cascade leaves nothing to count.
+    const chunks = await client.query(
+      `SELECT COUNT(*)::int AS total FROM document_chunks WHERE document_id = $1`,
+      [documentId],
+    );
+    await client.query(`DELETE FROM documents WHERE id = $1`, [documentId]);
+
+    return {
+      documentId,
+      documentName: row.name,
+      chunksDeleted: Number((chunks.rows[0] as { total: number }).total),
+    };
   });
 }
 

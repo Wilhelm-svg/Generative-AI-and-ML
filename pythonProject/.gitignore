@@ -37,6 +37,8 @@ htmlcov/
 *.cover
 .tox/
 .nox/
+# Vitest v8 coverage output (HTML report and lcov info).
+coverage/
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Logs (May contain personal file paths)

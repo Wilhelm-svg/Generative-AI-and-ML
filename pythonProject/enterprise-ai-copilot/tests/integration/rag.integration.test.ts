@@ -15,12 +15,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { closeDb, getDbAsync, initDb } from "../../../shared/db.js";
-import { logRequest, getStats } from "../../../shared/observability.js";
-import { resolvePrompt } from "../../../shared/llmops.js";
+import { isPricedModel, logRequest, getStats } from "../../../shared/observability.js";
+import { modelForTier, resolvePrompt } from "../../../shared/llmops.js";
 import { createEmbedder } from "../../src/embeddings.js";
+import { DEFAULT_MODEL } from "../../src/groq.js";
 import { MemoryStore, PostgresKVStore } from "../../src/memory.js";
 import { executeToolCall } from "../../src/tools.js";
-import { countChunks, hybridRetrieve, ingestDocument } from "../../src/vectordb.js";
+import { countChunks, deleteDocument, hybridRetrieve, ingestDocument } from "../../src/vectordb.js";
 
 const POLICY = `Company expense policy.
 
@@ -70,9 +71,10 @@ afterAll(async () => {
   const db = await getDbAsync();
   // Clean up only this run's rows.
   await db.query(`DELETE FROM documents WHERE permissions @> ARRAY[$1]::text[]`, [owner]);
-  await db.query(`DELETE FROM user_memory_kv WHERE user_id = $1`, [owner]);
-  await db.query(`DELETE FROM copilot_records WHERE user_id = $1`, [owner]);
-  await db.query(`DELETE FROM request_logs WHERE user_id = $1`, [owner]);
+  // The owner prefix also covers the derived user ids used by individual tests.
+  await db.query(`DELETE FROM user_memory_kv WHERE user_id LIKE $1`, [`${owner}%`]);
+  await db.query(`DELETE FROM copilot_records WHERE user_id LIKE $1`, [`${owner}%`]);
+  await db.query(`DELETE FROM request_logs WHERE user_id LIKE $1`, [`${owner}%`]);
   await closeDb();
 });
 
@@ -184,28 +186,49 @@ describeIntegration("persistence", () => {
     expect((rows[0].data as { note: string }).note).toBe("integration");
   });
 
-  it("records one request_logs row per call with computed cost", async () => {
+  it("records one request_logs row per call with computed cost and correlation id", async () => {
+    // A model that the pricing table actually covers. Asserting a real price
+    // against an unpriced model is how this test used to pass zero as 0.59.
+    const model = "openai/gpt-oss-120b";
+    expect(isPricedModel(model)).toBe(true);
+
+    const requestId = randomUUID();
     await logRequest({
       project: "enterprise-ai-copilot",
       endpoint: "/integration",
       userId: owner,
+      requestId,
       latencyMs: 12,
       tokensIn: 1_000_000,
-      tokensOut: 0,
-      model: "llama-3.3-70b-versatile",
+      tokensOut: 1_000_000,
+      model,
       status: "success",
     });
 
     const db = await getDbAsync();
-    const { rows } = await db.query(`SELECT cost_usd, model FROM request_logs WHERE user_id = $1`, [
-      owner,
-    ]);
+    const { rows } = await db.query(
+      `SELECT cost_usd, model, request_id FROM request_logs WHERE user_id = $1`,
+      [owner],
+    );
     expect(rows).toHaveLength(1);
-    expect(Number(rows[0].cost_usd)).toBeCloseTo(0.59, 4);
-    expect(rows[0].model).toBe("llama-3.3-70b-versatile");
+    // 1M input at $0.15 + 1M output at $0.75.
+    expect(Number(rows[0].cost_usd)).toBeCloseTo(0.9, 4);
+    expect(rows[0].model).toBe(model);
+    // The correlation id has to survive the round trip, or /telemetry cannot
+    // resolve the id handed to the caller.
+    expect(rows[0].request_id).toBe(requestId);
 
     const stats = await getStats("enterprise-ai-copilot");
     expect(stats.total_requests).toBeGreaterThan(0);
+  });
+
+  it("prices every model the service is configured to call", async () => {
+    // Guards the failure mode this suite previously had: spend silently recorded
+    // as zero because the model in use was missing from the pricing table.
+    for (const tier of ["fast", "balanced", "powerful"] as const) {
+      expect(isPricedModel(modelForTier(tier))).toBe(true);
+    }
+    expect(isPricedModel(DEFAULT_MODEL)).toBe(true);
   });
 
   it("versions the active prompt and reads it back", async () => {
@@ -213,9 +236,70 @@ describeIntegration("persistence", () => {
       "enterprise-ai-copilot",
       "rag-system",
       "fallback prompt",
-      "llama-3.3-70b-versatile",
+      DEFAULT_MODEL,
     );
     expect(prompt.version).toBeGreaterThan(0);
     expect(prompt.content.length).toBeGreaterThan(0);
+  });
+
+  it("appends concurrent interactions without losing any", async () => {
+    // The reason KVStore.update exists: get-then-set drops writes when two turns
+    // from the same user overlap, and the loss is invisible afterwards.
+    const memory = new MemoryStore(new PostgresKVStore());
+    const user = `${owner}-concurrent`;
+    const summaries = Array.from({ length: 8 }, (_, index) => `turn ${index}`);
+
+    await Promise.all(summaries.map((summary) => memory.appendInteraction(user, summary, "user")));
+
+    const loaded = await memory.getMemory(user);
+    expect(loaded?.recentInteractions).toHaveLength(summaries.length);
+    expect([...(loaded?.recentInteractions ?? [])].sort()).toEqual([...summaries].sort());
+
+    await memory.clearMemory(user);
+  });
+});
+
+describeIntegration("deletion", () => {
+  async function ingestScratch(): Promise<string> {
+    const result = await ingestDocument(
+      {
+        fileBuffer: Buffer.from(POLICY, "utf-8"),
+        fileName: "scratch.txt",
+        permissions: [owner],
+      },
+      embedder,
+      { strategy: "paragraph" },
+    );
+    return result.documentId;
+  }
+
+  it("removes a document and cascades to its chunks", async () => {
+    const documentId = await ingestScratch();
+    const before = await countChunks();
+
+    const deleted = await deleteDocument(documentId, principals);
+    expect(deleted?.documentName).toBe("scratch.txt");
+    expect(deleted?.chunksDeleted).toBeGreaterThan(0);
+
+    const after = await countChunks();
+    expect(after.documents).toBe(before.documents - 1);
+    expect(after.chunks).toBe(before.chunks - (deleted?.chunksDeleted ?? 0));
+
+    // Second delete finds nothing, so the endpoint is idempotent.
+    expect(await deleteDocument(documentId, principals)).toBeNull();
+  });
+
+  it("refuses to delete a document the caller cannot see", async () => {
+    const documentId = await ingestScratch();
+
+    // Reported as absent rather than forbidden, so ids cannot be enumerated.
+    expect(await deleteDocument(documentId, [`stranger-${randomUUID()}`])).toBeNull();
+
+    // Still there for someone who can see it.
+    expect(await deleteDocument(documentId, principals)).not.toBeNull();
+  });
+
+  it("rejects a malformed document id before querying", async () => {
+    await expect(deleteDocument("not-a-uuid", principals)).rejects.toThrow(/not a valid document/);
   });
 });
