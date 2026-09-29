@@ -64,7 +64,7 @@ export interface ToolResult {
 
 export interface UserMemory {
   userId: string;
-  role: Role | string;
+  role: Role;
   preferences: Record<string, string>;
   /** Most recent interaction summaries, oldest first. */
   recentInteractions: string[];

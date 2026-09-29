@@ -1,61 +1,134 @@
-import { InMemoryLogger } from './logger.js';
-import { InMemoryToolRegistry } from './toolRegistry.js';
-import { LLMPlanner, StubPlanner } from './planner.js';
-import { ToolExecutor } from './executor.js';
-import { PlanningAgent } from './agent.js';
-import { searchTool } from './tools/search.js';
-import { calculatorTool } from './tools/calculator.js';
-import { httpApiTool } from './tools/httpApi.js';
-import { createAgentServer } from './server.js';
-import { selectModel, savePromptVersion } from '../../shared/llmops.js';
-import { initDb } from '../../shared/db.js';
-import type { AgentResult } from './types.js';
+/**
+ * Entry point: wiring and lifecycle.
+ *
+ * Everything the agent needs is constructed here and injected, so no module
+ * reaches for a global. The previous version built an agent and started an HTTP
+ * listener as import side effects, which made the wiring impossible to exercise
+ * from a test — importing the module bound a port.
+ */
 
-const GROQ_API_KEY = process.env.GROQ_API_KEY ?? "";
-const PORT = parseInt(process.env.PORT ?? "4003", 10);
+import { PlanningAgent } from "./agent.js";
+import { ToolExecutor } from "./executor.js";
+import { InMemoryLogger } from "./logger.js";
+import { LLMPlanner } from "./planner.js";
+import { createAgentServer } from "./server.js";
+import { InMemoryToolRegistry } from "./toolRegistry.js";
+import { calculatorTool } from "./tools/calculator.js";
+import { httpApiTool } from "./tools/httpApi.js";
+import { searchTool } from "./tools/search.js";
+import { DEFAULT_MODEL } from "./groq.js";
+import { closeDb, initDb } from "../../shared/db.js";
+import { savePromptVersion, selectModel } from "../../shared/llmops.js";
+import type { AgentResult, ToolRegistry } from "./types.js";
 
-// ─── Startup validation ───────────────────────────────────────────────────────
-const missingEnv: string[] = [];
-if (!GROQ_API_KEY) missingEnv.push("GROQ_API_KEY");
-if (!process.env.DATABASE_URL) missingEnv.push("DATABASE_URL");
-if (missingEnv.length > 0) {
-  console.error(`[ai-planning-agent] FATAL: Missing required environment variables: ${missingEnv.join(", ")}`);
-  process.exit(1);
-}
+const PROJECT = "ai-planning-agent";
+const SHUTDOWN_GRACE_MS = 10_000;
 
-function buildAgent(model?: string): PlanningAgent {
-  const logger = new InMemoryLogger();
+function buildRegistry(): ToolRegistry {
   const registry = new InMemoryToolRegistry();
   registry.register(searchTool);
   registry.register(calculatorTool);
   registry.register(httpApiTool);
-  const planner = new LLMPlanner(GROQ_API_KEY, model);
-  const executor = new ToolExecutor(registry, logger);
-  return new PlanningAgent(planner, executor, logger);
+  return registry;
 }
 
-async function runAgent(task: string, model: string): Promise<AgentResult> {
-  const agent = buildAgent(model);
-  return agent.run(task);
+/**
+ * One agent per run.
+ *
+ * The logger accumulates that run's audit trail and is returned to the caller,
+ * so sharing an instance across requests would leak one user's task and tool
+ * output into another user's response.
+ */
+function runAgent(apiKey: string, task: string, model: string): Promise<AgentResult> {
+  const logger = new InMemoryLogger();
+  const planner = new LLMPlanner(apiKey, { model });
+  const executor = new ToolExecutor(buildRegistry(), logger);
+  return new PlanningAgent(planner, executor, logger).run(task);
 }
 
-// Export for library use
-export default buildAgent();
-export { InMemoryLogger, InMemoryToolRegistry, LLMPlanner, StubPlanner, ToolExecutor, PlanningAgent };
-export { searchTool, calculatorTool, httpApiTool };
+async function main(): Promise<void> {
+  const apiKey = process.env.GROQ_API_KEY ?? "";
+  const port = Number.parseInt(process.env.PORT ?? "4003", 10);
 
-// Start HTTP server
-const server = createAgentServer(runAgent);
-
-await initDb().catch(e => console.warn('[db] Init failed (no DB?):', e));
-
-server.listen(PORT, () => {
-  console.log(`AI Planning Agent listening on port ${PORT}`);
-  console.log(`Model routing: fast=${selectModel("low")} | balanced=${selectModel("medium")} | powerful=${selectModel("high")}`);
-
-  // Register active prompt version for observability dashboard
-  if (process.env.DATABASE_URL && GROQ_API_KEY) {
-    savePromptVersion("ai-planning-agent", "task-planner", "You are a task planner. Given a task, break it into steps using available tools.", "llama-3.3-70b-versatile")
-      .catch(e => console.warn("[llmops] Failed to save prompt version:", e));
+  // Fail fast and name every missing variable at once, rather than surfacing
+  // them one restart at a time.
+  const missing = [
+    ["GROQ_API_KEY", apiKey],
+    ["DATABASE_URL", process.env.DATABASE_URL],
+  ].filter(([, value]) => !value);
+  if (missing.length > 0) {
+    console.error(
+      `[${PROJECT}] FATAL: missing required environment variables: ` +
+        missing.map(([name]) => name).join(", "),
+    );
+    process.exit(1);
   }
+
+  if (!process.env.JWT_SECRET) {
+    console.warn(
+      `[${PROJECT}] JWT_SECRET is not set — an ephemeral signing key will be generated. ` +
+        `Tokens stay signed and verified, but they do not survive a restart and replicas ` +
+        `will not accept each other's.`,
+    );
+  }
+  if (!process.env.TAVILY_API_KEY) {
+    console.warn(
+      `[${PROJECT}] TAVILY_API_KEY is not set — search falls back to DuckDuckGo's Instant ` +
+        `Answer API, which returns markedly thinner results.`,
+    );
+  }
+
+  await initDb();
+
+  const registry = buildRegistry();
+  const server = createAgentServer({
+    runAgent: (task, model) => runAgent(apiKey, task, model),
+    toolNames: () => registry.names(),
+  });
+
+  server.listen(port, () => {
+    console.log(`[${PROJECT}] listening on port ${port}`);
+    console.log(
+      `[${PROJECT}] planner default ${DEFAULT_MODEL}; routing ` +
+        `low=${selectModel("low")} medium=${selectModel("medium")} high=${selectModel("high")}`,
+    );
+  });
+
+  // Recorded for the observability dashboard. Non-fatal: the service is useful
+  // without prompt-version history.
+  savePromptVersion(
+    PROJECT,
+    "task-planner",
+    "See src/planner.ts SYSTEM_PROMPT — decomposes a task into validated tool steps.",
+    DEFAULT_MODEL,
+  ).catch((error: Error) => console.warn(`[llmops] Could not save prompt version:`, error.message));
+
+  /**
+   * Stop accepting connections, let in-flight runs finish, then close the pool.
+   * A run can hold several tool calls, so an abrupt exit loses an audit trail
+   * that has already been partly written.
+   */
+  const shutdown = (signal: string): void => {
+    console.log(`[${PROJECT}] ${signal} received, shutting down`);
+    const force = setTimeout(() => {
+      console.error(`[${PROJECT}] shutdown timed out after ${SHUTDOWN_GRACE_MS}ms, exiting`);
+      process.exit(1);
+    }, SHUTDOWN_GRACE_MS);
+    force.unref();
+
+    server.close(() => {
+      void closeDb().then(
+        () => process.exit(0),
+        () => process.exit(1),
+      );
+    });
+  };
+
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+}
+
+main().catch((error: Error) => {
+  console.error(`[${PROJECT}] FATAL: failed to start:`, error.message);
+  process.exit(1);
 });

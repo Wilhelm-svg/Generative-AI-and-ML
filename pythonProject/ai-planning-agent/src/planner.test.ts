@@ -1,0 +1,254 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as fc from "fast-check";
+
+const groqChatWithUsage = vi.fn();
+vi.mock("./groq.js", () => ({
+  groqChatWithUsage: (...args: unknown[]) => groqChatWithUsage(...args),
+}));
+
+const { LLMPlanner, MAX_STEPS, StubPlanner, TOOL_CONTRACTS, validatePlan } =
+  await import("./planner.js");
+const { HttpError } = await import("./errors.js");
+
+beforeEach(() => {
+  groqChatWithUsage.mockReset();
+});
+
+const validStep = {
+  index: 0,
+  toolName: "calculator",
+  params: { expression: "2+2" },
+  description: "add",
+};
+
+/**
+ * `validatePlan` is the boundary where model output stops being trusted. Every
+ * malformed shape below is something a model will eventually emit, and each one
+ * would otherwise reach the executor as a confusing tool error or a step that
+ * calls a tool with the wrong arguments.
+ */
+describe("validatePlan", () => {
+  it("accepts a well-formed plan and normalises indices", () => {
+    // Indices are reassigned from position rather than trusted: the executor
+    // reports which step failed using them.
+    const steps = validatePlan({
+      steps: [
+        { ...validStep, index: 7 },
+        { index: 99, toolName: "search", params: { query: "x" }, description: "" },
+      ],
+    });
+
+    expect(steps.map((step) => step.index)).toEqual([0, 1]);
+    expect(steps[0].toolName).toBe("calculator");
+  });
+
+  it("defaults a missing description rather than failing", () => {
+    // Cosmetic field; rejecting a plan over it would be needlessly brittle.
+    const [step] = validatePlan({
+      steps: [{ index: 0, toolName: "search", params: { query: "x" } }],
+    });
+    expect(step.description).toBe("");
+  });
+
+  it("rejects a non-object, or a plan with no steps", () => {
+    for (const candidate of [null, "steps", 42, [], {}, { steps: [] }, { steps: "nope" }]) {
+      expect(() => validatePlan(candidate)).toThrow(HttpError);
+    }
+  });
+
+  it("rejects more steps than the limit", () => {
+    const steps = Array.from({ length: MAX_STEPS + 1 }, () => validStep);
+    expect(() => validatePlan({ steps })).toThrow(new RegExp(`limit is ${MAX_STEPS}`));
+  });
+
+  it("rejects an unknown tool and names the valid ones", () => {
+    expect(() => validatePlan({ steps: [{ ...validStep, toolName: "shell" }] })).toThrow(
+      /unknown tool 'shell'/,
+    );
+    // The message has to list the alternatives, or the operator is left guessing.
+    expect(() => validatePlan({ steps: [{ ...validStep, toolName: "shell" }] })).toThrow(
+      /calculator/,
+    );
+  });
+
+  it("rejects a step with no params object", () => {
+    for (const params of [undefined, null, "x", []]) {
+      expect(() => validatePlan({ steps: [{ ...validStep, params }] })).toThrow(/no params object/);
+    }
+  });
+
+  it("requires each tool's own mandatory parameter", () => {
+    // Catching this here turns an opaque tool error into a precise statement
+    // about which step the model got wrong.
+    expect(() => validatePlan({ steps: [{ ...validStep, params: { wrong: "1+1" } }] })).toThrow(
+      /missing required param 'expression'/,
+    );
+    expect(() =>
+      validatePlan({ steps: [{ index: 0, toolName: "search", params: {}, description: "" }] }),
+    ).toThrow(/missing required param 'query'/);
+    expect(() =>
+      validatePlan({ steps: [{ index: 0, toolName: "http-api", params: {}, description: "" }] }),
+    ).toThrow(/missing required param 'url'/);
+  });
+
+  it("rejects a blank or non-string required parameter", () => {
+    for (const expression of ["", "   ", 42, null]) {
+      expect(() => validatePlan({ steps: [{ ...validStep, params: { expression } }] })).toThrow(
+        /missing required param/,
+      );
+    }
+  });
+
+  it("reports the position of the offending step", () => {
+    expect(() => validatePlan({ steps: [validStep, { ...validStep, toolName: "nope" }] })).toThrow(
+      /Step 1/,
+    );
+  });
+
+  it("classifies every failure as 502, not 500", () => {
+    // A malformed plan is an upstream fault: the provider returned something
+    // unusable. 500 would suggest a defect in this service.
+    try {
+      validatePlan({ steps: [{ ...validStep, toolName: "nope" }] });
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      expect(error).toBeInstanceOf(HttpError);
+      expect((error as InstanceType<typeof HttpError>).status).toBe(502);
+      expect((error as InstanceType<typeof HttpError>).code).toBe("invalid_plan");
+    }
+  });
+
+  it("never returns a step naming a tool outside the registry contract", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            toolName: fc.oneof(
+              fc.constantFrom(...Object.keys(TOOL_CONTRACTS)),
+              fc.string({ maxLength: 12 }),
+            ),
+            params: fc.constant({ expression: "1+1", query: "q", url: "https://example.com" }),
+          }),
+          { minLength: 1, maxLength: MAX_STEPS },
+        ),
+        (steps) => {
+          let result;
+          try {
+            result = validatePlan({ steps });
+          } catch {
+            return true; // rejecting is always acceptable
+          }
+          // If it accepted, every tool must be one the executor can resolve.
+          return result.every((step) => step.toolName in TOOL_CONTRACTS);
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+});
+
+describe("LLMPlanner", () => {
+  function respond(plan: unknown, usage = { tokensIn: 40, tokensOut: 12 }): void {
+    groqChatWithUsage.mockResolvedValue({
+      content: JSON.stringify(plan),
+      ...usage,
+      model: "openai/gpt-oss-120b",
+    });
+  }
+
+  it("requests provider-guaranteed JSON", async () => {
+    // This replaced a cascade of four regexes that tried to recover an object
+    // from prose. Structural validity is the provider's job.
+    respond({ steps: [validStep] });
+    await new LLMPlanner("key").plan("add two numbers");
+
+    const [, , , options] = groqChatWithUsage.mock.calls[0] as [
+      string,
+      string,
+      string,
+      { json: boolean },
+    ];
+    expect(options.json).toBe(true);
+  });
+
+  it("passes the task through and returns usage for cost attribution", async () => {
+    respond({ steps: [validStep] });
+    const plan = await new LLMPlanner("key", { model: "openai/gpt-oss-20b" }).plan("add 2 and 2");
+
+    const [, userMessage, apiKey, options] = groqChatWithUsage.mock.calls[0] as [
+      string,
+      string,
+      string,
+      { model?: string },
+    ];
+    expect(userMessage).toContain("add 2 and 2");
+    expect(apiKey).toBe("key");
+    expect(options.model).toBe("openai/gpt-oss-20b");
+    expect(plan).toMatchObject({ tokensIn: 40, tokensOut: 12, model: "openai/gpt-oss-120b" });
+  });
+
+  it("rejects an empty task without calling the model", async () => {
+    await expect(new LLMPlanner("key").plan("   ")).rejects.toThrow(/non-empty/);
+    expect(groqChatWithUsage).not.toHaveBeenCalled();
+  });
+
+  it("reports unparsable output as an upstream fault", async () => {
+    groqChatWithUsage.mockResolvedValue({
+      content: "I'd be happy to help with that!",
+      tokensIn: 1,
+      tokensOut: 1,
+      model: "m",
+    });
+
+    await expect(new LLMPlanner("key").plan("task")).rejects.toMatchObject({
+      status: 502,
+      code: "invalid_plan",
+    });
+  });
+
+  it("propagates a validation failure rather than substituting a fallback plan", async () => {
+    // Silently running an unrelated plan would be worse than returning the
+    // error: the caller would receive a confident answer to a different task.
+    respond({ steps: [{ ...validStep, toolName: "rm -rf" }] });
+    await expect(new LLMPlanner("key").plan("task")).rejects.toThrow(/unknown tool/);
+  });
+
+  it("instructs the model to route arithmetic to the calculator", async () => {
+    // The failure this guards against is the model answering "15% of 2500" from
+    // its own weights — a plausible number with no computation behind it.
+    respond({ steps: [validStep] });
+    await new LLMPlanner("key").plan("what is 15% of 2500");
+
+    const [systemPrompt] = groqChatWithUsage.mock.calls[0] as [string];
+    expect(systemPrompt).toMatch(/ARITHMETIC/);
+    expect(systemPrompt).toMatch(/never compute a result yourself/);
+    // And it must document the chaining token, or the model will never emit it.
+    expect(systemPrompt).toContain("{{previous}}");
+  });
+});
+
+describe("StubPlanner", () => {
+  it("rejects an empty task", async () => {
+    await expect(new StubPlanner().plan("")).rejects.toThrow(/non-empty/);
+    await expect(new StubPlanner().plan("   ")).rejects.toThrow(/non-empty/);
+  });
+
+  it("produces a plan that passes the real validator", async () => {
+    // Guards against the stub drifting from the contract it stands in for.
+    const plan = await new StubPlanner().plan("anything");
+    expect(() => validatePlan(plan)).not.toThrow();
+  });
+
+  it("indexes steps from zero", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.string({ minLength: 1, maxLength: 80 }).filter((task) => task.trim().length > 0),
+        async (task) => {
+          const plan = await new StubPlanner().plan(task);
+          return plan.steps.every((step, position) => step.index === position);
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+});

@@ -130,11 +130,13 @@ function createLocalEmbedder(maxCosineDistance: number): Embedder {
     name: "local-lexical",
     dimensions: EMBEDDING_DIMENSIONS,
     maxCosineDistance,
-    async embed(text) {
-      return localEmbedding(text);
+    // Synchronous work behind an async interface: `Promise.resolve` rather than
+    // `async` keeps it honest that there is nothing to await here.
+    embed(text) {
+      return Promise.resolve(localEmbedding(text));
     },
-    async embedAll(texts) {
-      return texts.map((text) => localEmbedding(text));
+    embedAll(texts) {
+      return Promise.resolve(texts.map((text) => localEmbedding(text)));
     },
   };
 }

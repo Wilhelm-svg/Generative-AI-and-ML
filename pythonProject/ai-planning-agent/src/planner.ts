@@ -1,139 +1,199 @@
-import type { Planner, Plan } from './types.js';
-import { groqChatWithUsage } from './groq.js';
-import { logRequest } from '../../shared/observability.js';
+/**
+ * Task decomposition.
+ *
+ * The planner's only job is to turn a task into a validated list of steps. It
+ * does not execute anything, and it refuses to emit a plan it cannot vouch for:
+ * an unvalidated plan becomes an executor crash or, worse, a step that calls a
+ * tool with the wrong shape of arguments and reports a confident wrong answer.
+ */
 
-const SYSTEM = `You are a task planner. Given a task, break it into steps using available tools.
-Available tools: search (params: {query}), calculator (params: {expression}), http-api (params: {url, method, body?})
+import { groqChatWithUsage, type ChatOptions } from "./groq.js";
+import { HttpError } from "./errors.js";
+import type { Plan, Planner, Step } from "./types.js";
 
-YOU MUST RESPOND WITH VALID JSON ONLY - NO EXPLANATIONS, NO MARKDOWN, NO EXTRA TEXT.
+/** Tools the planner is allowed to reference, and the parameter each requires. */
+export const TOOL_CONTRACTS: Record<string, { required: string[] }> = {
+  search: { required: ["query"] },
+  calculator: { required: ["expression"] },
+  "http-api": { required: ["url"] },
+};
 
-Response format (COPY THIS EXACTLY):
+export const MAX_STEPS = 4;
+
+/**
+ * The prompt is deliberately blunt about arithmetic.
+ *
+ * Left to itself the model answers "what is 15% of 2500?" from its own weights
+ * and skips the calculator, which is exactly the failure mode a tool-using
+ * agent exists to prevent — it produces a plausible number with no computation
+ * behind it. Naming the rule explicitly is what fixes it; politely listing the
+ * calculator among the available tools does not.
+ */
+const SYSTEM_PROMPT = `You are a task planner. Decompose the user's task into an ordered list of steps, each using exactly one tool.
+
+Respond with a single JSON object of this shape:
 {"steps":[{"index":0,"toolName":"calculator","params":{"expression":"2+2"},"description":"Calculate 2 + 2"}]}
 
+Available tools and their required parameters:
+- "calculator" — params: {"expression": string}. Arithmetic only: + - * / ( ) % ^
+- "search" — params: {"query": string}. Web lookup for facts or current information.
+- "http-api" — params: {"url": string, "method": string, "body"?: object}. Fetch a URL.
+
 Rules:
-- Use 1-3 steps maximum (prefer 1 step when possible)
-- Each step must use exactly one tool
-- toolName must be one of: search, calculator, http-api
-- index starts at 0 and increments by 1
-- params must be a valid JSON object with the correct fields for the tool
+- Use between 1 and ${MAX_STEPS} steps. Prefer the fewest that answer the task.
+- "index" starts at 0 and increases by 1.
+- "toolName" must be exactly one of: calculator, search, http-api.
+- "params" must contain the required parameter for the chosen tool.
+- To use the previous step's output inside a later step, write the literal token {{previous}} in a string parameter. It is replaced with that output before the tool runs.
 
-CRITICAL - Tool Selection Rules:
-- For ANY mathematical calculation, ALWAYS use calculator tool DIRECTLY
-- NEVER use search for math - the calculator handles ALL expressions
-- The calculator can handle: +, -, *, /, ^, (), %, complex nested expressions
-- Only use search for information that requires web lookup (facts, current data, definitions)
+Example of chaining:
+Task: "Work out 15% of 2500, then search for that number"
+{"steps":[{"index":0,"toolName":"calculator","params":{"expression":"2500*0.15"},"description":"Compute 15 percent of 2500"},{"index":1,"toolName":"search","params":{"query":"{{previous}}"},"description":"Search for the computed value"}]}
 
-Examples (RESPOND EXACTLY LIKE THESE):
-Task: "Calculate 25 + 37"
-{"steps":[{"index":0,"toolName":"calculator","params":{"expression":"25+37"},"description":"Calculate 25 + 37"}]}
+ARITHMETIC: never compute a result yourself and never search for it. Any calculation, however simple, must be a "calculator" step with the expression in "params.expression". Do not put the answer in "description".
 
-Task: "Calculate (100 / 4) + 25 * 2"
-{"steps":[{"index":0,"toolName":"calculator","params":{"expression":"(100/4)+25*2"},"description":"Calculate the expression"}]}
+Examples:
+Task: "What is 15% of 2500?"
+{"steps":[{"index":0,"toolName":"calculator","params":{"expression":"2500*0.15"},"description":"Compute 15 percent of 2500"}]}
 
-Task: "Search for Python version"
-{"steps":[{"index":0,"toolName":"search","params":{"query":"latest Python version"},"description":"Search for Python version"}]}
+Task: "Find the latest Node.js LTS version"
+{"steps":[{"index":0,"toolName":"search","params":{"query":"latest Node.js LTS version"},"description":"Look up the current LTS release"}]}
 
-Task: "Fetch data from https://httpbin.org/json"
-{"steps":[{"index":0,"toolName":"http-api","params":{"url":"https://httpbin.org/json","method":"GET"},"description":"Fetch JSON data"}]}
+Task: "Fetch https://example.com/data.json"
+{"steps":[{"index":0,"toolName":"http-api","params":{"url":"https://example.com/data.json","method":"GET"},"description":"Fetch the JSON document"}]}`;
 
-REMEMBER: Respond with ONLY the JSON object, nothing else. No markdown, no code blocks, no explanations.`;
+export interface PlanWithUsage extends Plan {
+  tokensIn: number;
+  tokensOut: number;
+  model: string;
+}
+
+/**
+ * Validate and normalise a decoded plan.
+ *
+ * Exported because this is the boundary where model output stops being trusted,
+ * and that boundary deserves direct tests rather than only being exercised
+ * through a live model call.
+ */
+export function validatePlan(candidate: unknown): Step[] {
+  if (candidate === null || typeof candidate !== "object") {
+    throw new HttpError(502, "invalid_plan", "Planner did not return a JSON object");
+  }
+
+  const steps = (candidate as { steps?: unknown }).steps;
+  if (!Array.isArray(steps) || steps.length === 0) {
+    throw new HttpError(502, "invalid_plan", "Planner returned a plan with no steps");
+  }
+  if (steps.length > MAX_STEPS) {
+    throw new HttpError(
+      502,
+      "invalid_plan",
+      `Planner returned ${steps.length} steps; the limit is ${MAX_STEPS}`,
+    );
+  }
+
+  return steps.map((raw, position) => {
+    if (raw === null || typeof raw !== "object") {
+      throw new HttpError(502, "invalid_plan", `Step ${position} is not an object`);
+    }
+    const step = raw as Partial<Step>;
+
+    if (typeof step.toolName !== "string" || !(step.toolName in TOOL_CONTRACTS)) {
+      throw new HttpError(
+        502,
+        "invalid_plan",
+        `Step ${position} names unknown tool '${String(step.toolName)}'; ` +
+          `expected one of: ${Object.keys(TOOL_CONTRACTS).join(", ")}`,
+      );
+    }
+    if (step.params === null || typeof step.params !== "object" || Array.isArray(step.params)) {
+      throw new HttpError(502, "invalid_plan", `Step ${position} has no params object`);
+    }
+
+    // Catching a missing parameter here turns an opaque tool error into a
+    // precise statement about which step the model got wrong.
+    const params: Record<string, unknown> = step.params;
+    for (const required of TOOL_CONTRACTS[step.toolName].required) {
+      const value = params[required];
+      if (typeof value !== "string" || value.trim().length === 0) {
+        throw new HttpError(
+          502,
+          "invalid_plan",
+          `Step ${position} (${step.toolName}) is missing required param '${required}'`,
+        );
+      }
+    }
+
+    return {
+      // Indices are reassigned from position rather than trusted: the executor
+      // relies on them to report which step failed.
+      index: position,
+      toolName: step.toolName,
+      params,
+      description: typeof step.description === "string" ? step.description : "",
+    };
+  });
+}
 
 export class LLMPlanner implements Planner {
-  constructor(private apiKey: string, private model = "llama-3.3-70b-versatile") {}
+  constructor(
+    private readonly apiKey: string,
+    private readonly options: ChatOptions = {},
+  ) {}
 
-  async plan(task: string): Promise<Plan> {
-    if (!task?.trim()) throw new Error('Task must be a non-empty string');
+  async plan(task: string): Promise<PlanWithUsage> {
+    if (!task.trim()) throw new Error("Task must be a non-empty string");
 
-    const result = await groqChatWithUsage(SYSTEM, `Task: ${task}`, this.apiKey, this.model);
-    const raw = result.content;
+    // `json: true` asks the provider to guarantee syntactically valid JSON,
+    // which replaced a cascade of four regexes that tried to recover an object
+    // from prose. Structural validity is the provider's problem; semantic
+    // validity is still ours, below.
+    const result = await groqChatWithUsage(SYSTEM_PROMPT, `Task: ${task}`, this.apiKey, {
+      ...this.options,
+      json: true,
+    });
 
-    // Debug: Log raw LLM response
-    console.log('[PLANNER] Raw LLM response:', raw.substring(0, 500));
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(result.content);
+    } catch {
+      throw new HttpError(
+        502,
+        "invalid_plan",
+        "Planner response was not valid JSON despite requesting JSON output",
+      );
+    }
 
-    // Log token usage
-    logRequest({
-      project: "ai-planning-agent",
-      endpoint: "/plan",
-      latencyMs: 0,
+    return {
+      steps: validatePlan(decoded),
       tokensIn: result.tokensIn,
       tokensOut: result.tokensOut,
       model: result.model,
-      status: "success",
-    }).catch(() => {});
-
-    // Extract JSON from response (handle markdown code blocks)
-    // Try to find JSON between code blocks first
-    let jsonStr = raw.trim();
-    console.log('[PLANNER] Extracting JSON from raw response...');
-    
-    // Remove any markdown code blocks
-    const codeBlockMatch = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
-    if (codeBlockMatch) {
-      jsonStr = codeBlockMatch[1].trim();
-      console.log('[PLANNER] Found JSON in code block');
-    } else if (jsonStr.startsWith('{') && jsonStr.includes('}')) {
-      // Response is likely pure JSON - find the complete JSON object
-      const firstBrace = jsonStr.indexOf('{');
-      const lastBrace = jsonStr.lastIndexOf('}');
-      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-        jsonStr = jsonStr.substring(firstBrace, lastBrace + 1);
-        console.log('[PLANNER] Extracted JSON from response (first { to last })');
-      }
-    } else {
-      // Try to extract JSON object with proper nesting support
-      const jsonMatch = raw.match(/\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}/);
-      if (jsonMatch) {
-        jsonStr = jsonMatch[0];
-        console.log('[PLANNER] Extracted JSON with nested regex');
-      }
-    }
-
-    let parsed: Plan;
-    try {
-      parsed = JSON.parse(jsonStr) as Plan;
-      console.log('[PLANNER] Successfully parsed plan:', JSON.stringify(parsed));
-    } catch (err) {
-      console.error('[PLANNER] JSON parse failed:', err);
-      console.error('[PLANNER] Attempted to parse:', jsonStr.substring(0, 300));
-      
-      // Last resort: try to find any valid JSON object
-      const allMatches = raw.match(/\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g);
-      if (allMatches && allMatches.length > 0) {
-        // Try each match until one parses successfully
-        for (const match of allMatches) {
-          try {
-            parsed = JSON.parse(match) as Plan;
-            if (parsed.steps && Array.isArray(parsed.steps)) {
-              console.log('[PLANNER] Found valid plan in fallback match');
-              break;
-            }
-          } catch {
-            continue;
-          }
-        }
-        if (!parsed!) {
-          throw new Error(`Failed to parse LLM JSON after trying all matches. Raw: ${raw.substring(0, 200)}`);
-        }
-      } else {
-        throw new Error(`LLM returned no valid JSON. Raw response: ${raw.substring(0, 200)}`);
-      }
-    }
-    if (!parsed.steps?.length) throw new Error('LLM returned an empty plan');
-
-    // Ensure indices are correct
-    parsed.steps = parsed.steps.map((s, i) => ({ ...s, index: i }));
-    return parsed;
+    };
   }
 }
 
-// Kept for tests
+/**
+ * Fixed two-step plan, for exercising the agent without a model call.
+ *
+ * Used by the test suite and by the offline demo path; it is not a fallback for
+ * a failed planner, because silently substituting an unrelated plan for the
+ * user's task would be worse than returning the error.
+ */
 export class StubPlanner implements Planner {
+  // Async to satisfy the Planner contract; there is nothing to await.
+  // eslint-disable-next-line @typescript-eslint/require-await
   async plan(task: string): Promise<Plan> {
-    if (!task?.trim()) throw new Error('Task must be a non-empty string');
+    if (!task.trim()) throw new Error("Task must be a non-empty string");
     return {
       steps: [
-        { index: 0, toolName: 'search', params: { query: task }, description: `Search: ${task}` },
-        { index: 1, toolName: 'http-api', params: { url: 'https://httpbin.org/get', method: 'GET' }, description: 'Fetch result' },
+        { index: 0, toolName: "search", params: { query: task }, description: `Search: ${task}` },
+        {
+          index: 1,
+          toolName: "calculator",
+          params: { expression: "1+1" },
+          description: "Trivial calculation",
+        },
       ],
     };
   }

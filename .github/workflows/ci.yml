@@ -107,8 +107,17 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U ai -d ai_platform"
           --health-interval 10s --health-timeout 5s --health-retries 5
+      # Required by the planning agent's integration tests: the sliding-window
+      # rate limiter fails CLOSED, so without Redis every /run is rejected.
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s --health-timeout 5s --health-retries 5
     env:
       DATABASE_URL: postgresql://ai:ai_secret@localhost:5432/ai_platform
+      REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -127,13 +136,28 @@ jobs:
       - run: npm ci
         working-directory: pythonProject/enterprise-ai-copilot
 
-      - name: Build
+      - name: Build enterprise-ai-copilot
         run: npm run build
         working-directory: pythonProject/enterprise-ai-copilot
 
-      - name: Integration tests
+      - name: Integration tests (enterprise-ai-copilot)
         run: npm run test:integration
         working-directory: pythonProject/enterprise-ai-copilot
+
+      - run: npm ci
+        working-directory: pythonProject/ai-planning-agent
+
+      - name: Build ai-planning-agent
+        run: npm run build
+        working-directory: pythonProject/ai-planning-agent
+
+      # Catches the class of bug that left this service inserting into columns
+      # that did not exist: every unit test mocked the database and passed.
+      - name: Integration tests (ai-planning-agent)
+        run: npm run test:integration
+        working-directory: pythonProject/ai-planning-agent
+        env:
+          JWT_SECRET: ci-integration-secret
 
 
   # ── Python service ───────────────────────────────────────────────────────

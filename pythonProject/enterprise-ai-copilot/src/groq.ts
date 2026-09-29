@@ -20,7 +20,10 @@ const GROQ_BASE_URL = process.env.GROQ_BASE_URL ?? "https://api.groq.com/openai/
  * against `GET /openai/v1/models` before changing it, and note that a retired
  * model surfaces as a 503 `llm_unavailable` rather than a crash.
  */
-export const DEFAULT_MODEL = process.env.GROQ_MODEL ?? "openai/gpt-oss-120b";
+// `||` rather than `??`: docker compose passes through `GROQ_MODEL=` as an empty
+// string for variables absent from .env, and `??` treats "" as a real value —
+// which silently made the model name blank.
+export const DEFAULT_MODEL = process.env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const CIRCUIT_NAME = "groq-chat";

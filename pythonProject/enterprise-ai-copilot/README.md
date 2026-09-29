@@ -225,9 +225,13 @@ endpoint cannot be used to enumerate which document ids exist.
 
 | Role | Permissions |
 |---|---|
-| `admin` | chat, ingest, delete, admin, send_email, write_db_record |
-| `user` | chat, ingest, send_email, write_db_record |
+| `admin` | chat, execute, ingest, delete, admin, send_email, write_db_record |
+| `user` | chat, execute, ingest, send_email, write_db_record |
 | `readonly` | chat only |
+
+`execute` is unused by this service. It gates agent runs in the planning agent,
+where invoking external tools is a distinct capability from chatting — so a role
+named "readonly" cannot trigger outbound HTTP writes.
 
 Tool permissions are derived from the role by `shared/security.ts`, so RBAC has a
 single source of truth rather than being asserted independently per token.
@@ -422,6 +426,15 @@ the suite currently sits at 91.6 / 88.6 / 98.2. Thresholds are set just under th
 achieved numbers on purpose — one set far below never fires, and one set above
 fails the build until somebody lowers it. `src/index.ts` is excluded because it
 starts a server on import.
+
+> **`npm audit` reports 8 dev-tree advisories; the shipped image reports 0.**
+> They trace to the test runner (`vitest` → `vite` → `esbuild`, `@vitest/mocker`)
+> and to `pdf-parse`'s transitive `glob`, and the vitest ones concern a dev server
+> this project never starts (`vitest --run`, no watch mode). `npm ci --omit=dev`,
+> which is what the Dockerfile's runtime stage does, installs 23 packages and
+> finds nothing. The advertised fix is `vitest@5`, a two-major jump across a
+> config API that changed twice; that is a deliberate follow-up rather than
+> something to land alongside unrelated work. Verify with `npm audit --omit=dev`.
 
 The unit suite is dependency-free so it runs on a clean checkout. `fast-check`
 property tests cover the parts where example-based tests are weakest: cosine

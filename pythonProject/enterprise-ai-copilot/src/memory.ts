@@ -7,6 +7,7 @@
  * makes an erasure request tractable.
  */
 
+import type { Role } from "../../shared/security.js";
 import type { UserMemory } from "./types.js";
 
 /** Interactions retained per user. */
@@ -48,25 +49,30 @@ export class InMemoryKVStore implements KVStore {
     return `${userId}\u0000${key}`;
   }
 
-  async get(userId: string, key: string): Promise<string | null> {
+  // These three are synchronous Map operations behind the async KVStore
+  // interface. `Promise.resolve` rather than `async` keeps it visible that no
+  // I/O happens here — only the Postgres implementation actually awaits.
+  get(userId: string, key: string): Promise<string | null> {
     const entry = this.entries.get(InMemoryKVStore.compositeKey(userId, key));
-    if (!entry) return null;
+    if (!entry) return Promise.resolve(null);
     if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
       this.entries.delete(InMemoryKVStore.compositeKey(userId, key));
-      return null;
+      return Promise.resolve(null);
     }
-    return entry.value;
+    return Promise.resolve(entry.value);
   }
 
-  async set(userId: string, key: string, value: string, ttlSeconds?: number): Promise<void> {
+  set(userId: string, key: string, value: string, ttlSeconds?: number): Promise<void> {
     this.entries.set(InMemoryKVStore.compositeKey(userId, key), {
       value,
       expiresAt: ttlSeconds === undefined ? null : Date.now() + ttlSeconds * 1000,
     });
+    return Promise.resolve();
   }
 
-  async delete(userId: string, key: string): Promise<void> {
+  delete(userId: string, key: string): Promise<void> {
     this.entries.delete(InMemoryKVStore.compositeKey(userId, key));
+    return Promise.resolve();
   }
 
   /**
@@ -116,8 +122,8 @@ export class PostgresKVStore implements KVStore {
        WHERE user_id = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > NOW())`,
       [userId, key],
     );
-    const row = result.rows[0];
-    return row ? (row.value as string) : null;
+    const [row] = result.rows as { value: string }[];
+    return row ? row.value : null;
   }
 
   async set(userId: string, key: string, value: string, ttlSeconds?: number): Promise<void> {
@@ -223,7 +229,7 @@ export class MemoryStore {
   async appendInteraction(
     userId: string,
     summary: string,
-    role = "user",
+    role: Role = "user",
     maxInteractions = MAX_INTERACTIONS,
   ): Promise<void> {
     await this.kv.update(userId, MEMORY_KEY, (raw) => {

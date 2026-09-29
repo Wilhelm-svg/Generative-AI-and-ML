@@ -1,48 +1,98 @@
-import type { Agent, AgentResult, Planner, Executor, Logger } from './types.js';
+/**
+ * Agent loop: plan, then execute each step in order, stopping at the first
+ * failure.
+ *
+ * Deliberately linear. There is no self-correction or replanning — a failed step
+ * ends the run with the step index and the tool's own error, rather than the
+ * agent improvising. That is a real limitation, documented in the README, and it
+ * is preferred to a retry loop that can spend unbounded tokens reacting to a
+ * failure it cannot fix.
+ */
+
+import type { Agent, AgentResult, Executor, Logger, Planner, PlanUsage } from "./types.js";
+
+function usageOf(plan: unknown): PlanUsage | undefined {
+  if (plan === null || typeof plan !== "object") return undefined;
+  const candidate = plan as Partial<PlanUsage>;
+  return typeof candidate.model === "string" &&
+    typeof candidate.tokensIn === "number" &&
+    typeof candidate.tokensOut === "number"
+    ? { tokensIn: candidate.tokensIn, tokensOut: candidate.tokensOut, model: candidate.model }
+    : undefined;
+}
 
 export class PlanningAgent implements Agent {
   constructor(
-    private planner: Planner,
-    private executor: Executor,
-    private logger: Logger,
+    private readonly planner: Planner,
+    private readonly executor: Executor,
+    private readonly logger: Logger,
   ) {}
 
   async run(task: string): Promise<AgentResult> {
-    // Plan
     let plan;
     try {
       plan = await this.planner.plan(task);
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      return { success: false, error, logs: this.logger.getEntries() };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.log({ event: "summary", message: `Planning failed: ${message}` });
+      return {
+        success: false,
+        error: message,
+        plannedSteps: 0,
+        logs: this.logger.getEntries(),
+      };
     }
 
-    // Log the plan
-    this.logger.log({ event: 'plan', message: `Plan with ${plan.steps.length} step(s)`, output: plan });
+    const usage = usageOf(plan);
+    this.logger.log({
+      event: "plan",
+      message: `Plan with ${plan.steps.length} step(s)`,
+      output: plan.steps,
+    });
 
-    // Execute steps in order
     let context: { previousResult?: unknown } = {};
     for (const step of plan.steps) {
       const result = await this.executor.execute(step, context);
+
       if (!result.success) {
-        this.logger.log({ event: 'summary', message: `Failed at step ${step.index}: ${result.error}` });
+        const message = `Failed at step ${step.index} (${step.toolName}): ${result.error}`;
+        this.logger.log({ event: "summary", message });
         return {
           success: false,
           error: result.error,
           failedStep: step.index,
+          plannedSteps: plan.steps.length,
           logs: this.logger.getEntries(),
+          ...(usage ? { usage } : {}),
         };
       }
+
       context = { previousResult: result.output };
     }
 
-    const summary = `Completed ${plan.steps.length} step(s) successfully. Last output: ${JSON.stringify(context.previousResult)}`;
-    this.logger.log({ event: 'summary', message: summary });
+    const summary = summarise(plan.steps.length, context.previousResult);
+    this.logger.log({ event: "summary", message: summary });
 
     return {
       success: true,
       summary,
+      plannedSteps: plan.steps.length,
       logs: this.logger.getEntries(),
+      ...(usage ? { usage } : {}),
     };
   }
+}
+
+/** Longest final output to inline in the summary before truncating. */
+const MAX_SUMMARY_OUTPUT = 500;
+
+function summarise(stepCount: number, finalOutput: unknown): string {
+  // Bounded, because a search step's output can be several kilobytes and the
+  // summary is written to a database column and returned in every response.
+  const rendered = JSON.stringify(finalOutput) ?? "null";
+  const output =
+    rendered.length > MAX_SUMMARY_OUTPUT
+      ? `${rendered.slice(0, MAX_SUMMARY_OUTPUT)}… (truncated)`
+      : rendered;
+  return `Completed ${stepCount} step(s). Final output: ${output}`;
 }

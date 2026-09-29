@@ -129,7 +129,7 @@ async function appendToRecordFile(record: unknown): Promise<number> {
     let records: unknown[] = [];
     try {
       const existing = await readFile(filePath, "utf-8");
-      const parsed = JSON.parse(existing);
+      const parsed: unknown = JSON.parse(existing);
       if (Array.isArray(parsed)) records = parsed;
     } catch {
       // Missing or corrupt file: start a fresh array rather than failing the call.
@@ -161,9 +161,10 @@ async function writeDbRecord(
         `INSERT INTO copilot_records (user_id, data) VALUES ($1, $2::jsonb) RETURNING id`,
         [userId, JSON.stringify(record)],
       );
+      const [inserted] = result.rows as { id: string | number }[];
       return {
         success: true,
-        message: `Record ${result.rows[0].id as string} written to PostgreSQL`,
+        message: `Record ${String(inserted.id)} written to PostgreSQL`,
       };
     } catch (error) {
       console.warn(

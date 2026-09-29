@@ -1,0 +1,255 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as fc from "fast-check";
+import { PREVIOUS_RESULT_TOKEN, resolveParams, ToolExecutor } from "./executor.js";
+import { InMemoryLogger } from "./logger.js";
+import { InMemoryToolRegistry } from "./toolRegistry.js";
+import { resetCircuit } from "../../shared/llmops.js";
+import type { Step, Tool } from "./types.js";
+
+/** Unique per test, so the shared circuit-breaker registry cannot leak state. */
+let counter = 0;
+const uniqueName = (): string => `tool-${++counter}-${Math.random().toString(36).slice(2)}`;
+
+/** Real backoff would dominate the suite; the delay itself is not under test. */
+const FAST = { baseDelayMs: 1 };
+
+function harness(...tools: Tool[]): { executor: ToolExecutor; logger: InMemoryLogger } {
+  const logger = new InMemoryLogger();
+  const registry = new InMemoryToolRegistry();
+  for (const tool of tools) registry.register(tool);
+  return { executor: new ToolExecutor(registry, logger, FAST), logger };
+}
+
+const step = (toolName: string, params: Record<string, unknown> = {}): Step => ({
+  index: 0,
+  toolName,
+  params,
+  description: "",
+});
+
+beforeEach(() => {
+  resetCircuit();
+});
+
+describe("resolveParams", () => {
+  it("leaves params untouched when no token is present", () => {
+    const params = { expression: "2+2", nested: { a: [1, 2] } };
+    // Same reference: no needless cloning on the common path.
+    expect(resolveParams(params, { previousResult: "ignored" })).toBe(params);
+  });
+
+  it("substitutes the previous result into a string parameter", () => {
+    const resolved = resolveParams(
+      { query: `population of ${PREVIOUS_RESULT_TOKEN}` },
+      { previousResult: "Tokyo" },
+    );
+    expect(resolved.query).toBe("population of Tokyo");
+  });
+
+  it("unwraps a calculator result to its bare value", () => {
+    // The following step wants the number, not `{"expression":"...","result":375}`.
+    const resolved = resolveParams(
+      { query: PREVIOUS_RESULT_TOKEN },
+      { previousResult: { expression: "2500*0.15", result: 375 } },
+    );
+    expect(resolved.query).toBe("375");
+  });
+
+  it("serialises a structured previous result", () => {
+    const resolved = resolveParams({ query: PREVIOUS_RESULT_TOKEN }, { previousResult: { a: 1 } });
+    expect(resolved.query).toBe('{"a":1}');
+  });
+
+  it("substitutes inside nested objects and arrays", () => {
+    const resolved = resolveParams(
+      { body: { items: [PREVIOUS_RESULT_TOKEN, "static"] } },
+      { previousResult: "X" },
+    );
+    expect(resolved).toEqual({ body: { items: ["X", "static"] } });
+  });
+
+  it("renders an absent previous result as empty rather than 'undefined'", () => {
+    // The literal string "undefined" reaching a search query is a silent bug.
+    expect(resolveParams({ query: PREVIOUS_RESULT_TOKEN }, {}).query).toBe("");
+    expect(resolveParams({ query: PREVIOUS_RESULT_TOKEN }, { previousResult: null }).query).toBe(
+      "",
+    );
+  });
+
+  it("replaces every occurrence", () => {
+    const resolved = resolveParams(
+      { query: `${PREVIOUS_RESULT_TOKEN} and ${PREVIOUS_RESULT_TOKEN}` },
+      { previousResult: "A" },
+    );
+    expect(resolved.query).toBe("A and A");
+  });
+
+  it("never leaves the token behind for any string previous result", () => {
+    fc.assert(
+      fc.property(fc.string({ maxLength: 40 }), (previous) => {
+        const resolved = resolveParams(
+          { query: PREVIOUS_RESULT_TOKEN },
+          { previousResult: previous },
+        );
+        return !String(resolved.query).includes(PREVIOUS_RESULT_TOKEN);
+      }),
+      { numRuns: 200 },
+    );
+  });
+});
+
+describe("step validation", () => {
+  it("rejects a step with no tool name, params or index, without invoking anything", async () => {
+    const invoke = vi.fn();
+    const name = uniqueName();
+    const { executor } = harness({ name, invoke });
+
+    for (const malformed of [
+      { index: 0, toolName: "", params: {}, description: "" },
+      {
+        index: 0,
+        toolName: name,
+        params: null as unknown as Record<string, unknown>,
+        description: "",
+      },
+      { index: undefined as unknown as number, toolName: name, params: {}, description: "" },
+    ]) {
+      const result = await executor.execute(malformed, {});
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/Invalid step/);
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("reports an unregistered tool by name", async () => {
+    const { executor, logger } = harness();
+    const result = await executor.execute(step("ghost"), {});
+
+    expect(result).toMatchObject({ success: false });
+    expect(result.error).toMatch(/Tool not found: ghost/);
+    expect(logger.getEntries().map((entry) => entry.event)).toEqual(["step_error"]);
+  });
+});
+
+describe("execution outcomes", () => {
+  it("returns the tool output and logs start, end and a duration", async () => {
+    const name = uniqueName();
+    const { executor, logger } = harness({ name, invoke: async () => ({ value: 42 }) });
+
+    const result = await executor.execute(step(name, { a: 1 }), {});
+
+    expect(result).toEqual({ success: true, output: { value: 42 } });
+    const events = logger.getEntries();
+    expect(events.map((entry) => entry.event)).toEqual(["step_start", "step_end"]);
+    expect(events[0].input).toEqual({ a: 1 });
+    expect(events[1].durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("treats a tool that resolves with nothing as a failure", async () => {
+    // Letting this count as success means the next step builds on an empty value.
+    for (const value of [undefined, null]) {
+      const name = uniqueName();
+      const { executor } = harness({ name, invoke: async () => value });
+      const result = await executor.execute(step(name), {});
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/returned no output/);
+    }
+  });
+
+  it("never throws, whatever the tool does", async () => {
+    // The agent reasons about a failed step; an exception would unwind the run
+    // and lose the audit trail already collected.
+    const cases = [
+      () => Promise.reject(new Error("boom")),
+      () => Promise.reject("a bare string"),
+      () => {
+        throw new Error("synchronous");
+      },
+    ];
+
+    for (const invoke of cases) {
+      const name = uniqueName();
+      const { executor } = harness({ name, invoke: invoke as Tool["invoke"] });
+      const result = await executor.execute(step(name), {});
+      expect(result.success).toBe(false);
+      expect(typeof result.error).toBe("string");
+    }
+  });
+
+  it("retries a failing tool up to three attempts", async () => {
+    const name = uniqueName();
+    let calls = 0;
+    const { executor } = harness({
+      name,
+      invoke: async () => {
+        calls++;
+        throw new Error("flaky");
+      },
+    });
+
+    const result = await executor.execute(step(name), {});
+
+    expect(result.success).toBe(false);
+    expect(calls).toBe(3);
+  });
+
+  it("succeeds once a flaky tool recovers", async () => {
+    const name = uniqueName();
+    let calls = 0;
+    const { executor } = harness({
+      name,
+      invoke: async () => {
+        if (++calls < 3) throw new Error("not yet");
+        return "recovered";
+      },
+    });
+
+    const result = await executor.execute(step(name), {});
+
+    expect(result).toEqual({ success: true, output: "recovered" });
+    expect(calls).toBe(3);
+  });
+
+  it("opens the circuit after repeated failures and stops calling the tool", async () => {
+    const name = uniqueName();
+    let calls = 0;
+    const { executor } = harness({
+      name,
+      invoke: async () => {
+        calls++;
+        throw new Error("down");
+      },
+    });
+
+    // Each execute() exhausts its retries and counts as one circuit failure.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await executor.execute(step(name), {});
+    }
+    const callsBeforeOpen = calls;
+
+    const result = await executor.execute(step(name), {});
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/[Cc]ircuit/);
+    // The point of the breaker: no further traffic reaches the failing tool.
+    expect(calls).toBe(callsBeforeOpen);
+  });
+
+  it("passes the resolved params, not the raw ones, to the tool", async () => {
+    const name = uniqueName();
+    const seen: Record<string, unknown>[] = [];
+    const { executor } = harness({
+      name,
+      invoke: async (params) => {
+        seen.push(params);
+        return "ok";
+      },
+    });
+
+    await executor.execute(step(name, { query: PREVIOUS_RESULT_TOKEN }), {
+      previousResult: "substituted",
+    });
+
+    expect(seen[0]).toEqual({ query: "substituted" });
+  });
+});

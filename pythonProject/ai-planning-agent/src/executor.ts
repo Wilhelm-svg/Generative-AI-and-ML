@@ -1,73 +1,192 @@
-import type { Executor, Step, ExecutionContext, StepResult, ToolRegistry, Logger } from './types.js';
-import { withRetry, circuitBreaker } from '../../shared/llmops.js';
+/**
+ * Step execution.
+ *
+ * Wraps each tool call in validation, retry and a circuit breaker, and records
+ * the outcome. A step never throws: a failed tool is a result the agent has to
+ * reason about, not an exception that unwinds the run.
+ */
 
-// ── Step validation ───────────────────────────────────────────────────────
+import { circuitBreaker, withRetry } from "../../shared/llmops.js";
+import type {
+  ExecutionContext,
+  Executor,
+  Logger,
+  Step,
+  StepResult,
+  ToolRegistry,
+} from "./types.js";
 
-function validateStep(step: Step): { valid: boolean; reason?: string } {
-  if (!step.toolName) return { valid: false, reason: "Step missing toolName" };
-  if (!step.params || typeof step.params !== "object") return { valid: false, reason: "Step missing params" };
-  if (typeof step.index !== "number") return { valid: false, reason: "Step missing index" };
-  return { valid: true };
+/**
+ * Retry and breaker budget.
+ *
+ * Exposed as constructor options rather than hard-coded because the right values
+ * are a deployment decision: a tool calling a flaky third-party API wants more
+ * attempts than one hitting a local service, and an operator should be able to
+ * tune that without a code change.
+ */
+export interface ExecutorOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  failureThreshold?: number;
+  resetTimeoutMs?: number;
 }
 
-function validateOutput(output: unknown, step: Step): { valid: boolean; reason?: string } {
-  if (output === undefined || output === null) {
-    return { valid: false, reason: `Tool '${step.toolName}' returned null/undefined` };
+const DEFAULTS: Required<ExecutorOptions> = {
+  maxAttempts: 3,
+  baseDelayMs: 500,
+  failureThreshold: 5,
+  resetTimeoutMs: 30_000,
+};
+
+/**
+ * Placeholder a plan uses to feed one step's output into the next.
+ *
+ * Without this the `previousResult` passed between steps was inert — the
+ * executor received it and no tool could ever read it, so every "multi-step"
+ * plan was really a sequence of independent one-step plans. A task like
+ * "work out 15% of 2500, then search for that number" could not be expressed.
+ */
+export const PREVIOUS_RESULT_TOKEN = "{{previous}}";
+
+function validateStep(step: Step): string | null {
+  if (typeof step.toolName !== "string" || step.toolName.length === 0) {
+    return "Step missing toolName";
   }
-  return { valid: true };
+  if (step.params === null || typeof step.params !== "object") return "Step missing params";
+  if (typeof step.index !== "number") return "Step missing index";
+  return null;
 }
 
-// ── Executor with retry, circuit breaker, step validation ─────────────────
+/** Render the previous step's output as a string suitable for interpolation. */
+function renderPrevious(previous: unknown): string {
+  if (previous === undefined || previous === null) return "";
+  if (typeof previous === "string") return previous;
+  // A calculator result is the common case and its bare number is what a
+  // following step actually wants, rather than the whole wrapper object.
+  if (typeof previous === "object" && "result" in previous) {
+    const { result } = previous;
+    if (typeof result === "number" || typeof result === "string") return String(result);
+  }
+  return JSON.stringify(previous);
+}
+
+/** Substitute the previous-result token into any string parameter. */
+export function resolveParams(
+  params: Record<string, unknown>,
+  context: ExecutionContext,
+): Record<string, unknown> {
+  if (!JSON.stringify(params).includes(PREVIOUS_RESULT_TOKEN)) return params;
+
+  const replacement = renderPrevious(context.previousResult);
+  const substitute = (value: unknown): unknown => {
+    if (typeof value === "string") return value.split(PREVIOUS_RESULT_TOKEN).join(replacement);
+    if (Array.isArray(value)) return value.map(substitute);
+    if (value !== null && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([key, nested]) => [
+          key,
+          substitute(nested),
+        ]),
+      );
+    }
+    return value;
+  };
+
+  return substitute(params) as Record<string, unknown>;
+}
 
 export class ToolExecutor implements Executor {
+  private readonly budget: Required<ExecutorOptions>;
+
   constructor(
-    private registry: ToolRegistry,
-    private logger: Logger,
-  ) {}
+    private readonly registry: ToolRegistry,
+    private readonly logger: Logger,
+    options: ExecutorOptions = {},
+  ) {
+    this.budget = { ...DEFAULTS, ...options };
+  }
 
   async execute(step: Step, context: ExecutionContext): Promise<StepResult> {
-    // 1. Validate step structure
-    const stepValidation = validateStep(step);
-    if (!stepValidation.valid) {
-      const error = `Invalid step: ${stepValidation.reason}`;
-      this.logger.log({ event: 'step_error', stepIndex: step.index, toolName: step.toolName, message: error });
+    const invalid = validateStep(step);
+    if (invalid) {
+      const error = `Invalid step: ${invalid}`;
+      this.logger.log({
+        event: "step_error",
+        stepIndex: step.index,
+        toolName: step.toolName,
+        message: error,
+      });
       return { success: false, error };
     }
 
     const tool = this.registry.get(step.toolName);
     if (!tool) {
       const error = `Tool not found: ${step.toolName}`;
-      this.logger.log({ event: 'step_error', stepIndex: step.index, toolName: step.toolName, message: error });
+      this.logger.log({
+        event: "step_error",
+        stepIndex: step.index,
+        toolName: step.toolName,
+        message: error,
+      });
       return { success: false, error };
     }
 
-    this.logger.log({ event: 'step_start', stepIndex: step.index, toolName: step.toolName, input: step.params });
+    const params = resolveParams(step.params, context);
+    this.logger.log({
+      event: "step_start",
+      stepIndex: step.index,
+      toolName: step.toolName,
+      input: params,
+    });
 
+    const startedAt = Date.now();
     try {
-      // 2. Execute with circuit breaker + retry + exponential backoff
       const output = await circuitBreaker(
         `tool:${step.toolName}`,
-        () => withRetry(
-          () => tool.invoke(step.params),
-          { maxAttempts: 3, baseDelayMs: 500, label: `tool:${step.toolName}` }
-        ),
-        { failureThreshold: 5, resetTimeoutMs: 30_000 }
+        () =>
+          withRetry(() => tool.invoke(params), {
+            maxAttempts: this.budget.maxAttempts,
+            baseDelayMs: this.budget.baseDelayMs,
+            label: `tool:${step.toolName}`,
+          }),
+        {
+          failureThreshold: this.budget.failureThreshold,
+          resetTimeoutMs: this.budget.resetTimeoutMs,
+        },
       );
 
-      // 3. Validate output
-      const outputValidation = validateOutput(output, step);
-      if (!outputValidation.valid) {
-        this.logger.log({ event: 'step_error', stepIndex: step.index, toolName: step.toolName, message: outputValidation.reason });
-        return { success: false, error: outputValidation.reason };
+      // A tool that resolves with nothing has not done its job, and letting
+      // that count as success means the next step builds on an empty value.
+      if (output === undefined || output === null) {
+        const error = `Tool '${step.toolName}' returned no output`;
+        this.logger.log({
+          event: "step_error",
+          stepIndex: step.index,
+          toolName: step.toolName,
+          message: error,
+          durationMs: Date.now() - startedAt,
+        });
+        return { success: false, error };
       }
 
-      this.logger.log({ event: 'step_end', stepIndex: step.index, toolName: step.toolName, output });
+      this.logger.log({
+        event: "step_end",
+        stepIndex: step.index,
+        toolName: step.toolName,
+        output,
+        durationMs: Date.now() - startedAt,
+      });
       return { success: true, output };
-
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.logger.log({ event: 'step_error', stepIndex: step.index, toolName: step.toolName, message: msg });
-      return { success: false, error: msg };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.log({
+        event: "step_error",
+        stepIndex: step.index,
+        toolName: step.toolName,
+        message,
+        durationMs: Date.now() - startedAt,
+      });
+      return { success: false, error: message };
     }
   }
 }

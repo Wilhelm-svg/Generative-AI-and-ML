@@ -364,8 +364,9 @@ export async function countChunks(): Promise<{ documents: number; chunks: number
        (SELECT COUNT(*)::int FROM documents)       AS documents,
        (SELECT COUNT(*)::int FROM document_chunks) AS chunks`,
   );
+  const [counts] = result.rows as { documents: number; chunks: number }[];
   return {
-    documents: Number(result.rows[0].documents),
-    chunks: Number(result.rows[0].chunks),
+    documents: Number(counts.documents),
+    chunks: Number(counts.chunks),
   };
 }

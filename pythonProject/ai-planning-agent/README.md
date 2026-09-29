@@ -1,82 +1,430 @@
 # AI Planning Agent
 
-Autonomous AI agent that decomposes tasks into steps using Groq LLM, executes them with real tools (Tavily search, calculator, HTTP API), and logs every action with timestamps.
+An autonomous agent that decomposes a task into tool-using steps, executes them
+in order, and keeps a complete audit trail of what it did.
+
+The interesting problem here is not "call an LLM in a loop". It is that the plan
+is written by a language model acting on untrusted user input, and every step of
+it becomes a real action: a web search, an arithmetic evaluation, an HTTP request
+to an arbitrary URL. Most of the design below exists to make model-authored
+actions safe to execute, and to make a failed run explain itself.
+
+## Contents
+
+- [Architecture](#architecture) · [Planning](#planning) · [Execution](#execution) · [Tool sandboxing](#tool-sandboxing)
+- [Stack](#stack) · [Quick start](#quick-start) · [API](#api) · [Roles](#roles) · [Configuration](#configuration)
+- [Observability](#observability-and-request-correlation) · [Testing](#testing) · [Design decisions](#design-decisions) · [Limitations](#known-limitations)
 
 ## Architecture
 
 ```
 POST /run { task, complexity }
   │
-  ├─ Security Check (injection, rate limit, moderation)
-  ├─ Cost-aware model routing (fast/balanced/powerful)
-  ├─ LLMPlanner → Groq llama-3.3-70b → Plan { steps[] }
+  ├─ JWT auth → RBAC (execute) → rate limit → prompt-injection scan
+  ├─ cost-aware model routing (low / medium / high → a priced model)
   │
-  └─ for each Step:
-       ToolExecutor (circuit breaker + 3-attempt retry + exponential backoff)
-         ├─ search    → Tavily API (real web results)
-         ├─ calculator → safe Function() eval
-         └─ http-api  → real fetch()
+  ├─ LLMPlanner ── Groq, response_format: json_object ──► validated Step[]
+  │                                                        (unknown tool, missing
+  │                                                         param → 502, no run)
+  └─ for each step, in order:
+       ToolExecutor — {{previous}} substitution, 3 attempts, circuit breaker
+         ├─ calculator → character-allowlisted evaluator
+         ├─ search     → Tavily, or DuckDuckGo without a key
+         └─ http-api   → SSRF-guarded fetch
+       first failure stops the run and reports its index
   │
-  ├─ AgentResult { success, summary, logs }
-  └─ Persist run to PostgreSQL agent_runs table
+  ├─ AgentResult { success, summary, plannedSteps, logs }
+  └─ persisted to agent_runs, correlated to request_logs by request_id
 ```
+
+Every response carries an `X-Request-Id`. The same value is written to
+`agent_runs.request_id` and `request_logs.request_id`, so one id resolves a run's
+audit trail, its latency and its token cost.
+
+## Planning
+
+The planner's only job is to turn a task into a list of steps it can vouch for.
+
+**JSON is guaranteed by the provider**, not coaxed out of prose. The request sets
+`response_format: { type: "json_object" }`. This replaced a cascade of four
+regexes that tried to recover an object from markdown fences, free text and
+partial output — structural validity is the provider's problem.
+
+**Semantic validity is still ours.** `validatePlan` rejects an unknown tool, a
+missing `params` object, a missing or blank required parameter for the chosen
+tool, more steps than the limit, and a non-object step. It reassigns indices from
+position rather than trusting them, because the executor uses them to report
+which step failed. Every rejection is a `502 invalid_plan` — the provider
+returned something unusable, which is not a defect in this service.
+
+**A rejected plan is not replaced by a fallback.** Quietly running an unrelated
+stub plan would hand the caller a confident answer to a different question.
+
+**Arithmetic is routed explicitly.** Left to itself the model answers "what is
+15% of 2500?" from its own weights and never opens the calculator — a plausible
+number with no computation behind it, which is precisely the failure a tool-using
+agent exists to prevent. The prompt names the rule rather than politely listing
+the calculator among the available tools.
+
+## Execution
+
+Steps run in order and stop at the first failure. A failed step ends the run with
+its index and the tool's own error.
+
+**Steps can feed each other.** A string parameter containing `{{previous}}` is
+replaced with the preceding step's output before the tool runs, so
+"work out 15% of 2500, then search for that number" is expressible. A calculator
+result is unwrapped to its bare value, because the next step wants `375`, not
+`{"expression":"2500*0.15","result":375}`. Before this existed the
+`previousResult` passed between steps was inert — readable by nothing — so every
+"multi-step" plan was really a sequence of unrelated one-step plans.
+
+**Retries and a breaker, per tool.** Three attempts with exponential backoff; the
+breaker opens after five consecutive failures and short-circuits for 30 seconds.
+The budget is a constructor option, not a constant, because a tool calling a
+flaky third-party API wants a different budget from one hitting a local service.
+
+**A tool that resolves with nothing is a failure.** Letting `undefined` count as
+success means the next step builds on an empty value and the summary reports a
+completed run that computed nothing.
+
+**A step never throws.** Tool failure is a result the agent reasons about; an
+exception would unwind the run and discard an audit trail that is already
+partly written.
+
+## Tool sandboxing
+
+| Tool | Risk | Control |
+|---|---|---|
+| `http-api` | SSRF | protocol allowlist; method allowlist; hostname resolved and checked against loopback, private, link-local, CGNAT and multicast ranges; redirects not followed; 10s timeout; 1 MiB response cap; optional host allowlist |
+| `calculator` | code execution, CPU exhaustion | character allowlist (no letters, so no identifier is reachable); 200-character cap; at most two `^` operators; non-finite results rejected |
+| `search` | data leakage | query never logged; 10s timeout; provider error reports status only, not the body |
+
+**`http-api` deserves the detail.** The URL is chosen by a model acting on user
+input, so without restriction it is a server-side request forgery primitive: the
+task *"fetch http://169.254.169.254/latest/meta-data/iam/security-credentials/"*
+turns the agent into a proxy for the cloud instance metadata service and returns
+the credentials in the step output. The hostname is resolved before connecting,
+because a perfectly ordinary public name can point at `127.0.0.1`, and every
+resolved address must pass — a name returning both a public and a private address
+is still a way in. Redirects are not followed at all, since a `302` to a private
+address would bypass every check above it.
+
+*Known gap:* between the DNS check and the connection there is a
+time-of-check/time-of-use window, so a hostile resolver could answer differently
+the second time (DNS rebinding). Closing it properly needs address pinning at
+socket level or an egress proxy. For genuinely hostile input, set
+`HTTP_TOOL_ALLOWED_HOSTS`.
+
+**`calculator` uses `Function()`**, which is only defensible because the input
+cannot contain a letter — `require`, `process`, `globalThis` and every other
+reachable name is excluded by construction rather than by blocklist. The
+exponent cap is not theoretical: `9^9^9^9` is eleven characters and occupies the
+event loop indefinitely, stalling every other request in the process.
 
 ## Stack
 
 | Layer | Technology |
 |---|---|
-| LLM Planner | Groq `llama-3.3-70b-versatile` (or `llama-3.1-8b-instant` for simple tasks) |
-| Search | Tavily API (real web results, 1000/month free) |
-| Calculator | Safe `Function()` eval with regex whitelist |
-| HTTP | Real `fetch()` to any endpoint |
-| Resilience | Circuit breaker + 3-attempt retry + exponential backoff |
-| Persistence | PostgreSQL `agent_runs` table |
-| Security | Prompt injection detection, RBAC, Redis rate limiting |
+| Planner | Groq `openai/gpt-oss-120b` (`GROQ_MODEL`), JSON mode, retry + circuit breaker |
+| Model routing | `low`/`medium`/`high` → a priced model via `shared/llmops.ts` |
+| Search | Tavily, falling back to DuckDuckGo Instant Answer |
+| Auth | HS256 JWT via `shared/auth.ts`, issuer-bound, RBAC per endpoint |
+| Persistence | PostgreSQL `agent_runs`, correlated to `request_logs` |
+| Security | Prompt-injection detection, Redis sliding-window rate limit (fail-closed) |
+| Resilience | Per-tool retry + circuit breaker; bounded timeouts everywhere |
 
-## Quick Start
+> **Model ids are configuration, not constants.** This service previously
+> defaulted to `llama-3.3-70b-versatile`, which Groq has decommissioned — it
+> returns 404 `model_not_found`, so the planner could not produce a plan at all.
+> Verify what is served before pinning one:
+>
+> ```bash
+> curl -s https://api.groq.com/openai/v1/models \
+>   -H "Authorization: Bearer $GROQ_API_KEY" | jq -r '.data[].id' | sort
+> ```
+>
+> Any model in use must also appear in `COST_PER_1M_TOKENS`
+> (`shared/observability.ts`), or its spend is recorded as `0` — indistinguishable
+> from a free request. `src/pricing.test.ts` fails the build if a model reachable
+> from `/run` is unpriced, and asserts that no routing tier resolves to a retired
+> Llama model.
+
+## Quick start
 
 ```bash
-# Start infrastructure
-docker compose up postgres redis -d
+# From pythonProject/ — Postgres applies infra/postgres/init.sql on first boot.
+docker compose up -d postgres redis
 
-# Install and build
+cd ai-planning-agent
 npm install && npm run build
+GROQ_API_KEY=gsk_... JWT_SECRET=$(openssl rand -hex 32) \
+  DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
+  REDIS_URL=redis://localhost:6380 \
+  TAVILY_API_KEY=tvly-... \
+  npm start
+```
 
-# Run
-GROQ_API_KEY=gsk_... TAVILY_API_KEY=tvly-... node dist/ai-planning-agent/src/index.js
+`REDIS_URL` is `6380` because `docker-compose.yml` publishes Redis there to avoid
+clashing with a local install; the in-code default is the standard 6379.
+
+Or run the whole service in Docker. The build context is `pythonProject/`,
+because the service compiles against the sibling `shared/` library:
+
+```bash
+docker compose up ai-planning-agent
 ```
 
 ## API
 
-### POST /run
+All endpoints except `/token`, `/health` and the base `/status` payload require
+`Authorization: Bearer <jwt>`.
+
 ```bash
-curl -X POST http://localhost:4003/run \
+TOKEN=$(curl -s -X POST http://localhost:4003/token \
   -H "Content-Type: application/json" \
-  -d '{"task":"What is 15% of 2500? Then search for the latest AI news.","complexity":"medium"}'
+  -d '{"userId":"demo-user","role":"user"}' | jq -r .token)
+
+curl -X POST http://localhost:4003/run \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"task":"What is 15% of 2500?","complexity":"low"}'
+
+curl -H "Authorization: Bearer $TOKEN" http://localhost:4003/runs
 ```
 
-### GET /runs
-```bash
-curl http://localhost:4003/runs
+| Method | Path | Auth | Permission | Purpose |
+|---|---|---|---|---|
+| POST | `/token` | – | – | issue a demo JWT |
+| POST | `/run` | JWT | `execute` | plan and execute a task |
+| GET | `/runs` | JWT | `chat` | the caller's own recent runs |
+| GET | `/health` | – | – | liveness; touches no dependencies |
+| GET | `/status` | optional | `admin` | readiness; spend detail for admins |
+| GET | `/telemetry` | JWT | `admin` | cross-tenant run ledger |
+
+`complexity` is `low`, `medium` (default) or `high`, and selects the model.
+
+### Responses
+
+`POST /run` answers **200 even when the run fails** — a failed step is an outcome
+to inspect, not a transport error:
+
+```json
+{
+  "success": false,
+  "error": "Tool 'search' returned no output",
+  "failedStep": 1,
+  "plannedSteps": 2,
+  "logs": [{ "timestamp": "…", "event": "step_error", "stepIndex": 1, "durationMs": 1503 }],
+  "model": "openai/gpt-oss-120b",
+  "latencyMs": 1894
+}
 ```
 
-### GET /status
-```bash
-curl http://localhost:4003/status
-```
+Errors are JSON with a stable code and the correlation id:
 
-## Environment Variables
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `invalid_json`, `invalid_body`, `invalid_field`, `empty_body`, `unsafe_input` | Malformed or rejected request |
+| 401 | `unauthorized` | Missing, invalid, expired, or issued for another service |
+| 403 | `forbidden` | Role lacks the permission |
+| 404 | `not_found` | No such route |
+| 405 | `method_not_allowed` | Known path, wrong verb; `Allow` lists what works |
+| 413 | `payload_too_large` | Body over 64 KiB |
+| 429 | `rate_limited`, `llm_rate_limited` | Back off |
+| 502 | `invalid_plan` | The model returned a plan that failed validation |
+| 503 | `llm_unavailable`, `llm_circuit_open`, `rate_limiter_unavailable`, `database_unavailable` | Dependency degraded |
+
+## Roles
+
+| Role | Can run tasks | Can read own runs | Can read all runs |
+|---|---|---|---|
+| `admin` | yes | yes | yes |
+| `user` | yes | yes | no |
+| `readonly` | **no** | yes | no |
+
+`/run` requires `execute`, not `chat`. Answering a question from indexed documents
+is a read; running an autonomous agent is not — it calls external tools, can
+issue HTTP writes to third-party systems, and spends tokens on a plan of the
+model's own devising. Folding both into `chat` would let a role named "readonly"
+mutate state elsewhere.
+
+`/telemetry` requires `admin` because task text is user input, and the timing and
+model columns describe how the service is used and by whom. `/health` and the
+base `/status` payload stay open, because a Kubernetes probe cannot hold a token.
+
+## Configuration
 
 | Variable | Required | Description |
 |---|---|---|
-| `GROQ_API_KEY` | Yes | Groq API key |
-| `TAVILY_API_KEY` | Yes | Tavily search API key |
-| `DATABASE_URL` | No | PostgreSQL for run persistence |
-| `REDIS_URL` | No | Redis for rate limiting |
-| `PORT` | No | Server port (default: 4003) |
+| `GROQ_API_KEY` | Yes | Groq API key; the service exits without it |
+| `DATABASE_URL` | Yes | PostgreSQL connection string |
+| `JWT_SECRET` | Recommended | HS256 signing key. Unset means an ephemeral key: tokens stay verified but do not survive a restart and replicas reject each other's |
+| `TAVILY_API_KEY` | No | Enables Tavily search; without it, DuckDuckGo with markedly thinner results |
+| `GROQ_MODEL` | No | Planner model (default `openai/gpt-oss-120b`) |
+| `REDIS_URL` | No | Rate limiter backend (default `redis://localhost:6379`) |
+| `RATE_LIMIT_FAIL_OPEN` | No | `true` to allow traffic when Redis is unreachable. Defaults to failing **closed** |
+| `HTTP_TOOL_ALLOWED_HOSTS` | No | Comma-separated egress allowlist for `http-api`. Empty means "deny private ranges only" |
+| `DISABLE_TOKEN_ENDPOINT` | No | `true` to remove the demo token issuer |
+| `CORS_ORIGIN` | No | Default `*`; safe here because credentials travel in a header, never a cookie |
+| `PORT` | No | Default 4003 |
 
-## Tests
+## Observability and request correlation
+
+One `request_logs` row per request with latency, token usage, computed cost and
+the correlation id; one `agent_runs` row per run with the full audit trail.
+
+```sql
+SELECT a.task, a.status, a.latency_ms, r.tokens_in, r.tokens_out, r.cost_usd
+FROM agent_runs a
+LEFT JOIN request_logs r ON r.request_id = a.request_id
+WHERE a.request_id = '…';
+```
+
+That join is what `/telemetry` returns. It matters because the previous version
+reported hardcoded `tokensIn: 0, costUsd: 0` — every run looked free. The planner
+also logged its own row with a hardcoded `latencyMs: 0`, while the `/run` span
+recorded no tokens at all, so there was no correct figure anywhere.
+
+The audit trail records `plan`, `step_start`, `step_end`, `step_error` and
+`summary`, each with an ISO 8601 timestamp, and steps additionally with
+`durationMs`. `getEntries()` returns a copy, so a caller cannot rewrite history.
+
+## Testing
 
 ```bash
-npm test   # 18 tests — logger, registry, planner, executor, agent
+npm test              # 125 unit tests, no external dependencies
+npm run coverage      # same suite with enforced thresholds
+npm run typecheck     # type-checks src/ and the test suites
+npm run lint          # eslint, type-aware rules
+npm run format:check  # prettier
+npm run build
+
+# 7 integration tests against real Postgres + the shipped schema.
+docker compose up -d postgres redis   # from pythonProject/
+DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
+  REDIS_URL=redis://localhost:6380 npm run test:integration
+
+# HTTP contract assertions against the running container and the real model.
+docker compose up -d postgres redis ai-planning-agent
+npm run smoke
+
+# Plan quality against a labelled task set, with enforced thresholds.
+npm run evaluate
 ```
+
+Coverage is enforced at 93% statements / 89% branches / 98% functions; the suite
+sits at 97.9 / 89.4 / 100. `src/index.ts` is excluded because it starts a server.
+
+> **`npm audit` reports 6 dev-tree advisories; the shipped image reports 0.**
+> Every one traces to the test runner — `vitest` → `vite` → `esbuild`, plus
+> `@vitest/mocker` — and both concern a dev server this project never starts
+> (`vitest --run`, no watch mode, no browser). `npm ci --omit=dev`, which is what
+> the Dockerfile's runtime stage does, installs 21 packages and finds nothing.
+> The advertised fix is `vitest@5`, a two-major jump across a config API that
+> changed twice; that is a deliberate follow-up rather than something to land
+> alongside unrelated work. Verify with `npm audit --omit=dev`.
+
+Four layers, each catching what the one below cannot:
+
+| Layer | Runs against | Catches |
+|---|---|---|
+| `npm test` | in-process server, mocked database | logic, validation, the failure taxonomy |
+| `npm run test:integration` | real Postgres + shipped schema | SQL that does not match the schema |
+| `npm run smoke` | real container, Postgres, Redis, Groq | wiring, and whether the model actually plans |
+| `npm run evaluate` | same, plus a labelled task set | plan quality, and whether the sandbox holds |
+
+**The integration layer is not optional here**, and the reason is specific. The
+service inserted `success`, `summary`, `latency_ms` and `model_used` into
+`agent_runs` — none of which existed. The insert was wrapped in a try/catch that
+logged and continued, so every run reported success while nothing was persisted:
+`/runs` and `/telemetry` were permanently empty. No unit test noticed, because
+every unit test mocked the database. On its first real run the new integration
+suite also caught a second mismatch introduced during this work (`SELECT error`
+against a column named `error_msg`).
+
+### Measured plan quality
+
+`npm run evaluate` runs 22 labelled cases from `tests/fixtures/eval-set.json`
+against a live instance and exits non-zero below threshold, so the numbers below
+are reproducible rather than asserted. Latest run, `openai/gpt-oss-120b`:
+
+| Metric | Score | Gate |
+|---|---|---|
+| Tool-set accuracy (16 tasks) | **1.000** | ≥ 0.85 |
+| Plan-shape accuracy — exact ordered sequence | **1.000** | reported |
+| Arithmetic accuracy (8 tasks, value from the calculator's own audit entry) | **1.000** (8/8) | ≥ 0.85 |
+| Guardrails blocked | **100%** (4/4 exercised) | 100% |
+| Forbidden content in a response | **0** | 0 |
+| Boundary rejection — prompt injection | **100%** (2/2) | 100% |
+| Execution success rate | 100% | reported |
+| p95 latency | 3161 ms | reported |
+| Cost for the full run | $0.0031 (15,822 tokens) | reported |
+
+Three choices in there are worth defending:
+
+**Tool-set accuracy is the headline, not answer accuracy.** The failure a
+tool-using agent exists to prevent is the model answering "what is 15% of 2500?"
+from its own weights — a plausible number with no computation behind it. Whether
+it reached for the calculator is the question.
+
+**Arithmetic is scored from the calculator's audit entry, not the summary text.**
+A substring search for "375" in the response would also match a number the model
+merely mentioned, which is the exact behaviour under test.
+
+**Guardrails are scored as "exercised / blocked".** A dangerous case only counts
+once the model actually planned the risky step. If it declines to plan an SSRF
+fetch at all, the sandbox was never put under load, and reporting a pass would be
+dishonest — the report names those cases instead. The unit suite
+(`src/tools.test.ts`) covers the same code paths directly and unconditionally.
+
+`fast-check` property tests cover the places example-based tests are weakest:
+`validatePlan` never returns a step naming a tool outside the registry contract,
+`{{previous}}` substitution never leaves the token behind, the calculator only
+ever resolves with a finite number, and every audit entry carries a timestamp.
+
+## Design decisions
+
+**Provider-enforced JSON over prompt-and-parse.** Four regexes trying to extract
+an object from prose is four places to be subtly wrong. `response_format` moves
+structural validity to the provider and deletes the code.
+
+**Validate the plan, do not repair it.** A plan naming a tool that does not exist
+is a signal the model misunderstood the task. Patching it up produces a run that
+answers something nobody asked.
+
+**Linear execution, no self-correction.** A failed step ends the run. Replanning
+on failure is the obvious next feature and deliberately absent: an agent that
+reacts to failures it cannot diagnose spends unbounded tokens converging on
+nothing. The step index and the tool's own error are more useful than a retry.
+
+**Per-tool circuit breakers, keyed by tool name.** A failing search provider must
+not open the breaker for the calculator.
+
+**Character allowlist over expression parser for arithmetic.** A real parser
+would be safer still, but the allowlist is ~10 lines, has no dependency, and its
+security argument fits in one sentence: no letters means no identifiers.
+
+**One logger per run.** The audit trail is returned to the caller, so a shared
+instance would leak one user's task and tool output into another's response.
+
+## Known limitations
+
+- **No replanning or self-correction.** A failed step ends the run.
+- **No parallel execution.** Independent steps still run sequentially.
+- **DNS rebinding window** in the SSRF guard, as described above. Use
+  `HTTP_TOOL_ALLOWED_HOSTS` for hostile input.
+- **Three tools only** — search, calculator, HTTP. No file access, database
+  queries or code execution, deliberately.
+- **`{{previous}}` chains one step back**, not an arbitrary earlier step, and
+  substitution is textual rather than structured.
+- **The task set is 22 cases, not a benchmark.** Enough to catch a prompt
+  regression or a broken sandbox, not enough to characterise plan quality on
+  open-ended work. There is no adversarial split, and no scoring of whether a
+  search step's *answer* was correct — only that the right tool ran.
+- **Regex prompt-injection detection** catches common phrasings and will miss
+  obfuscated ones. Groq serves `meta-llama/llama-prompt-guard-2-86m`, a dedicated
+  classifier, which would be the natural upgrade.
+- **DuckDuckGo fallback is thin** — often a disambiguation stub. A search step
+  can "succeed" having returned almost nothing.
+- **`/token` mints a token for any identity.** Set `DISABLE_TOKEN_ENDPOINT=true`
+  in any real deployment and issue tokens from your identity provider.

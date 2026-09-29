@@ -18,9 +18,18 @@ export type Role = (typeof ROLES)[number];
 /** Actions that correspond to an executable tool rather than an endpoint. */
 const TOOL_ACTIONS = ["send_email", "write_db_record"] as const;
 
+/**
+ * Role capabilities.
+ *
+ * `chat` and `execute` are deliberately separate. Answering a question from
+ * indexed documents is a read; running an autonomous agent is not — it calls
+ * external tools, can issue HTTP writes to third-party systems, and spends
+ * tokens on a plan of the model's own devising. Folding both into `chat` would
+ * let a role named "readonly" mutate state elsewhere.
+ */
 const ROLE_PERMISSIONS: Record<Role, ReadonlySet<string>> = {
-  admin: new Set(["chat", "ingest", "delete", "admin", "send_email", "write_db_record"]),
-  user: new Set(["chat", "ingest", "send_email", "write_db_record"]),
+  admin: new Set(["chat", "execute", "ingest", "delete", "admin", "send_email", "write_db_record"]),
+  user: new Set(["chat", "execute", "ingest", "send_email", "write_db_record"]),
   readonly: new Set(["chat"]),
 };
 

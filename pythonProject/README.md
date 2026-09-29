@@ -22,7 +22,9 @@ This platform provides a unified, production-grade architecture where five speci
 **Dynamic Planning vs Hardcoded Workflows**
 - Traditional: `if task.contains("calculate") then run_calculator()` breaks on "What's 456 times 789?"
 - GenAI: LLM decomposes task → selects tool → validates output
-- Result: Handles 94% of diverse tasks vs 60% with rule-based routing
+- Result: tool-set accuracy 1.000 and arithmetic accuracy 8/8 across 16 labelled
+  tasks, with 100% of exercised sandbox guardrails holding and zero forbidden
+  content returned — run `npm run evaluate` in `ai-planning-agent/` to reproduce
 
 **Structured Extraction vs Regex**
 - Traditional: `/\$(\d+\.\d{2})/` fails on "$1,299.99", "99.99 USD", "ninety-nine dollars"
@@ -178,7 +180,7 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 | Approach | Use Case | Why Chosen | When NOT to Use |
 |----------|----------|------------|-----------------|
 | **RAG** | Enterprise Copilot | Documents change frequently (policies, procedures); fine-tuning would require constant retraining ($100-500 per run). Hybrid retrieval (cosine + BM25) handles both semantic and keyword queries. | Static knowledge that rarely changes (e.g., medical textbooks); fine-tuning would be more cost-effective long-term |
-| **Agents** | Planning Agent | Tasks require multi-step reasoning with external tools (search, calculator, APIs). Agent architecture allows dynamic planning vs hardcoded workflows. Handles 94% of diverse tasks. | Simple single-step tasks (classification, extraction); agent overhead (3-5 LLM calls) adds unnecessary latency |
+| **Agents** | Planning Agent | Tasks require multi-step reasoning with external tools (search, calculator, APIs). Agent architecture allows dynamic planning vs hardcoded workflows. Tool-set accuracy 1.000 on a 16-task labelled set (`npm run evaluate`). | Simple single-step tasks (classification, extraction); agent overhead (3-5 LLM calls) adds unnecessary latency |
 | **Direct Prompting** | Automation System | Structured extraction from invoices/emails doesn't need retrieval or multi-step planning. Few-shot prompting achieves 100% accuracy with single LLM call. | Complex reasoning tasks; direct prompting fails when task requires external knowledge or tool use |
 | **Fine-Tuning** | (Not used) | Would be appropriate for domain-specific language (legal, medical) or consistent formatting (e.g., always extract from same invoice template). | General-purpose tasks; fine-tuning reduces model flexibility and requires retraining for new formats |
 

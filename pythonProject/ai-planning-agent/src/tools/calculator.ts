@@ -1,22 +1,87 @@
-import type { Tool } from '../types.js';
+import type { Tool } from "../types.js";
+
+/**
+ * Maximum expression length.
+ *
+ * Bounded because the expression reaches a JavaScript evaluator, and length is
+ * the cheapest proxy for how much work it can demand.
+ */
+const MAX_EXPRESSION_LENGTH = 200;
+
+/**
+ * Only digits, whitespace and arithmetic operators. No letters, so no
+ * identifiers: `require`, `process`, `globalThis` and every other reachable
+ * name is excluded by construction rather than by blocklist.
+ */
+const SAFE_EXPRESSION = /^[\d\s+\-*/().%^]+$/;
+
+/**
+ * Exponentiation is capped.
+ *
+ * `**` is the one operator here that turns a short input into unbounded work:
+ * `9^9^9^9` is eleven characters and will occupy the event loop indefinitely,
+ * which stalls every other request in the process. Two chained exponents are
+ * enough for any legitimate arithmetic a planner produces.
+ */
+const MAX_EXPONENT_OPERATORS = 2;
 
 export const calculatorTool: Tool = {
-  name: 'calculator',
+  name: "calculator",
+  // Synchronous work behind an async signature: the Tool contract is uniform so
+  // the executor does not special-case local tools.
+  // eslint-disable-next-line @typescript-eslint/require-await
   async invoke(params: Record<string, unknown>): Promise<unknown> {
-    const expression = params['expression'] as string;
-    if (!expression) throw new Error('Missing expression parameter');
-    // Safe evaluation: only allow numbers and math operators
-    if (!/^[\d\s+\-*/().%^]+$/.test(expression)) {
+    const expression = params["expression"];
+
+    if (typeof expression !== "string" || expression.trim().length === 0) {
+      throw new Error("Missing expression parameter");
+    }
+    if (expression.length > MAX_EXPRESSION_LENGTH) {
+      throw new Error(
+        `Expression exceeds ${MAX_EXPRESSION_LENGTH} characters (received ${expression.length})`,
+      );
+    }
+    if (!SAFE_EXPRESSION.test(expression)) {
       throw new Error(`Unsafe expression: ${expression}`);
     }
+
+    const exponentCount = (expression.match(/\^/g) ?? []).length;
+    if (exponentCount > MAX_EXPONENT_OPERATORS) {
+      throw new Error(
+        `Expression uses ${exponentCount} exponent operators; at most ${MAX_EXPONENT_OPERATORS} ` +
+          `are allowed because chained exponentiation can block the event loop`,
+      );
+    }
+
+    let result: unknown;
     try {
-      // Convert ^ to ** for exponentiation (JavaScript uses ** not ^)
-      const jsExpression = expression.replace(/\^/g, '**');
-      // eslint-disable-next-line no-new-func
-      const result = Function(`"use strict"; return (${jsExpression})`)();
-      return { expression, result };
+      // `^` is bitwise XOR in JavaScript; planners write it meaning exponentiation.
+      const jsExpression = expression.replace(/\^/g, "**");
+      // Dynamic evaluation, deliberately. It is defensible only because of the
+      // checks above: the input cannot contain a letter, so no identifier —
+      // `require`, `process`, `globalThis` — is reachable, and both length and
+      // exponent count are bounded. A real expression parser would be safer
+      // still; this is ~10 lines with no dependency and a one-sentence security
+      // argument. The rule is disabled here and nowhere else.
+      // eslint-disable-next-line @typescript-eslint/no-implied-eval, @typescript-eslint/no-unsafe-call
+      result = Function(`"use strict"; return (${jsExpression})`)() as unknown;
     } catch {
+      // Syntactically valid characters can still form an invalid expression,
+      // e.g. "1+" or "()". The evaluator's own message is not useful here.
       throw new Error(`Failed to evaluate: ${expression}`);
     }
+
+    if (typeof result !== "number") {
+      throw new Error(`Expression did not evaluate to a number: ${expression}`);
+    }
+    // NaN and Infinity are not answers. Returning them lets a downstream step
+    // treat "0/0" as a successful calculation and build on a meaningless value.
+    if (!Number.isFinite(result)) {
+      throw new Error(
+        `Expression evaluated to ${String(result)}, which is not a usable result: ${expression}`,
+      );
+    }
+
+    return { expression, result };
   },
 };

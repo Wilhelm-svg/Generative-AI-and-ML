@@ -34,10 +34,13 @@ afterEach(() => resetCircuit());
 
 describe("cost attribution", () => {
   it("prices known models per token and refuses to invent prices", () => {
-    // 1M input tokens of llama-3.3-70b at $0.59/1M.
-    expect(computeCost("llama-3.3-70b-versatile", 1_000_000, 0)).toBeCloseTo(0.59, 6);
-    expect(computeCost("llama-3.1-8b-instant", 0, 1_000_000)).toBeCloseTo(0.08, 6);
-    // An unknown model reports 0 rather than guessing a rate.
+    // openai/gpt-oss-120b is $0.15 per 1M in, $0.75 per 1M out.
+    expect(computeCost("openai/gpt-oss-120b", 1_000_000, 0)).toBeCloseTo(0.15, 6);
+    expect(computeCost("openai/gpt-oss-20b", 0, 1_000_000)).toBeCloseTo(0.5, 6);
+    // An unknown model reports 0 rather than guessing a rate. That includes
+    // models Groq has decommissioned and which were removed from the table:
+    // pricing a retired model would be inventing a number.
+    expect(computeCost("llama-3.3-70b-versatile", 1_000, 1_000)).toBe(0);
     expect(computeCost("some-unreleased-model", 1_000, 1_000)).toBe(0);
     expect(computeCost(undefined, 1_000, 1_000)).toBe(0);
   });

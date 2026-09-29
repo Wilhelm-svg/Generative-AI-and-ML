@@ -226,10 +226,24 @@ function optionalStringArray(body: Record<string, unknown>, field: string): stri
   return value as string[];
 }
 
+/**
+ * Render an arbitrary JSON value as a string for echoing back in a validation
+ * error. Objects and arrays are serialised rather than allowed to collapse to
+ * "[object Object]", which tells the caller nothing about what they sent.
+ */
+function describeField(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || typeof value !== "object") return String(value);
+  return JSON.stringify(value) ?? "[unserializable]";
+}
+
 /** Reject a file name that could escape the name it claims to be. */
 function sanitizeFileName(value: string | undefined, fallback: string): string {
   const trimmed = (value ?? "").trim();
   if (trimmed.length === 0) return fallback;
+  // The NUL byte is the point: a name like "safe.txt\u0000.exe" is truncated by
+  // some filesystem APIs, so matching the control character is deliberate.
+  // eslint-disable-next-line no-control-regex
   if (trimmed.length > 255 || /[/\\\u0000]/.test(trimmed)) {
     throw new HttpError(
       400,
@@ -398,7 +412,7 @@ async function readDocument(
     ),
     // A non-string value is passed through verbatim so the caller is told the
     // field is wrong, rather than having a default silently substituted.
-    chunkStrategy: body.chunkStrategy === undefined ? "fixed" : String(body.chunkStrategy),
+    chunkStrategy: body.chunkStrategy === undefined ? "fixed" : describeField(body.chunkStrategy),
     requestedPermissions: optionalStringArray(body, "permissions") ?? [],
   };
 }
@@ -584,6 +598,23 @@ async function handleEval(
 }
 
 /**
+ * Shape of a `request_logs` row as selected below. `pg` hands back `any`, so the
+ * column names and nullability are asserted once here rather than at each field.
+ */
+interface RequestLogRow {
+  id: string | number;
+  request_id: string | null;
+  endpoint: string;
+  latency_ms: number | null;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  cost_usd: string | number | null;
+  model: string | null;
+  status: string;
+  created_at: Date;
+}
+
+/**
  * Recent request ledger.
  *
  * Admin-only: latency, spend and per-endpoint volume describe how the service is
@@ -613,14 +644,14 @@ async function handleTelemetry(
   );
 
   const stats = await getStats(PROJECT).catch(() => null);
-  const requests = result.rows.map((row) => ({
+  const requests = (result.rows as RequestLogRow[]).map((row) => ({
     queryId: String(row.id),
-    requestId: (row.request_id as string | null) ?? null,
-    timestamp: (row.created_at as Date).toISOString(),
-    endpoint: row.endpoint as string,
+    requestId: row.request_id ?? null,
+    timestamp: row.created_at.toISOString(),
+    endpoint: row.endpoint,
     latencyMs: Number(row.latency_ms ?? 0),
     success: row.status === "success",
-    modelId: (row.model as string | null) ?? null,
+    modelId: row.model ?? null,
     tokensIn: Number(row.tokens_in ?? 0),
     tokensOut: Number(row.tokens_out ?? 0),
     costUsd: Number(row.cost_usd ?? 0),

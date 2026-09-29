@@ -170,20 +170,49 @@ CREATE INDEX IF NOT EXISTS idx_copilot_records_created ON copilot_records(create
 -- PROJECT 2: AI PLANNING AGENT
 -- ══════════════════════════════════════════════════════════════════════════
 
+-- One row per agent run, written by ai-planning-agent/src/server.ts.
+--
+-- `request_id` is the correlation key returned to the caller as X-Request-Id and
+-- also written to request_logs.request_id, which is where token usage and cost
+-- live; /telemetry joins the two on it.
+--
+-- The columns below the original set were added after the service was found to
+-- be inserting `success`, `summary`, `latency_ms` and `model_used` — none of
+-- which existed. Every insert failed, and because the failure was caught and
+-- logged rather than raised, no run had ever been persisted and both /runs and
+-- /telemetry were permanently empty.
 CREATE TABLE IF NOT EXISTS agent_runs (
   id SERIAL PRIMARY KEY,
   run_id TEXT UNIQUE NOT NULL,
+  request_id TEXT,
+  user_id TEXT,
   task TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+  success BOOLEAN,
   steps JSONB DEFAULT '[]',
+  summary TEXT,
   result JSONB,
   error_msg TEXT,
+  latency_ms INTEGER,
+  model_used TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   completed_at TIMESTAMPTZ
 );
 
+-- Additive migrations for databases created before these columns existed. All
+-- are nullable, so this is a non-breaking change for any existing row.
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS success BOOLEAN;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS summary TEXT;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS latency_ms INTEGER;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS model_used TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_runs_run_id ON agent_runs(run_id);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_request_id ON agent_runs(request_id);
+-- /runs is always scoped to one user, so the lookup is by user and recency.
+CREATE INDEX IF NOT EXISTS idx_agent_runs_user_created ON agent_runs(user_id, created_at DESC);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- PROJECT 3: AI AUTOMATION SYSTEM

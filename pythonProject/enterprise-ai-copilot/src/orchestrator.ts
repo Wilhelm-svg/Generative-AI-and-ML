@@ -14,7 +14,7 @@ import { HttpError } from "./errors.js";
 import type { MemoryStore } from "./memory.js";
 import { executeToolCall, type UserPermissions } from "./tools.js";
 import { DEFAULT_TOP_K, hybridRetrieve } from "./vectordb.js";
-import type { ChatRequest, ChatResponse, Citation, RetrievedChunk, ToolName } from "./types.js";
+import type { ChatRequest, ChatResponse, RetrievedChunk, ToolName } from "./types.js";
 
 /** Returned when retrieval finds nothing, instead of inventing an answer. */
 export const NO_CONTEXT_ANSWER =

@@ -15,7 +15,9 @@ async function llmJudge(prompt: string, apiKey: string): Promise<string> {
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
       // Small model: evaluation runs on every response, so it must stay cheap.
-      model: process.env.EVAL_MODEL ?? "openai/gpt-oss-20b",
+      // `||` not `??`: compose passes an absent variable through as "", and an
+      // empty model name is rejected by the provider.
+      model: process.env.EVAL_MODEL?.trim() || "openai/gpt-oss-20b",
       messages: [{ role: "user", content: prompt }],
       temperature: 0,
       max_tokens: 256,
