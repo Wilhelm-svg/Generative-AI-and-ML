@@ -1,5 +1,7 @@
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import { isIP, type LookupFunction } from "node:net";
 import type { Tool } from "../types.js";
 
 /**
@@ -12,21 +14,42 @@ import type { Tool } from "../types.js";
  * agent into a proxy for the cloud instance metadata service, and the response
  * comes back to the caller in the step output.
  *
- * The guard therefore runs before any connection:
+ * The controls, in the order they run:
  *
- *   1. only http and https — no file:, gopher:, or data:;
- *   2. only safe, idempotent-ish methods;
- *   3. the hostname is resolved and the resulting address checked against
- *      loopback, private, link-local and unique-local ranges. Resolving first
- *      matters because a public hostname can legitimately point at 127.0.0.1;
- *   4. an optional allowlist (HTTP_TOOL_ALLOWED_HOSTS) for deployments that
- *      want an explicit egress policy rather than a denylist.
+ *   1. protocol allowlist — http and https only; no `file:`, `gopher:`, `data:`;
+ *   2. method allowlist;
+ *   3. optional host allowlist (`HTTP_TOOL_ALLOWED_HOSTS`) for deployments that
+ *      want an explicit egress policy rather than a denylist;
+ *   4. **address pinning** — see below;
+ *   5. redirects are never followed, since a 302 to a private address would
+ *      bypass every check above it;
+ *   6. a 10s timeout and a 1 MiB response ceiling.
  *
- * Known limitation: between the DNS check and the connection there is a
- * time-of-check/time-of-use window, so a hostile resolver could answer
- * differently the second time (DNS rebinding). Closing it properly requires
- * pinning the checked address at socket level via a custom agent, or an egress
- * proxy. For a deployment handling genuinely hostile input, set the allowlist.
+ * ── Why a custom DNS hook, and not just "resolve then fetch" ─────────────────
+ *
+ * The obvious implementation resolves the hostname, checks the addresses, and
+ * then hands the *hostname* to `fetch`. That leaves a
+ * time-of-check/time-of-use hole: the HTTP client resolves the name a second
+ * time, and a hostile resolver can answer differently on that second lookup —
+ * public on the check, `169.254.169.254` on the connection. This is DNS
+ * rebinding, and it defeats the guard completely while leaving it looking
+ * correct.
+ *
+ * So there is no second lookup. `createPinningLookup` is installed as the
+ * `lookup` option on the request, which makes resolution and validation the
+ * same operation: Node asks us for an address, we resolve, we reject the whole
+ * request if *any* returned address is private, and the socket connects to the
+ * address we just approved.
+ *
+ * The hostname is still what goes into the `Host` header and the TLS SNI /
+ * certificate check, because only the socket's destination is pinned — so HTTPS
+ * remains correctly validated against the name the caller asked for, which is
+ * what you lose if you naively rewrite the URL to an IP.
+ *
+ * As defence in depth, the peer address is re-checked once the socket is
+ * connected. With the hook installed that can never fire; it exists so that a
+ * future refactor which drops the `lookup` option fails closed instead of
+ * silently reopening the hole.
  */
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -82,8 +105,89 @@ export function isBlockedAddress(address: string): boolean {
   return false;
 }
 
-/** Validate a URL and confirm it resolves to a publicly routable address. */
-export async function assertUrlIsFetchable(rawUrl: string): Promise<URL> {
+/** Resolves a hostname to every address it maps to. Injectable for tests. */
+export type Resolver = (hostname: string) => Promise<string[]>;
+
+const systemResolver: Resolver = async (hostname) => {
+  const entries = await dnsLookup(hostname, { all: true, verbatim: true }).catch(() => {
+    throw new Error(`Could not resolve host '${hostname}'`);
+  });
+  return entries.map((entry) => entry.address);
+};
+
+const stripBrackets = (host: string): string => host.replace(/^\[|\]$/g, "");
+
+/**
+ * Resolve a host and return its addresses, or throw if any of them is private.
+ *
+ * "Any", not "all": a name that returns both a public and a private address is
+ * still a way in, so one bad answer rejects the whole request rather than being
+ * filtered out and connected to on the remaining address.
+ */
+async function resolveAndValidate(hostname: string, resolve: Resolver): Promise<string[]> {
+  const bare = stripBrackets(hostname.toLowerCase());
+
+  // An IP literal can be judged directly; a name has to be resolved, because
+  // "localtest.me" and countless other public names point inside the network.
+  if (isIP(bare) > 0) {
+    if (isBlockedAddress(bare)) {
+      throw new Error(
+        `Host '${hostname}' is a private or loopback address (${bare}); refusing to fetch it`,
+      );
+    }
+    return [bare];
+  }
+
+  const addresses = await resolve(bare);
+  if (addresses.length === 0) {
+    throw new Error(`Could not resolve host '${hostname}'`);
+  }
+
+  const blocked = addresses.find((address) => isBlockedAddress(address));
+  if (blocked !== undefined) {
+    throw new Error(
+      `Host '${hostname}' resolves to a private or loopback address (${blocked}); ` +
+        `refusing to fetch it`,
+    );
+  }
+
+  return addresses;
+}
+
+/**
+ * A `dns.lookup`-shaped hook that validates as it resolves.
+ *
+ * Installed as the request's `lookup` option, so the address the socket connects
+ * to is the address that was checked — there is no second resolution for a
+ * hostile resolver to answer differently.
+ */
+export function createPinningLookup(resolve: Resolver = systemResolver): LookupFunction {
+  return (hostname, options, callback) => {
+    void resolveAndValidate(hostname, resolve).then(
+      (addresses) => {
+        // Node asks for every address when it is choosing a family itself, and
+        // for one otherwise. Both shapes have to be answered correctly or the
+        // connection fails for the wrong reason.
+        if ((options as { all?: boolean }).all === true) {
+          callback(
+            null,
+            addresses.map((address) => ({ address, family: isIP(address) })),
+          );
+          return;
+        }
+        const [first] = addresses;
+        callback(null, first, isIP(first));
+      },
+      (error: Error) => callback(error, ""),
+    );
+  };
+}
+
+/** Validate a URL's protocol and host policy, and confirm where it resolves. */
+export async function assertUrlIsFetchable(
+  rawUrl: string,
+  resolve: Resolver = systemResolver,
+): Promise<URL> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -97,114 +201,232 @@ export async function assertUrlIsFetchable(rawUrl: string): Promise<URL> {
 
   const hostname = url.hostname.toLowerCase();
   const allowlist = allowedHosts();
-  if (allowlist.length > 0 && !allowlist.includes(hostname)) {
+  if (allowlist.length > 0 && !allowlist.includes(stripBrackets(hostname))) {
     throw new Error(`Host '${hostname}' is not in HTTP_TOOL_ALLOWED_HOSTS; refusing to fetch it`);
   }
 
-  // An IP literal can be judged directly; a name has to be resolved, because
-  // "localtest.me" and countless other public names point inside the network.
-  const literalFamily = isIP(hostname.replace(/^\[|\]$/g, ""));
-  const addresses =
-    literalFamily > 0
-      ? [hostname.replace(/^\[|\]$/g, "")]
-      : (
-          await lookup(hostname, { all: true, verbatim: true }).catch(() => {
-            throw new Error(`Could not resolve host '${hostname}'`);
-          })
-        ).map((entry) => entry.address);
-
-  if (addresses.length === 0) {
-    throw new Error(`Could not resolve host '${hostname}'`);
-  }
-  // Every resolved address must be acceptable. A name that returns both a
-  // public and a private address is still a way in.
-  const blocked = addresses.find((address) => isBlockedAddress(address));
-  if (blocked !== undefined) {
-    throw new Error(
-      `Host '${hostname}' resolves to a private or loopback address (${blocked}); ` +
-        `refusing to fetch it`,
-    );
-  }
+  // Resolved and checked here so a blocked host is reported as a clear tool
+  // error rather than as a socket failure from inside the lookup hook. The hook
+  // repeats the check at connect time, which is what actually closes the
+  // rebinding window; this call is for the error message.
+  await resolveAndValidate(hostname, resolve);
 
   return url;
 }
 
-export const httpApiTool: Tool = {
-  name: "http-api",
-  async invoke(params: Record<string, unknown>): Promise<unknown> {
-    const rawUrl = params["url"];
-    if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
-      throw new Error("Missing url parameter");
-    }
+// ── Transport ──────────────────────────────────────────────────────────────
 
-    const rawMethod = params["method"];
-    const method = (typeof rawMethod === "string" ? rawMethod : "GET").toUpperCase();
-    if (!ALLOWED_METHODS.has(method)) {
-      throw new Error(`Blocked method '${method}'`);
-    }
+export interface HttpResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+  /** Peer address the socket actually reached, when the transport reports one. */
+  remoteAddress?: string;
+}
 
-    const url = await assertUrlIsFetchable(rawUrl);
+export interface HttpRequestOptions {
+  url: URL;
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  maxResponseBytes: number;
+  /** Resolves and validates in one step; see createPinningLookup. */
+  lookup: LookupFunction;
+  /**
+   * Policy for the post-connect peer check. Injected rather than hard-coded so
+   * the transport's own tests can drive a loopback fixture; the tool always
+   * passes the real policy.
+   */
+  isPeerBlocked?: (address: string) => boolean;
+}
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...((params["headers"] as Record<string, string> | undefined) ?? {}),
+export type HttpTransport = (options: HttpRequestOptions) => Promise<HttpResponse>;
+
+/**
+ * Default transport, on `node:http` / `node:https` rather than `fetch`.
+ *
+ * `fetch` cannot be given a DNS hook, so it always performs its own second
+ * resolution. That is the only reason this is hand-rolled: everything else here
+ * (no redirects, a timeout, a size ceiling) `fetch` would have done too.
+ */
+export const nodeTransport: HttpTransport = (options) =>
+  new Promise<HttpResponse>((resolve, reject) => {
+    const client = options.url.protocol === "https:" ? https : http;
+    let settled = false;
+    let peerAddress: string | undefined;
+
+    const succeed = (value: HttpResponse): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(error);
     };
 
-    const body = params["body"];
-    const requestInit: RequestInit = {
-      method,
-      headers,
-      // Redirects are not followed: a 302 to 169.254.169.254 would bypass every
-      // check above. The redirect target is reported so a caller can decide.
-      redirect: "manual",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    };
-    if (body !== undefined && method !== "GET" && method !== "HEAD") {
-      requestInit.body = typeof body === "string" ? body : JSON.stringify(body);
-    }
+    const request = client.request(
+      {
+        protocol: options.url.protocol,
+        // `hostname`, not `host`: the Host header and the TLS certificate check
+        // stay bound to the name, while `lookup` decides where the socket goes.
+        hostname: stripBrackets(options.url.hostname),
+        port: options.url.port === "" ? undefined : Number(options.url.port),
+        path: `${options.url.pathname}${options.url.search}`,
+        method: options.method,
+        headers: options.headers,
+        lookup: options.lookup,
+        signal: AbortSignal.timeout(options.timeoutMs),
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
 
-    const response = await fetch(url, requestInit);
+        response.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > options.maxResponseBytes) {
+            response.destroy();
+            request.destroy();
+            fail(new Error(`Response exceeds the ${options.maxResponseBytes} byte limit`));
+            return;
+          }
+          chunks.push(chunk);
+        });
 
-    if (response.status >= 300 && response.status < 400) {
+        response.on("end", () =>
+          succeed({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks).toString("utf-8"),
+            remoteAddress: peerAddress,
+          }),
+        );
+        response.on("error", fail);
+      },
+    );
+
+    /**
+     * Defence in depth: confirm the socket landed where the hook said it would.
+     *
+     * With `lookup` installed this cannot fire. It is here so that a refactor
+     * which drops the hook fails closed rather than quietly reopening the
+     * rebinding hole.
+     */
+    const isPeerBlocked = options.isPeerBlocked ?? isBlockedAddress;
+    request.on("socket", (socket) => {
+      const verify = (): void => {
+        const peer = socket.remoteAddress;
+        // Captured here rather than read off the response: by the time the
+        // response ends the socket may already have been detached, leaving
+        // `response.socket.remoteAddress` undefined.
+        if (peer !== undefined) peerAddress = peer;
+        if (peer !== undefined && isPeerBlocked(peer)) {
+          request.destroy(
+            new Error(`Connection reached blocked address ${peer}; refusing to continue`),
+          );
+        }
+      };
+      if (socket.connecting) socket.once("connect", verify);
+      else verify();
+    });
+
+    request.on("error", (error: Error & { name?: string }) => {
+      // AbortSignal.timeout surfaces as an AbortError, which says nothing useful
+      // about which limit was hit.
+      if (error.name === "AbortError" || error.name === "TimeoutError") {
+        fail(new Error(`Request to ${options.url.host} timed out after ${options.timeoutMs}ms`));
+        return;
+      }
+      fail(error);
+    });
+
+    if (options.body !== undefined) request.write(options.body);
+    request.end();
+  });
+
+// ── Tool ───────────────────────────────────────────────────────────────────
+
+export interface HttpApiToolOptions {
+  /** Swappable so the tool's behaviour can be tested without a network. */
+  transport?: HttpTransport;
+  /** Swappable so resolution outcomes can be tested deterministically. */
+  resolve?: Resolver;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+}
+
+export function createHttpApiTool(options: HttpApiToolOptions = {}): Tool {
+  const transport = options.transport ?? nodeTransport;
+  const resolve = options.resolve ?? systemResolver;
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+
+  return {
+    name: "http-api",
+    async invoke(params: Record<string, unknown>): Promise<unknown> {
+      const rawUrl = params["url"];
+      if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+        throw new Error("Missing url parameter");
+      }
+
+      const rawMethod = params["method"];
+      const method = (typeof rawMethod === "string" ? rawMethod : "GET").toUpperCase();
+      if (!ALLOWED_METHODS.has(method)) {
+        throw new Error(`Blocked method '${method}'`);
+      }
+
+      const url = await assertUrlIsFetchable(rawUrl, resolve);
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...((params["headers"] as Record<string, string> | undefined) ?? {}),
+      };
+
+      const rawBody = params["body"];
+      const body =
+        rawBody === undefined || method === "GET" || method === "HEAD"
+          ? undefined
+          : typeof rawBody === "string"
+            ? rawBody
+            : JSON.stringify(rawBody);
+
+      const response = await transport({
+        url,
+        method,
+        headers,
+        body,
+        timeoutMs,
+        maxResponseBytes,
+        lookup: createPinningLookup(resolve),
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers["location"];
+        return {
+          status: response.status,
+          ok: false,
+          redirectedTo: Array.isArray(location) ? location[0] : (location ?? null),
+          body: null,
+          note: "Redirects are not followed, because the target is not re-validated.",
+        };
+      }
+
+      let parsed: unknown = response.body;
+      try {
+        parsed = JSON.parse(response.body);
+      } catch {
+        // Not JSON; the text body is the result.
+      }
+
       return {
         status: response.status,
-        ok: false,
-        redirectedTo: response.headers.get("location"),
-        body: null,
-        note: "Redirects are not followed, because the target is not re-validated.",
+        ok: response.status >= 200 && response.status < 300,
+        body: parsed,
       };
-    }
-
-    const raw = await readCapped(response);
-    let parsed: unknown = raw;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      // Not JSON; the text body is the result.
-    }
-
-    return { status: response.status, ok: response.ok, body: parsed };
-  },
-};
-
-/** Read a response body, stopping at the size ceiling. */
-async function readCapped(response: Response): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) return "";
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  for (;;) {
-    const result = (await reader.read()) as { done: boolean; value?: Uint8Array };
-    if (result.done || result.value === undefined) break;
-    total += result.value.length;
-    if (total > MAX_RESPONSE_BYTES) {
-      await reader.cancel();
-      throw new Error(`Response exceeds the ${MAX_RESPONSE_BYTES} byte limit`);
-    }
-    chunks.push(result.value);
-  }
-
-  return Buffer.concat(chunks).toString("utf-8");
+    },
+  };
 }
+
+export const httpApiTool: Tool = createHttpApiTool();

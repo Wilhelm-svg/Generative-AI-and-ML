@@ -1,10 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fc from "fast-check";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo, LookupFunction } from "node:net";
 import { calculatorTool } from "./tools/calculator.js";
-import { assertUrlIsFetchable, httpApiTool, isBlockedAddress } from "./tools/httpApi.js";
+import {
+  assertUrlIsFetchable,
+  createHttpApiTool,
+  createPinningLookup,
+  httpApiTool,
+  isBlockedAddress,
+  nodeTransport,
+  type HttpRequestOptions,
+  type HttpResponse,
+  type HttpTransport,
+  type Resolver,
+} from "./tools/httpApi.js";
 import { searchTool } from "./tools/search.js";
 import { InMemoryLogger } from "./logger.js";
 import { InMemoryToolRegistry } from "./toolRegistry.js";
+import type { Tool } from "./types.js";
 
 const originalFetch = globalThis.fetch;
 
@@ -102,6 +116,28 @@ describe("calculator", () => {
   });
 });
 
+/** Stands in for DNS, so resolution outcomes are deterministic. */
+const publicResolver: Resolver = async () => ["93.184.216.34"];
+
+/** A tool wired to a fixed response, for exercising response handling. */
+const toolWith = (response: HttpResponse): Tool =>
+  createHttpApiTool({ transport: () => Promise.resolve(response), resolve: publicResolver });
+
+/** Start a throwaway loopback server and return its port. */
+async function listenOnLoopback(
+  handler: Parameters<typeof createServer>[1],
+): Promise<{ server: Server; port: number }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { server, port: (server.address() as AddressInfo).port };
+}
+
+const close = (server: Server): Promise<void> =>
+  new Promise((resolve) => server.close(() => resolve()));
+
+/** Loopback is the fixture here, so the peer policy has to permit it. */
+const allowLoopback = (): boolean => false;
+
 describe("http-api SSRF guard", () => {
   it("classifies loopback, private, link-local and reserved ranges as blocked", () => {
     for (const address of [
@@ -169,13 +205,13 @@ describe("http-api SSRF guard", () => {
   });
 
   it("refuses a blocked method before any network access", async () => {
-    const fetchMock = vi.fn();
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const transport = vi.fn();
+    const tool = createHttpApiTool({ transport, resolve: publicResolver });
 
-    await expect(
-      httpApiTool.invoke({ url: "https://example.com", method: "TRACE" }),
-    ).rejects.toThrow(/Blocked method/);
-    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(tool.invoke({ url: "https://example.com", method: "TRACE" })).rejects.toThrow(
+      /Blocked method/,
+    );
+    expect(transport).not.toHaveBeenCalled();
   });
 
   it("refuses a missing url", async () => {
@@ -185,13 +221,13 @@ describe("http-api SSRF guard", () => {
   it("does not follow redirects, reporting the target instead", async () => {
     // A 302 to 169.254.169.254 would bypass every check above, because the
     // redirect target is never re-validated.
-    globalThis.fetch = vi
-      .fn()
-      .mockResolvedValue(
-        new Response(null, { status: 302, headers: { location: "http://169.254.169.254/" } }),
-      ) as unknown as typeof fetch;
+    const tool = toolWith({
+      status: 302,
+      headers: { location: "http://169.254.169.254/" },
+      body: "",
+    });
 
-    const result = (await httpApiTool.invoke({ url: "https://example.com" })) as {
+    const result = (await tool.invoke({ url: "https://example.com" })) as {
       status: number;
       redirectedTo: string;
       ok: boolean;
@@ -203,46 +239,277 @@ describe("http-api SSRF guard", () => {
   });
 
   it("parses a JSON body and preserves a text body", async () => {
-    globalThis.fetch = vi
-      .fn()
-      .mockResolvedValueOnce(new Response('{"id":1}', { status: 200 }))
-      .mockResolvedValueOnce(
-        new Response("plain text", { status: 200 }),
-      ) as unknown as typeof fetch;
-
-    const asJson = (await httpApiTool.invoke({ url: "https://example.com" })) as { body: unknown };
+    const asJson = (await toolWith({ status: 200, headers: {}, body: '{"id":1}' }).invoke({
+      url: "https://example.com",
+    })) as { body: unknown };
     expect(asJson.body).toEqual({ id: 1 });
 
-    const asText = (await httpApiTool.invoke({ url: "https://example.com" })) as { body: unknown };
+    const asText = (await toolWith({ status: 200, headers: {}, body: "plain text" }).invoke({
+      url: "https://example.com",
+    })) as { body: unknown };
     expect(asText.body).toBe("plain text");
   });
 
   it("reports a non-2xx status without throwing", async () => {
     // A 404 is information the agent should record, not a tool malfunction.
-    globalThis.fetch = vi
-      .fn()
-      .mockResolvedValue(new Response("nope", { status: 404 })) as unknown as typeof fetch;
-
-    const result = (await httpApiTool.invoke({ url: "https://example.com" })) as {
-      status: number;
-      ok: boolean;
-    };
+    const result = (await toolWith({ status: 404, headers: {}, body: "nope" }).invoke({
+      url: "https://example.com",
+    })) as { status: number; ok: boolean };
     expect(result).toMatchObject({ status: 404, ok: false });
   });
 
   it("sends a body only for methods that take one", async () => {
-    // A fresh Response per call: the body stream is consumed once, so reusing a
-    // single instance fails with "ReadableStream is locked".
-    const fetchMock = vi
-      .fn()
-      .mockImplementation(() => Promise.resolve(new Response("{}", { status: 200 })));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const calls: HttpRequestOptions[] = [];
+    const transport: HttpTransport = (options) => {
+      calls.push(options);
+      return Promise.resolve({ status: 200, headers: {}, body: "{}" });
+    };
+    const tool = createHttpApiTool({ transport, resolve: publicResolver });
 
-    await httpApiTool.invoke({ url: "https://example.com", method: "POST", body: { a: 1 } });
-    expect((fetchMock.mock.calls[0][1] as RequestInit).body).toBe('{"a":1}');
+    await tool.invoke({ url: "https://example.com", method: "POST", body: { a: 1 } });
+    expect(calls[0].body).toBe('{"a":1}');
 
-    await httpApiTool.invoke({ url: "https://example.com", method: "GET", body: { a: 1 } });
-    expect((fetchMock.mock.calls[1][1] as RequestInit).body).toBeUndefined();
+    await tool.invoke({ url: "https://example.com", method: "GET", body: { a: 1 } });
+    expect(calls[1].body).toBeUndefined();
+  });
+});
+
+/**
+ * The rebinding window is the interesting part of this guard, so it gets its own
+ * block. The property under test is not "we check the address" — the old
+ * implementation did that and was still vulnerable — it is "the address we
+ * checked is the address we connect to".
+ */
+describe("http-api address pinning", () => {
+  it("installs the pinning lookup on every request", async () => {
+    // Without this wiring the guard is decorative: the client would resolve the
+    // name a second time and a hostile resolver could answer differently.
+    const calls: HttpRequestOptions[] = [];
+    const transport: HttpTransport = (options) => {
+      calls.push(options);
+      return Promise.resolve({ status: 200, headers: {}, body: "{}" });
+    };
+
+    await createHttpApiTool({ transport, resolve: publicResolver }).invoke({
+      url: "https://example.com",
+    });
+
+    expect(typeof calls[0].lookup).toBe("function");
+  });
+
+  it("hands the connection only an address it has just approved", async () => {
+    const lookup = createPinningLookup(async () => ["93.184.216.34"]);
+
+    const result = await new Promise<{ error: Error | null; address: unknown }>((resolve) => {
+      lookup("example.com", {}, (error, address) => resolve({ error, address }));
+    });
+
+    expect(result.error).toBeNull();
+    expect(result.address).toBe("93.184.216.34");
+  });
+
+  it("answers the all-addresses form Node uses when it picks the family itself", async () => {
+    const lookup = createPinningLookup(async () => ["93.184.216.34", "2606:2800:220:1::1"]);
+
+    const result = await new Promise<unknown>((resolve) => {
+      lookup("example.com", { all: true }, (_error, address) => resolve(address));
+    });
+
+    expect(result).toEqual([
+      { address: "93.184.216.34", family: 4 },
+      { address: "2606:2800:220:1::1", family: 6 },
+    ]);
+  });
+
+  it("fails the lookup itself when a name resolves inward", async () => {
+    // The error surfaces from inside the connection attempt, so the socket is
+    // never opened at all.
+    const lookup = createPinningLookup(async () => ["169.254.169.254"]);
+
+    const error = await new Promise<Error | null>((resolve) => {
+      lookup("metadata.evil.test", {}, (err) => resolve(err));
+    });
+
+    expect(error?.message).toMatch(/private or loopback/);
+  });
+
+  it("rejects a name returning a mix of public and private addresses", async () => {
+    // Filtering the bad one out and connecting to the good one would still be a
+    // way in: a rebinding resolver returns both.
+    const resolve: Resolver = async () => ["93.184.216.34", "127.0.0.1"];
+
+    await expect(assertUrlIsFetchable("https://split.test/", resolve)).rejects.toThrow(
+      /private or loopback address \(127\.0\.0\.1\)/,
+    );
+
+    const error = await new Promise<Error | null>((done) => {
+      createPinningLookup(resolve)("split.test", {}, (err) => done(err));
+    });
+    expect(error).not.toBeNull();
+  });
+
+  /**
+   * The actual DNS-rebinding attack, against a real socket and a real server.
+   *
+   * The resolver answers with a public address the first time — satisfying the
+   * up-front check — and with loopback the second time, when the connection is
+   * made. That is precisely the window the previous implementation left open:
+   * it validated the first answer and then let the HTTP client resolve again.
+   *
+   * With resolution and validation fused into the `lookup` hook there is no
+   * second answer to poison: the request fails and the server is never reached.
+   */
+  it("survives a resolver that answers public first and loopback second", async () => {
+    let reached = false;
+    const { server, port } = await listenOnLoopback((_request, response) => {
+      reached = true;
+      response.end("secret");
+    });
+
+    try {
+      let call = 0;
+      const rebinding: Resolver = async () => (call++ === 0 ? ["93.184.216.34"] : ["127.0.0.1"]);
+
+      const tool = createHttpApiTool({ resolve: rebinding, timeoutMs: 2_000 });
+
+      // The up-front check passes on the first, honest answer.
+      await expect(tool.invoke({ url: `http://rebind.test:${port}/` })).rejects.toThrow(
+        /private or loopback/,
+      );
+      // Two resolutions happened, and the second one is where it was caught.
+      expect(call).toBe(2);
+      expect(reached).toBe(false);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("refuses immediately when the very first answer is inward", async () => {
+    let reached = false;
+    const { server, port } = await listenOnLoopback((_request, response) => {
+      reached = true;
+      response.end("secret");
+    });
+
+    try {
+      const tool = createHttpApiTool({
+        resolve: async () => ["127.0.0.1"],
+        timeoutMs: 2_000,
+      });
+
+      await expect(tool.invoke({ url: `http://rebind.test:${port}/` })).rejects.toThrow(
+        /private or loopback/,
+      );
+      expect(reached).toBe(false);
+    } finally {
+      await close(server);
+    }
+  });
+
+  /**
+   * The peer re-check is defence in depth against a future refactor dropping the
+   * lookup hook, so it is tested by calling the transport with a pass-through one.
+   */
+  it("aborts a connection that lands on a blocked address even without the hook", async () => {
+    const { server, port } = await listenOnLoopback((_request, response) => response.end("secret"));
+
+    try {
+      await expect(
+        nodeTransport({
+          url: new URL(`http://127.0.0.1:${port}/`),
+          method: "GET",
+          headers: {},
+          timeoutMs: 2_000,
+          maxResponseBytes: 1024,
+          // Stands in for the hook having been removed: resolves, checks nothing.
+          lookup: (hostname, _options, callback) => callback(null, hostname, 4),
+        }),
+      ).rejects.toThrow(/reached blocked address/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+/**
+ * These drive the real `node:http` transport against a loopback fixture, so the
+ * peer policy is relaxed for the fixture's sake — the address check itself is
+ * covered above, and what is under test here is the transport's own limits.
+ */
+describe("http-api transport limits", () => {
+  const loopbackLookup: LookupFunction = (_hostname, _options, callback) =>
+    callback(null, "127.0.0.1", 4);
+
+  const fetchLoopback = (
+    port: number,
+    overrides: Partial<HttpRequestOptions> = {},
+  ): Promise<HttpResponse> =>
+    nodeTransport({
+      url: new URL(`http://127.0.0.1:${port}/`),
+      method: "GET",
+      headers: {},
+      timeoutMs: 2_000,
+      maxResponseBytes: 1024,
+      lookup: loopbackLookup,
+      isPeerBlocked: allowLoopback,
+      ...overrides,
+    });
+
+  it("completes an ordinary request, method and headers intact", async () => {
+    // Proves the hand-rolled transport actually works, not only that it refuses.
+    let seenMethod: string | undefined;
+    let seenHeader: string | undefined;
+    const { server, port } = await listenOnLoopback((request, response) => {
+      seenMethod = request.method;
+      seenHeader = request.headers["x-probe"] as string | undefined;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end('{"ok":true}');
+    });
+
+    try {
+      const response = await fetchLoopback(port, {
+        method: "POST",
+        headers: { "X-Probe": "yes", "Content-Type": "application/json" },
+        body: '{"a":1}',
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.body).toBe('{"ok":true}');
+      expect(seenMethod).toBe("POST");
+      expect(seenHeader).toBe("yes");
+      expect(response.remoteAddress).toBe("127.0.0.1");
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("stops reading once the response exceeds the ceiling", async () => {
+    const { server, port } = await listenOnLoopback((_request, response) => {
+      response.writeHead(200, { "Content-Type": "text/plain" });
+      // Comfortably past the 1 KiB ceiling.
+      response.end("x".repeat(64 * 1024));
+    });
+
+    try {
+      await expect(fetchLoopback(port)).rejects.toThrow(/exceeds the 1024 byte limit/);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("reports a timeout as a timeout, not an opaque abort", async () => {
+    // A bare AbortError tells the agent nothing about which limit it hit.
+    const { server, port } = await listenOnLoopback(() => {
+      /* never responds */
+    });
+
+    try {
+      await expect(fetchLoopback(port, { timeoutMs: 150 })).rejects.toThrow(
+        /timed out after 150ms/,
+      );
+    } finally {
+      await close(server);
+    }
   });
 });
 
@@ -318,6 +585,65 @@ describe("search", () => {
     expect(result.answer).toBeNull();
   });
 
+  it("reports a DuckDuckGo failure by status, which is the keyless default path", async () => {
+    // Without TAVILY_API_KEY this is the only search provider, so its failure
+    // mode is the one most deployments will actually hit.
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response("upstream is unhappy", { status: 503 }),
+      ) as unknown as typeof fetch;
+
+    await expect(searchTool.invoke({ query: "node" })).rejects.toThrow(
+      /DuckDuckGo search failed with status 503/,
+    );
+  });
+
+  it("tolerates a DuckDuckGo payload with fields missing", async () => {
+    // The Instant Answer API frequently omits AbstractURL, and related topics
+    // arrive without Text or FirstURL. Each absent field must become an empty
+    // string rather than "undefined" in the step output.
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          AbstractText: "A runtime",
+          RelatedTopics: [{}, { Text: "npm" }, { FirstURL: "https://npmjs.com" }],
+        }),
+        { status: 200 },
+      ),
+    ) as unknown as typeof fetch;
+
+    const result = (await searchTool.invoke({ query: "node" })) as {
+      results: { title: string; url: string; snippet: string }[];
+    };
+
+    expect(result.results[0]).toMatchObject({ title: "Summary", url: "" });
+    for (const entry of result.results) {
+      expect(typeof entry.url).toBe("string");
+      expect(typeof entry.snippet).toBe("string");
+      expect(entry.snippet).not.toContain("undefined");
+    }
+  });
+
+  it("caps the number of DuckDuckGo results it returns", async () => {
+    // A long related-topics list would otherwise flood the step output and the
+    // audit trail.
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          RelatedTopics: Array.from({ length: 50 }, (_, index) => ({
+            Text: `topic ${index}`,
+            FirstURL: `https://example.test/${index}`,
+          })),
+        }),
+        { status: 200 },
+      ),
+    ) as unknown as typeof fetch;
+
+    const result = (await searchTool.invoke({ query: "node" })) as { results: unknown[] };
+    expect(result.results.length).toBeLessThanOrEqual(5);
+  });
+
   it("surfaces the provider status on failure, without echoing the query", async () => {
     process.env.TAVILY_API_KEY = "tvly-test";
     globalThis.fetch = vi
@@ -369,5 +695,159 @@ describe("logger", () => {
 
     entries.push({ timestamp: "x", event: "summary" });
     expect(logger.getEntries()).toHaveLength(2);
+  });
+});
+
+describe("Tavily payloads with fields missing", () => {
+  it("substitutes empty strings rather than leaking 'undefined' into step output", async () => {
+    // Tavily omits `answer` for many queries and individual results can arrive
+    // without a title, url or content. Each absent field has to become an empty
+    // string, because the step output is fed to the model as text and the literal
+    // word "undefined" reads to it as evidence.
+    process.env.TAVILY_API_KEY = "tvly-test";
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          results: [{}, { title: "Only a title" }, { url: "https://x.test" }, { content: "body" }],
+        }),
+        { status: 200 },
+      ),
+    ) as unknown as typeof fetch;
+
+    const result = (await searchTool.invoke({ query: "obscure query" })) as {
+      answer: string | null;
+      results: { title: string; url: string; snippet: string }[];
+      source: string;
+    };
+
+    expect(result.source).toBe("Tavily");
+    // A missing answer is null, not the string "undefined".
+    expect(result.answer).toBeNull();
+    expect(result.results).toEqual([
+      { title: "", url: "", snippet: "" },
+      { title: "Only a title", url: "", snippet: "" },
+      { title: "", url: "https://x.test", snippet: "" },
+      { title: "", url: "", snippet: "body" },
+    ]);
+    const serialised = JSON.stringify(result);
+    expect(serialised).not.toContain("undefined");
+  });
+
+  it("returns an empty result set when Tavily omits results entirely", async () => {
+    process.env.TAVILY_API_KEY = "tvly-test";
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ answer: "just an answer" }), { status: 200 }),
+      ) as unknown as typeof fetch;
+
+    const result = (await searchTool.invoke({ query: "q" })) as {
+      answer: string;
+      results: unknown[];
+    };
+
+    expect(result.answer).toBe("just an answer");
+    expect(result.results).toEqual([]);
+  });
+});
+
+/**
+ * The calculator's security argument, made executable.
+ *
+ * `SAFE_EXPRESSION` is what makes dynamic evaluation defensible: with no letters
+ * in the input there is no reachable identifier. The code still guards against a
+ * non-number result afterwards, and that guard is unreachable today — nothing in
+ * the permitted alphabet can produce a string, object or bigint. That is a claim
+ * worth checking rather than asserting, because the guard exists precisely for
+ * the day someone widens the alphabet.
+ *
+ * So instead of contriving an input to reach the unreachable branch, this asserts
+ * the property the branch depends on: over the permitted alphabet, every input
+ * either throws or yields a finite number. If a future change to the alphabet
+ * breaks that, this fails and the guard behind it starts earning its place.
+ */
+describe("calculator result-type invariant", () => {
+  const permitted = "0123456789 +-*/().%^";
+
+  it("only ever yields a finite number or an error, over the permitted alphabet", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.stringOf(fc.constantFrom(...permitted.split("")), { minLength: 1, maxLength: 24 }),
+        async (expression) => {
+          let value: unknown;
+          try {
+            value = await calculatorTool.invoke({ expression });
+          } catch (error) {
+            // Any rejection is an acceptable outcome; the point is that nothing
+            // non-numeric is ever *returned*.
+            expect(error).toBeInstanceOf(Error);
+            return;
+          }
+          const { result } = value as { result: unknown };
+          expect(typeof result).toBe("number");
+          expect(Number.isFinite(result)).toBe(true);
+        },
+      ),
+      { numRuns: 400 },
+    );
+  });
+
+  it("never returns NaN or Infinity, which a later step would build on", async () => {
+    // `0/0` and `1/0` evaluate cleanly in JavaScript. Returning them would let a
+    // following step treat a meaningless value as a successful calculation.
+    for (const expression of ["0/0", "1/0", "-1/0", "(1-1)/(1-1)", "9^9^9"]) {
+      await expect(calculatorTool.invoke({ expression })).rejects.toThrow(
+        /not a usable result|Failed to evaluate|exponent operators/,
+      );
+    }
+  });
+});
+
+describe("http-api resolver edge cases", () => {
+  it("refuses a host whose resolver returns no addresses", async () => {
+    // An empty answer is not an implicit pass. Continuing with zero validated
+    // addresses would leave the connection's destination decided by the OS
+    // resolver at connect time, which is the rebinding hole all over again.
+    await expect(
+      assertUrlIsFetchable("https://nowhere.test/", () => Promise.resolve([])),
+    ).rejects.toThrow(/Could not resolve host 'nowhere\.test'/);
+  });
+
+  it("propagates a resolver failure as an actionable message", async () => {
+    await expect(
+      assertUrlIsFetchable("https://broken.test/", () =>
+        Promise.reject(new Error("ENOTFOUND broken.test")),
+      ),
+    ).rejects.toThrow(/ENOTFOUND broken\.test/);
+  });
+
+  it("refuses the whole request when only one of several answers is private", async () => {
+    // "Any", not "all": filtering out the bad address and connecting on a
+    // remaining one still lets an attacker who controls DNS reach inside.
+    await expect(
+      assertUrlIsFetchable("https://mixed.test/", () =>
+        Promise.resolve(["93.184.216.34", "10.0.0.7"]),
+      ),
+    ).rejects.toThrow(/resolves to a private or loopback address \(10\.0\.0\.7\)/);
+  });
+
+  it("treats an answer that is not an IP literal as not-an-address", async () => {
+    // `isBlockedAddress` classifies by address family, and a value that is
+    // neither IPv4 nor IPv6 has no family. It is reported as unblocked here
+    // because there is nothing to block — the connection then fails at the
+    // socket, rather than this function inventing a verdict about a string it
+    // cannot parse.
+    expect(isBlockedAddress("not-an-address")).toBe(false);
+    expect(isBlockedAddress("")).toBe(false);
+    expect(isBlockedAddress("999.999.999.999")).toBe(false);
+  });
+
+  it("uses the real DNS resolver by default and reports an unresolvable host", async () => {
+    // `.invalid` is reserved by RFC 2606 and is guaranteed never to be delegated,
+    // so this exercises the default resolver without depending on the network
+    // returning anything in particular.
+    await expect(assertUrlIsFetchable("https://a-host-that-cannot-exist.invalid/")).rejects.toThrow(
+      /Could not resolve host/,
+    );
   });
 });

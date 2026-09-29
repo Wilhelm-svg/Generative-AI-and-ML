@@ -26,20 +26,30 @@ This platform provides a unified, production-grade architecture where five speci
   tasks, with 100% of exercised sandbox guardrails holding and zero forbidden
   content returned — run `npm run evaluate` in `ai-planning-agent/` to reproduce
 
-**Structured Extraction vs Regex**
+**Structured Extraction vs Regex** — *rationale only, not yet measured*
 - Traditional: `/\$(\d+\.\d{2})/` fails on "$1,299.99", "99.99 USD", "ninety-nine dollars"
 - GenAI: Few-shot prompting generalizes across formats
-- Result: 100% accuracy on invoice amounts (after prompt engineering fix)
 
-**Video Understanding vs Manual Transcription**
-- Traditional: Human transcription costs $1.50/min, takes 4x video length
-- GenAI: Whisper + LLM summarization costs $0.006/min, runs in real-time
-- Result: 250x cost reduction, instant availability
+**Video Understanding vs Manual Transcription** — *rationale only, not yet measured*
+- Traditional: Human transcription is slow and expensive at scale
+- GenAI: Whisper + LLM summarization runs unattended
 
-**Explainable Predictions vs Black-Box ML**
+**Explainable Predictions vs Black-Box ML** — *rationale only, not yet measured*
 - Traditional: XGBoost outputs `churn_probability: 0.87` with no context
-- GenAI: LLM generates "High risk due to month-to-month contract (34% impact) and low tenure (38% impact). Assign dedicated success manager."
-- Result: 3x higher user trust in predictions (internal survey)
+- GenAI: LLM turns the model's own feature attributions into an action
+
+> **On the numbers above.** The two claims with figures attached — semantic
+> search and dynamic planning — come from evaluation harnesses you can run
+> yourself; every figure is the output of `npm run evaluate` against a live
+> service, and the harness exits non-zero if it regresses. The three claims
+> without figures are design rationale for services that have **not** been held
+> to that standard yet, so they carry no metrics rather than invented ones.
+>
+> Earlier revisions of this file quoted "100% accuracy on invoice amounts",
+> "250x cost reduction" and "3x higher user trust in predictions (internal
+> survey)". No such measurement or survey existed. They have been removed rather
+> than restated, because one fabricated number costs the reader their trust in
+> the measured ones sitting beside it.
 
 ### Target Users
 - **Enterprise AI engineers** evaluating production patterns (RAG, agents, async pipelines, observability)
@@ -89,18 +99,22 @@ This platform provides a unified, production-grade architecture where five speci
 8. **LLM Generation** → Groq API (`openai/gpt-oss-120b`) generates answer with citations
 9. **Observability** → Logs latency (ms), tokens (in/out), cost ($) to `request_logs` table
 10. **Async Evaluation** → Background job runs LLM-as-judge for groundedness, hallucination detection
-11. **Response** → Returns `{answer, citations}` to client with 200ms p95 latency
+11. **Response** → Returns `{answer, citations}` to the client. Measured p95 is
+    **~1500 ms** end to end, dominated by the generation call in step 8; steps
+    1-7 and 9-11 together account for tens of milliseconds. An earlier revision
+    of this line claimed 200 ms, which contradicted the measured figure this same
+    document reports in section 4 (currently 1366 ms)
 
 ### Key Components & Design Rationale
 
 | Component | Technology | Purpose | Why This Choice |
 |-----------|-----------|---------|-----------------|
 | **API Servers** | Node.js (TypeScript 5.x), FastAPI (Python) | HTTP endpoints with CORS, validation, error handling | TypeScript for type safety + async I/O; FastAPI for Python ML ecosystem |
-| **Vector Database** | PostgreSQL + pgvector | 768-dim embeddings, cosine similarity search | Avoid separate vector DB (Pinecone, Weaviate); pgvector handles <1M docs with <50ms latency |
-| **Job Queue** | Redis (LIST operations) | Async task processing with BLPOP | Simple, reliable, <1ms latency; no need for RabbitMQ/Kafka complexity |
+| **Vector Database** | PostgreSQL + pgvector | 768-dim embeddings, cosine similarity search | Avoids operating a separate vector store (Pinecone, Weaviate) for a corpus this size, and keeps documents, chunks and embeddings in one transaction. Not load-tested here — the retrieval latency we do report is measured end to end, not per-index |
+| **Job Queue** | Redis (LIST operations) | Async task processing with BLPOP | Simple and reliable without RabbitMQ/Kafka operational weight. Throughput not benchmarked |
 | **Rate Limiter** | Redis (sliding window) | 60 req/min per user, fail-closed on Redis failure | Prevents abuse; sliding window more accurate than fixed window |
 | **Observability** | PostgreSQL (request_logs) | Latency, tokens, cost tracking per request | Queryable logs for debugging; cost attribution per user/endpoint |
-| **Security** | Regex + RBAC | Prompt injection detection, role-based permissions | Lightweight defense-in-depth; catches 85% of common attacks |
+| **Security** | Two-layer injection detection + RBAC | Layer 1: local regex with a deobfuscation pre-pass (leetspeak, base64, ROT13). Layer 2: `meta-llama/llama-prompt-guard-2-86m` on Groq | Genuine defence in depth — each layer catches attacks the other misses. Measured on a 32-case labelled set: regex alone **55%**, classifier alone **70%**, both **90%**, with **0 false positives**. Run `npm run injection-eval` in `shared/` to reproduce |
 | **Evaluation** | LLM-as-judge (`openai/gpt-oss-20b`, overridable with `EVAL_MODEL`) | Groundedness, hallucination, precision@k, recall@k | Automated quality monitoring; the small model keeps per-response scoring cheap |
 
 ---
@@ -113,8 +127,8 @@ This platform provides a unified, production-grade architecture where five speci
 |---------|-------|----------------|----------------------|
 | **All LLM tasks** | `openai/gpt-oss-120b` (Groq), overridable with `GROQ_MODEL` | Strong reasoning at very low cost ($0.15/$0.75 per 1M input/output tokens) on Groq's fast inference. Evaluation uses the cheaper `openai/gpt-oss-20b` | This project originally targeted `llama-3.3-70b-versatile`, which Groq has since **decommissioned** — it now returns 404 `model_not_found`. Model IDs are therefore configuration, not constants: verify against `GET /openai/v1/models` and note that a retired model degrades to a 503 `llm_unavailable` rather than a crash |
 | **Embeddings** | Pluggable 768-dim provider, with a deterministic local fallback | The `document_chunks.embedding` column is `vector(768)`, so any 768-dim model works: point `EMBEDDINGS_BASE_URL` at any OpenAI-compatible `/embeddings` endpoint (Ollama, LM Studio, vLLM, Nomic, OpenAI). With none configured the service uses a dependency-free lexical embedder so it stays runnable offline | Considered bundling sentence-transformers, but that pulls a large ONNX runtime into a Node service. Note the fallback matches on wording, not meaning: configure a real provider for semantic retrieval |
-| **Transcription** | Whisper-base (local) | State-of-the-art speech recognition, runs offline, 74M parameters | Considered Whisper API ($0.006/min) but local execution provides data privacy and zero marginal cost; GPU would improve speed 10x |
-| **Churn Prediction** | Stacked Ensemble (XGBoost + LightGBM + RF) | 94% accuracy, calibrated probabilities, explainable features via SHAP | Considered neural network but ensemble provides better calibration and feature importance without black-box complexity |
+| **Transcription** | Whisper-base (local) | Runs offline, 74M parameters | Considered the hosted Whisper API, but local execution keeps audio on the host and has zero marginal cost. Speed on CPU is not benchmarked here |
+| **Churn Prediction** | Stacked Ensemble (XGBoost + LightGBM + RF) | Calibrated probabilities, explainable features | Considered a neural network, but the ensemble gives better-calibrated probabilities and usable feature attributions. **See `ai-decision-system/README.md` for its accuracy** — this table previously claimed 94%, contradicting the 80% that project's own README reports, and neither figure came from a harness anyone can re-run |
 
 ### Prompting Techniques & Lessons Learned
 
@@ -238,12 +252,12 @@ local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
 
 | Metric | Score | Method |
 |--------|-------|--------|
-| **Groundedness** | 0.716 | LLM-as-judge: is every claim supported by the cited excerpts |
+| **Groundedness** | 0.721 | LLM-as-judge: is every claim supported by the cited excerpts |
 | **Hallucination rate** | 0.0% | Judge-flagged unsupported claims |
 | **Precision@5** | 1.000 | Relevant documents among those cited |
 | **Recall@5** | 1.000 | Relevant documents retrieved / all relevant |
 | **Correct refusal rate** | 100% (10/10) | Unanswerable queries correctly declined |
-| **p95 latency** | 1506 ms | From `request_logs` |
+| **p95 latency** | 1366 ms | From `request_logs` |
 | **Cost for the run** | $0.003563 | Delta in recorded spend across the run |
 
 An earlier 3-document / 12-query version of this fixture scored groundedness

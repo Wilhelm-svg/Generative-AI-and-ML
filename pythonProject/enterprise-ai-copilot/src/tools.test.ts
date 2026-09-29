@@ -264,3 +264,109 @@ describe("write_db_record dispatch", () => {
     expect(stored).toHaveLength(1);
   });
 });
+
+/**
+ * write_db_record against Postgres.
+ *
+ * The tool prefers the database and silently degrades to a local JSON file when
+ * it is unreachable. That fallback is the whole point of the design — a tool call
+ * must not fail because the durable store is down — but until now only the file
+ * branch was tested, so neither the Postgres path nor the switch between them had
+ * ever run.
+ */
+describe("write_db_record against Postgres", () => {
+  const dbQuery = vi.fn();
+
+  beforeEach(() => {
+    dbQuery.mockReset();
+    process.env.DATABASE_URL = "postgresql://ai:secret@localhost:5432/ai_platform";
+    vi.doMock("../../shared/db.js", () => ({
+      getDbAsync: () => Promise.resolve({ query: (...args: unknown[]) => dbQuery(...args) }),
+    }));
+  });
+
+  afterEach(() => {
+    vi.doUnmock("../../shared/db.js");
+    vi.resetModules();
+    delete process.env.DATABASE_URL;
+  });
+
+  /** Re-imported per test so the per-test `doMock` applies. */
+  const callTool = async (): Promise<{ success: boolean; message: string }> => {
+    const { executeToolCall: execute } = await import("./tools.js");
+    return execute({ tool: "write_db_record", params: { note: "n" }, userId: "alice" }, fullAccess);
+  };
+
+  it("writes to Postgres and reports the generated id", async () => {
+    dbQuery.mockResolvedValue({ rows: [{ id: 42 }] });
+
+    const result = await callTool();
+
+    expect(result.success).toBe(true);
+    expect(result.message).toMatch(/Record 42 written to PostgreSQL/);
+
+    const [sql, params] = dbQuery.mock.calls[0] as [string, [string, string]];
+    // Parameterised, and the payload is bound as jsonb rather than concatenated.
+    expect(sql).toMatch(/INSERT INTO copilot_records/);
+    expect(sql).toMatch(/\$2::jsonb/);
+    expect(params[0]).toBe("alice");
+    // The stored row carries the authenticated subject, not just the params.
+    expect(JSON.parse(params[1])).toMatchObject({ note: "n", userId: "alice" });
+  });
+
+  it("falls back to the file store when the database rejects, and says so once", async () => {
+    // A tool call is a user-visible action. Failing it because the audit store is
+    // down would be a worse outcome than recording it locally and warning.
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    dbQuery.mockRejectedValue(new Error("ECONNREFUSED 127.0.0.1:5432"));
+
+    try {
+      const result = await callTool();
+
+      expect(result.success).toBe(true);
+      expect(result.message).toMatch(/local JSON store/);
+      expect(consoleWarn).toHaveBeenCalledTimes(1);
+      expect(consoleWarn.mock.calls[0][0]).toMatch(/PostgreSQL unavailable/);
+      // The record really did land somewhere durable-ish, not just in a message.
+      const stored = JSON.parse(
+        await readFile(process.env.COPILOT_RECORD_FILE as string, "utf-8"),
+      ) as { note: string }[];
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ note: "n", userId: "alice" });
+    } finally {
+      consoleWarn.mockRestore();
+    }
+  });
+
+  it("reports a failure when neither the database nor the file store can be written", async () => {
+    // Both backends gone is the one case where the tool must admit failure rather
+    // than claim success, because nothing was persisted anywhere.
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    dbQuery.mockRejectedValue(new Error("ECONNREFUSED"));
+
+    // A regular file where a directory is expected: mkdir fails with ENOTDIR,
+    // which is what a misconfigured COPILOT_RECORD_FILE actually looks like.
+    const blocker = path.join(workDir, "not-a-directory");
+    await writeFile(blocker, "", "utf-8");
+    process.env.COPILOT_RECORD_FILE = path.join(blocker, "records.json");
+
+    try {
+      const result = await callTool();
+
+      expect(result.success).toBe(false);
+      expect(result.message).toMatch(/Failed to persist record/);
+    } finally {
+      consoleWarn.mockRestore();
+    }
+  });
+
+  it("skips Postgres entirely when DATABASE_URL is unset", async () => {
+    delete process.env.DATABASE_URL;
+
+    const result = await callTool();
+
+    expect(result.success).toBe(true);
+    expect(result.message).toMatch(/local JSON store/);
+    expect(dbQuery).not.toHaveBeenCalled();
+  });
+});

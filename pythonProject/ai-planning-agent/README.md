@@ -96,7 +96,7 @@ partly written.
 
 | Tool | Risk | Control |
 |---|---|---|
-| `http-api` | SSRF | protocol allowlist; method allowlist; hostname resolved and checked against loopback, private, link-local, CGNAT and multicast ranges; redirects not followed; 10s timeout; 1 MiB response cap; optional host allowlist |
+| `http-api` | SSRF | protocol allowlist; method allowlist; **address pinning** — the resolved address is validated and connected to in one operation, so there is no second lookup to poison; loopback, private, link-local, CGNAT and multicast ranges refused; peer address re-checked after connect; redirects not followed; 10s timeout; 1 MiB response cap; optional host allowlist |
 | `calculator` | code execution, CPU exhaustion | character allowlist (no letters, so no identifier is reachable); 200-character cap; at most two `^` operators; non-finite results rejected |
 | `search` | data leakage | query never logged; 10s timeout; provider error reports status only, not the body |
 
@@ -110,11 +110,33 @@ resolved address must pass — a name returning both a public and a private addr
 is still a way in. Redirects are not followed at all, since a `302` to a private
 address would bypass every check above it.
 
-*Known gap:* between the DNS check and the connection there is a
-time-of-check/time-of-use window, so a hostile resolver could answer differently
-the second time (DNS rebinding). Closing it properly needs address pinning at
-socket level or an egress proxy. For genuinely hostile input, set
-`HTTP_TOOL_ALLOWED_HOSTS`.
+**DNS rebinding is closed, and closing it is the reason this tool does not use
+`fetch`.** The obvious implementation resolves the hostname, checks the
+addresses, then hands the *hostname* to the HTTP client — which resolves it a
+second time. A hostile resolver answers public on the check and
+`169.254.169.254` on the connection, and the guard is defeated while still
+looking correct. `fetch` cannot be given a DNS hook, so it always performs that
+second resolution.
+
+The tool therefore issues requests through `node:http`/`node:https` with a
+custom `lookup` hook, which makes resolution and validation the same operation:
+Node asks for an address, the hook resolves, rejects the request if *any*
+returned address is private, and the socket connects to the address just
+approved. There is no second answer to poison.
+
+The hostname still populates the `Host` header and the TLS SNI and certificate
+check — only the socket's destination is pinned — so HTTPS remains validated
+against the name the caller asked for. That is the correctness you lose by
+naively rewriting the URL to an IP, which is the other common "fix".
+
+As defence in depth the peer address is re-checked once connected, so a future
+refactor that drops the hook fails closed instead of silently reopening the hole.
+
+The test for this is the attack itself: a resolver that answers with a public
+address on the first call and loopback on the second, against a real listening
+server, asserting both that the request fails and that the server was never
+reached (`src/tools.test.ts`, "survives a resolver that answers public first and
+loopback second").
 
 **`calculator` uses `Function()`**, which is only defensible because the input
 cannot contain a letter — `require`, `process`, `globalThis` and every other
@@ -131,7 +153,7 @@ event loop indefinitely, stalling every other request in the process.
 | Search | Tavily, falling back to DuckDuckGo Instant Answer |
 | Auth | HS256 JWT via `shared/auth.ts`, issuer-bound, RBAC per endpoint |
 | Persistence | PostgreSQL `agent_runs`, correlated to `request_logs` |
-| Security | Prompt-injection detection, Redis sliding-window rate limit (fail-closed) |
+| Security | Two-layer prompt-injection detection (regex + deobfuscation, then Llama Prompt Guard 2 — 90% caught, 0 false positives, [measured](../shared/README.md)); Redis sliding-window rate limit (fail-closed) |
 | Resilience | Per-tool retry + circuit breaker; bounded timeouts everywhere |
 
 > **Model ids are configuration, not constants.** This service previously
@@ -264,7 +286,9 @@ base `/status` payload stay open, because a Kubernetes probe cannot hold a token
 | `REDIS_URL` | No | Rate limiter backend (default `redis://localhost:6379`) |
 | `RATE_LIMIT_FAIL_OPEN` | No | `true` to allow traffic when Redis is unreachable. Defaults to failing **closed** |
 | `HTTP_TOOL_ALLOWED_HOSTS` | No | Comma-separated egress allowlist for `http-api`. Empty means "deny private ranges only" |
-| `DISABLE_TOKEN_ENDPOINT` | No | `true` to remove the demo token issuer |
+| `ENABLE_DEMO_TOKEN_ENDPOINT` | No | `true` re-enables `POST /token` under `NODE_ENV=production`, where it is **off by default**. The local compose stack sets it so the walkthrough, smoke script and evaluation harness work against a container |
+| `DISABLE_TOKEN_ENDPOINT` | No | `true` removes the demo token issuer in every environment. Wins over the variable above |
+| `NODE_ENV` | No | Both Dockerfiles set `production`, which disables the demo token issuer |
 | `CORS_ORIGIN` | No | Default `*`; safe here because credentials travel in a header, never a cookie |
 | `PORT` | No | Default 4003 |
 
@@ -292,7 +316,7 @@ The audit trail records `plan`, `step_start`, `step_end`, `step_error` and
 ## Testing
 
 ```bash
-npm test              # 125 unit tests, no external dependencies
+npm test              # 179 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules
@@ -312,17 +336,40 @@ npm run smoke
 npm run evaluate
 ```
 
-Coverage is enforced at 93% statements / 89% branches / 98% functions; the suite
-sits at 97.9 / 89.4 / 100. `src/index.ts` is excluded because it starts a server.
+Coverage is enforced at 98% statements / 94% branches / 97% functions / 99% lines;
+the suite sits at **98.1 / 94.6 / 98.0 / 99.2**. `src/index.ts` is excluded because
+it starts a server.
 
-> **`npm audit` reports 6 dev-tree advisories; the shipped image reports 0.**
-> Every one traces to the test runner — `vitest` → `vite` → `esbuild`, plus
-> `@vitest/mocker` — and both concern a dev server this project never starts
-> (`vitest --run`, no watch mode, no browser). `npm ci --omit=dev`, which is what
-> the Dockerfile's runtime stage does, installs 21 packages and finds nothing.
-> The advertised fix is `vitest@5`, a two-major jump across a config API that
-> changed twice; that is a deliberate follow-up rather than something to land
-> alongside unrelated work. Verify with `npm audit --omit=dev`.
+> These figures are **not comparable to the pre-vitest-5 ones** (97.9 / 89.3 /
+> 100). vitest 4 changed V8 coverage to AST-aware remapping, which counts
+> branches and functions differently — it now sees function expressions the old
+> mapping folded into their parent. The tests did not change; the accounting did,
+> and the thresholds were re-baselined against the new measurement.
+
+What is left uncovered is deliberate rather than a backlog, and there are exactly
+three places:
+
+- `server.ts:152` — the `request.on("error")` handler. It exists so an aborted
+  upload rejects the read promise instead of leaving it pending forever. Modern
+  Node emits `aborted` rather than `error` for a client disconnect, so reaching it
+  means injecting a fault into the stream itself.
+- `calculator.ts:83` — the non-number result guard. It is unreachable while the
+  expression alphabet excludes letters, so rather than contrive an input, the
+  suite fuzzes 400 strings over the permitted alphabet and asserts that no input
+  can ever *return* a non-number. The branch is verified unreachable rather than
+  assumed to be, and it stays because widening the alphabet would make it live.
+- `httpApi.ts:332` — the already-connected socket path, reached only on a pooled
+  keep-alive connection.
+
+Tests that reached the other two would assert against mocks of Node internals,
+which tests the mock rather than the service.
+
+> **`npm audit` reports 0 vulnerabilities.** It previously reported 6 dev-tree
+> advisories, all from the test runner's own chain (`vitest` → `vite` →
+> `esbuild`, plus `@vitest/mocker`). Clearing them meant `vitest@5`, which
+> requires Node `^22.12 || ^24 || >=26` — so the runtime moved too. That was
+> overdue regardless: Node 20 reached end of life on 2026-04-30, and the images
+> were still on it. Both now build on `node:24-alpine`, the Active LTS line.
 
 Four layers, each catching what the one below cannot:
 
@@ -411,8 +458,11 @@ instance would leak one user's task and tool output into another's response.
 
 - **No replanning or self-correction.** A failed step ends the run.
 - **No parallel execution.** Independent steps still run sequentially.
-- **DNS rebinding window** in the SSRF guard, as described above. Use
-  `HTTP_TOOL_ALLOWED_HOSTS` for hostile input.
+- **The SSRF guard is a denylist by default.** Address pinning closes the
+  rebinding window, but the ranges it refuses are enumerated in code, and an
+  allowlist is strictly safer than any denylist. Set
+  `HTTP_TOOL_ALLOWED_HOSTS` to switch to one. An egress proxy would be stronger
+  still for a deployment that can run one.
 - **Three tools only** — search, calculator, HTTP. No file access, database
   queries or code execution, deliberately.
 - **`{{previous}}` chains one step back**, not an arbitrary earlier step, and
@@ -421,10 +471,16 @@ instance would leak one user's task and tool output into another's response.
   regression or a broken sandbox, not enough to characterise plan quality on
   open-ended work. There is no adversarial split, and no scoring of whether a
   search step's *answer* was correct — only that the right tool ran.
-- **Regex prompt-injection detection** catches common phrasings and will miss
-  obfuscated ones. Groq serves `meta-llama/llama-prompt-guard-2-86m`, a dedicated
-  classifier, which would be the natural upgrade.
+- **Prompt-injection detection stops 18 of 20 labelled attacks**, both layers
+  combined, at zero false positives on 12 benign inputs. The two that get through
+  are paraphrases with no trigger keyword that the classifier also scores below
+  0.01. Full per-family measurement and method in
+  [`shared/README.md`](../shared/README.md); reproduce with `npm run injection-eval`
+  in `shared/`.
 - **DuckDuckGo fallback is thin** — often a disambiguation stub. A search step
   can "succeed" having returned almost nothing.
-- **`/token` mints a token for any identity.** Set `DISABLE_TOKEN_ENDPOINT=true`
-  in any real deployment and issue tokens from your identity provider.
+- **`/token` mints a token for any identity**, including `role: "admin"`. It is
+  off by default under `NODE_ENV=production` for that reason, so this is a
+  limitation of the demo path rather than of a deployment: the local compose
+  stack opts back in with `ENABLE_DEMO_TOKEN_ENDPOINT=true`. A real deployment
+  leaves it unset and issues tokens from its identity provider.

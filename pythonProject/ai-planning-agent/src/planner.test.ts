@@ -252,3 +252,49 @@ describe("StubPlanner", () => {
     );
   });
 });
+
+describe("validatePlan rejects a steps array of non-objects", () => {
+  /**
+   * `{"steps": ["add the numbers"]}` is one of the most common shapes a model
+   * emits when it drifts from the schema: the right key, but plain strings where
+   * step objects belong. Reading `.toolName` off a string yields undefined, so
+   * without this check the failure surfaces much later as "unknown tool
+   * 'undefined'", which points at the executor instead of the planner.
+   */
+  const cases: { why: string; step: unknown }[] = [
+    { why: "a bare instruction string", step: "add the numbers" },
+    { why: "null", step: null },
+    { why: "a number", step: 1 },
+    { why: "a boolean", step: true },
+    { why: "a nested array", step: ["calculator", "2+2"] },
+  ];
+
+  for (const { why, step } of cases) {
+    it(`rejects ${why} with the offending position`, () => {
+      const thrown = (() => {
+        try {
+          validatePlan({ steps: [validStep, step] });
+          return null;
+        } catch (error) {
+          return error;
+        }
+      })();
+
+      expect(thrown).toBeInstanceOf(HttpError);
+      expect(thrown).toMatchObject({ status: 502, code: "invalid_plan" });
+      // The position matters: a plan can be long and only one step is wrong.
+      expect((thrown as Error).message).toMatch(/Step 1 is not an object/);
+    });
+  }
+
+  it("diagnoses an array step by shape, not as a missing tool name", () => {
+    // Arrays are objects to `typeof`, so without an explicit `Array.isArray`
+    // check this shape reaches the tool lookup and is reported as "unknown tool
+    // 'undefined'" — which sends the reader to the tool registry rather than to
+    // the plan the model produced.
+    expect(() => validatePlan({ steps: [[]] })).toThrow(/Step 0 is not an object/);
+    expect(() => validatePlan({ steps: [["calculator", "2+2"]] })).toThrow(
+      /Step 0 is not an object/,
+    );
+  });
+});

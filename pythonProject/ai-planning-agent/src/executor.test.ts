@@ -253,3 +253,78 @@ describe("execution outcomes", () => {
     expect(seen[0]).toEqual({ query: "substituted" });
   });
 });
+
+describe("resolveParams leaves non-string values alone", () => {
+  const context = { previousResult: 42, logs: [] as never[] };
+
+  it("preserves numbers, booleans and null while substituting strings", () => {
+    // A planner emits typed params — a retry count, a flag, an explicit null. If
+    // substitution walked them the way it walks strings they would come back as
+    // strings, and a tool expecting a number would receive "3".
+    const resolved = resolveParams(
+      {
+        expression: `${PREVIOUS_RESULT_TOKEN} * 2`,
+        attempts: 3,
+        verbose: false,
+        fallback: null,
+        ratio: 1.5,
+      },
+      context as never,
+    );
+
+    expect(resolved).toEqual({
+      expression: "42 * 2",
+      attempts: 3,
+      verbose: false,
+      fallback: null,
+      ratio: 1.5,
+    });
+    // Types survive, not just values.
+    expect(typeof resolved.attempts).toBe("number");
+    expect(typeof resolved.verbose).toBe("boolean");
+    expect(resolved.fallback).toBeNull();
+  });
+
+  it("walks into nested objects and arrays without flattening their types", () => {
+    const resolved = resolveParams(
+      {
+        body: { total: `${PREVIOUS_RESULT_TOKEN}`, count: 7, tags: ["a", 2, null] },
+        items: [`${PREVIOUS_RESULT_TOKEN}`, 5],
+      },
+      context as never,
+    );
+
+    expect(resolved).toEqual({
+      body: { total: "42", count: 7, tags: ["a", 2, null] },
+      items: ["42", 5],
+    });
+  });
+
+  it("renders a previous string result and a previous object without a result field", () => {
+    // The wrapper-unwrapping shortcut only applies when `result` is a scalar;
+    // anything else has to be serialised or the tool receives "[object Object]".
+    expect(
+      resolveParams({ q: PREVIOUS_RESULT_TOKEN }, { previousResult: "plain text" } as never),
+    ).toEqual({ q: "plain text" });
+
+    expect(
+      resolveParams({ q: PREVIOUS_RESULT_TOKEN }, { previousResult: { result: "7" } } as never),
+    ).toEqual({ q: "7" });
+
+    expect(
+      resolveParams({ q: PREVIOUS_RESULT_TOKEN }, { previousResult: { status: 200 } } as never),
+    ).toEqual({ q: '{"status":200}' });
+
+    // A `result` that is itself an object is not a scalar, so the whole wrapper
+    // is serialised rather than silently becoming "[object Object]".
+    expect(
+      resolveParams({ q: PREVIOUS_RESULT_TOKEN }, {
+        previousResult: { result: { nested: true } },
+      } as never),
+    ).toEqual({ q: '{"result":{"nested":true}}' });
+
+    expect(resolveParams({ q: PREVIOUS_RESULT_TOKEN }, { previousResult: null } as never)).toEqual({
+      q: "",
+    });
+  });
+});

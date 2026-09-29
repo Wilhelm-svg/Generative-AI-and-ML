@@ -159,10 +159,16 @@ async function route(
       deps.topK ?? DEFAULT_TOP_K,
     );
   } catch (error) {
+    // The driver's message names the host, port, database and sometimes the SQL.
+    // That belongs in the log, next to the correlation id, not in a response to
+    // an unauthenticated-for-this-purpose caller. The client gets the condition
+    // and its code, which is everything it can act on; an operator reading stderr
+    // gets the cause. `sendError` logs the id for every 5xx, so the two join up.
+    console.error(`[orchestrator] retrieval failed: ${(error as Error).message}`);
     throw new HttpError(
       503,
       "retrieval_unavailable",
-      `Document retrieval failed: ${(error as Error).message}`,
+      "Document retrieval is unavailable; the request was not answered from the corpus.",
     );
   }
 

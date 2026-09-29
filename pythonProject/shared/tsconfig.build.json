@@ -1,0 +1,12 @@
+{
+  "//": "Emits the library to dist/ so tooling that is not part of a service build can import it — currently scripts/injection-eval.mjs. Services still compile these sources themselves as part of their own build; this does not change that.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "./dist",
+    "declaration": true,
+    "sourceMap": true
+  },
+  "include": ["*.ts"],
+  "exclude": ["node_modules", "dist", "*.test.ts", "vitest.config.ts"]
+}

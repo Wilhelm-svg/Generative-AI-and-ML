@@ -14,13 +14,16 @@ vi.mock("../../shared/db.js", () => ({
     fn({ query: (...args: unknown[]) => dbQuery(...args) }),
 }));
 
+// `getStats` is settable so the degraded path can be driven: /telemetry and
+// /status both have to stay answerable when the aggregate query fails.
+const getStats = vi.fn((..._args: unknown[]) => Promise.resolve<unknown>({ total_requests: 7 }));
 vi.mock("../../shared/observability.js", () => ({
   withObservability: (
     _metrics: unknown,
     fn: (context: { setUsage: (usage: unknown) => void }) => Promise<unknown>,
   ) => fn({ setUsage: (usage: unknown) => setUsage(usage) }),
   logRequest: async () => undefined,
-  getStats: async () => ({ total_requests: 7 }),
+  getStats: (...args: unknown[]) => getStats(...args),
 }));
 
 const setUsage = vi.fn();
@@ -70,6 +73,9 @@ afterEach(() => {
   dbQuery.mockReset();
   setUsage.mockReset();
   dbQuery.mockResolvedValue({ rows: [] });
+  // Restored rather than merely cleared: most tests rely on the happy path.
+  getStats.mockReset();
+  getStats.mockResolvedValue({ total_requests: 7 });
 });
 
 const request = (
@@ -456,5 +462,185 @@ describe("POST /token", () => {
 
     const noUser = await post("/token", { role: "admin" });
     expect(noUser.status).toBe(400);
+  });
+
+  /**
+   * The issuer mints a token for any identity asked of it, including
+   * `role: "admin"`, so reaching it in production is a full auth bypass. It used
+   * to be on unless someone set DISABLE_TOKEN_ENDPOINT, which made the safe
+   * state the opt-in one.
+   */
+  describe("is disabled by default in production", () => {
+    const cases: { why: string; env: NodeJS.ProcessEnv; enabled: boolean }[] = [
+      { why: "on when NODE_ENV is unset", env: {}, enabled: true },
+      { why: "on in development", env: { NODE_ENV: "development" }, enabled: true },
+      { why: "on under test", env: { NODE_ENV: "test" }, enabled: true },
+      {
+        why: "off in production without an opt-in",
+        env: { NODE_ENV: "production" },
+        enabled: false,
+      },
+      {
+        why: "on in production when explicitly enabled, as the compose stack does",
+        env: { NODE_ENV: "production", ENABLE_DEMO_TOKEN_ENDPOINT: "true" },
+        enabled: true,
+      },
+      {
+        why: "off in development when explicitly disabled",
+        env: { NODE_ENV: "development", DISABLE_TOKEN_ENDPOINT: "true" },
+        enabled: false,
+      },
+      {
+        why: "off when both are set — the disable wins",
+        env: {
+          NODE_ENV: "production",
+          ENABLE_DEMO_TOKEN_ENDPOINT: "true",
+          DISABLE_TOKEN_ENDPOINT: "true",
+        },
+        enabled: false,
+      },
+      {
+        why: 'not enabled by a truthy-but-not-"true" value',
+        env: { NODE_ENV: "production", ENABLE_DEMO_TOKEN_ENDPOINT: "1" },
+        enabled: false,
+      },
+    ];
+
+    for (const { why, env, enabled } of cases) {
+      it(why, async () => {
+        const { isTokenEndpointEnabled } = await import("./server.js");
+        expect(isTokenEndpointEnabled(env)).toBe(enabled);
+      });
+    }
+
+    it("answers 404, not 403, when disabled", async () => {
+      // 403 would confirm the route exists. 404 says nothing.
+      const original = process.env.DISABLE_TOKEN_ENDPOINT;
+      process.env.DISABLE_TOKEN_ENDPOINT = "true";
+      try {
+        const response = await post("/token", { userId: "demo", role: "admin" });
+        expect(response.status).toBe(404);
+        expect(await response.json()).toMatchObject({ code: "not_found" });
+      } finally {
+        if (original === undefined) delete process.env.DISABLE_TOKEN_ENDPOINT;
+        else process.env.DISABLE_TOKEN_ENDPOINT = original;
+      }
+    });
+  });
+});
+
+describe("request parsing", () => {
+  it("rejects a body that parses but is not a JSON object", async () => {
+    // `[]` and `null` are valid JSON, so JSON.parse succeeds and every field read
+    // then yields undefined. Naming the expected shape is the actionable error.
+    for (const body of ["[]", "null", '"a string"', "42"]) {
+      const response = await request("POST", "/run", {
+        body,
+        token: tokenFor("user"),
+        headers: { "Content-Type": "application/json" },
+      });
+      expect(response.status, body).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "invalid_body" });
+    }
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+});
+
+describe("/telemetry", () => {
+  const row = {
+    request_id: "req-1",
+    user_id: "alice",
+    task: "add two numbers",
+    success: true,
+    latency_ms: 1200,
+    model_used: "openai/gpt-oss-120b",
+    created_at: new Date("2026-01-01T00:00:00.000Z"),
+    tokens_in: 100,
+    tokens_out: 50,
+    cost_usd: 0.0002,
+  };
+
+  it("clamps the limit and falls back to the default for a value that is not a count", async () => {
+    const limits: { query: string; expected: number }[] = [
+      { query: "", expected: 50 },
+      { query: "?limit=10", expected: 10 },
+      // Above the cap: an unbounded LIMIT is a way to pull the whole audit table.
+      { query: "?limit=100000", expected: 500 },
+      { query: "?limit=abc", expected: 50 },
+      { query: "?limit=-5", expected: 50 },
+      { query: "?limit=0", expected: 50 },
+      { query: "?limit=2.5", expected: 50 },
+    ];
+
+    for (const { query, expected } of limits) {
+      dbQuery.mockClear();
+      dbQuery.mockResolvedValue({ rows: [] });
+      const response = await request("GET", `/telemetry${query}`, { token: tokenFor("admin") });
+      expect(response.status, query).toBe(200);
+      const [, params] = dbQuery.mock.calls[0] as [string, [number]];
+      expect(params[0], query).toBe(expected);
+    }
+  });
+
+  it("maps NULL columns to zero rather than NaN", async () => {
+    // The LEFT JOIN onto request_logs produces NULLs whenever a run has no
+    // matching log row. NaN serialises to null, which would blank out exactly the
+    // cost figures this endpoint exists to report.
+    dbQuery.mockResolvedValue({
+      rows: [
+        row,
+        {
+          ...row,
+          request_id: null,
+          user_id: null,
+          success: false,
+          latency_ms: null,
+          model_used: null,
+          tokens_in: null,
+          tokens_out: null,
+          cost_usd: null,
+        },
+      ],
+    });
+
+    const response = await request("GET", "/telemetry", { token: tokenFor("admin") });
+    const body = (await response.json()) as {
+      runs: Record<string, unknown>[];
+    };
+
+    expect(body.runs[0]).toMatchObject({
+      requestId: "req-1",
+      userId: "alice",
+      latencyMs: 1200,
+      tokensIn: 100,
+      costUsd: 0.0002,
+      success: true,
+    });
+    expect(body.runs[1]).toMatchObject({
+      requestId: null,
+      userId: null,
+      latencyMs: 0,
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      modelId: null,
+      success: false,
+    });
+    for (const value of Object.values(body.runs[1])) {
+      expect(Number.isNaN(value)).toBe(false);
+    }
+  });
+
+  it("still returns the run list when the aggregate query fails", async () => {
+    // The summary is a convenience; losing it must not lose the audit trail.
+    getStats.mockRejectedValue(new Error("stats view is missing"));
+    dbQuery.mockResolvedValue({ rows: [row] });
+
+    const response = await request("GET", "/telemetry", { token: tokenFor("admin") });
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { observability: unknown; runs: unknown[] };
+    expect(body.observability).toBeNull();
+    expect(body.runs).toHaveLength(1);
   });
 });

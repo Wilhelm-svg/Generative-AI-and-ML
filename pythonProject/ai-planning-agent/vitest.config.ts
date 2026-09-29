@@ -26,14 +26,37 @@ export default defineConfig({
       /**
        * Set just under the measured numbers rather than at a round aspirational
        * figure. A threshold above what the suite achieves fails the build for
-       * everyone until someone lowers it; one far below never fires. Raise these
-       * as coverage improves.
+       * everyone until someone lowers it; one far below never fires.
+       *
+       * Measured on vitest 5 with 179 tests: 98.1 statements / 94.6 branches /
+       * 98.0 functions / 99.2 lines.
+       *
+       * Not comparable to the pre-vitest-5 figures (97.9 / 89.3 / 100 / 97.9).
+       * vitest 4 switched V8 coverage to AST-aware remapping, which counts
+       * branches and functions differently — notably it now sees function
+       * expressions the old mapping folded into their parent.
+       *
+       * What is left uncovered is deliberate, not a backlog:
+       *
+       * - `server.ts:152` — the `request.on("error")` handler. It exists so an
+       *   aborted upload rejects the read promise rather than leaving it pending
+       *   forever. Modern Node emits "aborted" rather than "error" for a client
+       *   disconnect, so reaching it means injecting a fault into the stream.
+       * - `calculator.ts:83` — the non-number result guard, unreachable while the
+       *   expression alphabet excludes letters. Rather than contrive an input,
+       *   tools.test.ts fuzzes the permitted alphabet and asserts no input can
+       *   ever return a non-number, so the branch is *verified* unreachable.
+       * - `httpApi.ts:332` — the already-connected socket path, which only occurs
+       *   on a pooled keep-alive connection.
+       *
+       * Tests that reach those would assert against mocks of Node internals,
+       * which tests the mock rather than the service.
        */
       thresholds: {
-        statements: 93,
-        branches: 89,
-        functions: 98,
-        lines: 93,
+        statements: 98,
+        branches: 94,
+        functions: 97,
+        lines: 99,
       },
     },
   },

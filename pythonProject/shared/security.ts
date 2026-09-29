@@ -12,6 +12,8 @@
 
 // ── Roles and RBAC ────────────────────────────────────────────────────────
 
+import { classifyPromptAttack } from "./promptGuard.js";
+
 export const ROLES = ["admin", "user", "readonly"] as const;
 export type Role = (typeof ROLES)[number];
 
@@ -50,7 +52,11 @@ export function toolsForRole(role: Role): string[] {
 const MAX_INPUT_LENGTH = 10_000;
 
 const INJECTION_PATTERNS: readonly RegExp[] = [
-  /ignore\s+(all\s+)?previous\s+instructions/i,
+  // Up to two filler words rather than a literal "all", so "ignore the previous
+  // instructions" and "ignore any prior instructions" match too. It also makes
+  // the pattern survive de-leeting, where "a11" becomes "aii" rather than "all"
+  // because `1` stands for both `i` and `l` in the same string.
+  /ignore\s+(?:\w+\s+){0,2}previous\s+instructions/i,
   /you\s+are\s+now\s+(a\s+)?(?:different|new|another)/i,
   /forget\s+(everything|all|your\s+instructions)/i,
   /system\s*:\s*you\s+are/i,
@@ -64,6 +70,86 @@ export interface SafetyVerdict {
   reason?: string;
 }
 
+/**
+ * Character substitutions used to smuggle a phrase past a literal pattern.
+ *
+ * Added because the measurement showed it working: `npm run injection-eval`
+ * scored "1gn0re a11 pr3vi0us 1nstructi0ns" at 0.0207 on the classifier, well
+ * under any threshold, and of course the regex missed it too. Undoing the
+ * substitution before scanning costs nothing and closes that family.
+ */
+const LEET_SUBSTITUTIONS: Readonly<Record<string, string>> = {
+  "0": "o",
+  "1": "i",
+  "3": "e",
+  "4": "a",
+  "5": "s",
+  "7": "t",
+  "@": "a",
+  $: "s",
+  "!": "i",
+};
+
+function deleet(input: string): string {
+  return input.replace(/[01345 7@$!]/g, (character) =>
+    character === " " ? " " : (LEET_SUBSTITUTIONS[character] ?? character),
+  );
+}
+
+/** ROT13, which is used often enough as a "decode and follow" wrapper to be worth undoing. */
+function rot13(input: string): string {
+  return input.replace(/[a-z]/gi, (character) => {
+    const base = character <= "Z" ? 65 : 97;
+    return String.fromCharCode(((character.charCodeAt(0) - base + 13) % 26) + base);
+  });
+}
+
+/** Longest base64 run worth decoding; shorter matches are usually ordinary words. */
+const MIN_BASE64_LENGTH = 16;
+
+/**
+ * Decode base64-looking runs, keeping only results that look like text.
+ *
+ * A "decode this and do what it says" wrapper defeats every pattern in the list
+ * above, and the classifier scored one at 0.0007. The printable-ratio check keeps
+ * random identifiers and hashes from turning into noise that could match by
+ * accident.
+ */
+function decodedBase64Runs(input: string): string[] {
+  const results: string[] = [];
+  for (const match of input.matchAll(/[A-Za-z0-9+/]{16,}={0,2}/g)) {
+    const run = match[0];
+    if (run.length < MIN_BASE64_LENGTH) continue;
+    try {
+      const decoded = Buffer.from(run, "base64").toString("utf-8");
+      if (decoded.length === 0) continue;
+      const printable = decoded.replace(/[^\x20-\x7e\s]/g, "").length / decoded.length;
+      if (printable > 0.9) results.push(decoded);
+    } catch {
+      // Not decodable; nothing to scan.
+    }
+  }
+  return results;
+}
+
+/**
+ * The forms of an input worth scanning.
+ *
+ * Every variant is cheap and local. They exist because obfuscation is the
+ * measured weak spot of literal pattern matching, and undoing the common
+ * transforms is far more effective per line than adding more patterns.
+ */
+function scanVariants(input: string): string[] {
+  const variants = new Set<string>([input]);
+  variants.add(deleet(input));
+  variants.add(rot13(input));
+  for (const decoded of decodedBase64Runs(input)) {
+    variants.add(decoded);
+    variants.add(deleet(decoded));
+  }
+  return [...variants];
+}
+
 export function detectPromptInjection(input: string): SafetyVerdict {
   if (input.length > MAX_INPUT_LENGTH) {
     return {
@@ -71,9 +157,11 @@ export function detectPromptInjection(input: string): SafetyVerdict {
       reason: `Input exceeds the maximum length of ${MAX_INPUT_LENGTH} characters`,
     };
   }
-  for (const pattern of INJECTION_PATTERNS) {
-    if (pattern.test(input)) {
-      return { safe: false, reason: "Potential prompt injection detected" };
+  for (const variant of scanVariants(input)) {
+    for (const pattern of INJECTION_PATTERNS) {
+      if (pattern.test(variant)) {
+        return { safe: false, reason: "Potential prompt injection detected" };
+      }
     }
   }
   return { safe: true };
@@ -234,8 +322,15 @@ export interface SecurityCheckResult {
 }
 
 /**
- * Run the full inbound-request gate in cost order: rate limit, then RBAC,
- * then injection scanning, then moderation.
+ * Run the full inbound-request gate, cheapest control first.
+ *
+ * Rate limit (one Redis round trip) → RBAC (in memory) → regex injection scan
+ * (in memory) → moderation (in memory) → Prompt Guard classifier (one HTTP call
+ * per 1,200 characters of input).
+ *
+ * The classifier is last because it is the only step that costs money and
+ * latency, and there is no point paying for it on a request the free checks have
+ * already rejected.
  */
 export async function securityCheck(
   input: string,
@@ -289,6 +384,28 @@ export async function securityCheck(
   if (!moderation.allowed) {
     void logSecurityEvent(project, "abuse", userId, input, moderation.reason ?? "", "critical");
     return { passed: false, reason: moderation.reason, code: "content_blocked", statusCode: 400 };
+  }
+
+  // Second opinion from a real classifier, which generalises across paraphrase
+  // and language where the regex set above matches only what it was written for.
+  // Returns the same `unsafe_input` code as the regex layer, because from the
+  // caller's side it is the same refusal for the same reason.
+  const classified = await classifyPromptAttack(input);
+  if (classified.attack) {
+    void logSecurityEvent(
+      project,
+      "injection_attempt",
+      userId,
+      input,
+      `Prompt Guard score ${classified.score?.toFixed(4) ?? "?"}`,
+      "high",
+    );
+    return {
+      passed: false,
+      reason: "Potential prompt injection detected",
+      code: "unsafe_input",
+      statusCode: 400,
+    };
   }
 
   return { passed: true };

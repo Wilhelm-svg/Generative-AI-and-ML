@@ -182,3 +182,62 @@ describe("groqChatWithUsage", () => {
     expect(circuitState("groq-planner")).toBe("closed");
   });
 });
+
+describe("transport-level failures", () => {
+  it("retries a fault that carries no status at all", async () => {
+    // DNS failures, connection resets and aborts reject `fetch` rather than
+    // returning a response, so they never reach the status check. Treating a
+    // statusless error as permanent would make every transient blip fatal.
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation(() => {
+      if (++call === 1) return Promise.reject(new TypeError("fetch failed"));
+      return Promise.resolve(jsonResponse(completion));
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await groqChatWithUsage("s", "u", "key", fast);
+
+    expect(result.content).toBe('{"steps":[]}');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("surfaces a persistent transport failure after exhausting the budget", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValue(new DOMException("The operation was aborted", "TimeoutError"));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(groqChatWithUsage("s", "u", "key", { ...fast, maxAttempts: 2 })).rejects.toThrow(
+      /aborted/i,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("still reports the status when the error body cannot be read", async () => {
+    // A connection dropping mid-body makes `response.text()` reject. Letting that
+    // propagate would replace a clear "Groq returned 500" with an unrelated
+    // stream error and lose the status the retry decision depends on.
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 500,
+      text: () => Promise.reject(new Error("terminated")),
+      json: () => Promise.reject(new Error("terminated")),
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(
+      groqChatWithUsage("s", "u", "key", { ...fast, maxAttempts: 1 }),
+    ).rejects.toMatchObject({ status: 500 });
+  });
+
+  it("applies the default retry budget when the caller supplies none", async () => {
+    // The defaults are the deployed behaviour; every other test overrides them to
+    // keep the backoff out of the runtime, so nothing else covers this path.
+    const fetchMock = stubFetch(() => jsonResponse(completion));
+
+    const result = await groqChatWithUsage("s", "u", "key");
+
+    expect(result.content).toBe('{"steps":[]}');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

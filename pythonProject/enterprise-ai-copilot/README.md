@@ -92,7 +92,7 @@ This mattered in practice — see [Evaluation](#evaluation).
 | Memory | PostgreSQL `user_memory_kv`, last 10 interactions per user, atomic updates |
 | Auth | HS256 JWT (no dependencies), RBAC per endpoint |
 | Email | Resend API |
-| Security | Prompt-injection detection, Redis sliding-window rate limit (fail-closed) |
+| Security | Two-layer prompt-injection detection (regex + deobfuscation, then Llama Prompt Guard 2 — 90% caught, 0 false positives, [measured](../shared/README.md)); Redis sliding-window rate limit (fail-closed) |
 | Evaluation | LLM-as-judge on `openai/gpt-oss-20b` (`EVAL_MODEL`) |
 | Observability | PostgreSQL `request_logs` — one row per request: latency, tokens, cost, request id |
 
@@ -221,6 +221,25 @@ Errors are always JSON with a stable machine-readable code and the correlation i
 Deleting a document the caller cannot see returns **404, not 403**, so the
 endpoint cannot be used to enumerate which document ids exist.
 
+Two deliberate choices about what error bodies say:
+
+**Dependency failures name the condition, not the cause.** A `retrieval_unavailable`
+body reads "Document retrieval is unavailable" and stops there. The Postgres
+driver's own message names the host, port, database and sometimes the failing SQL
+— useful to an operator and useful to an attacker. That detail goes to stderr
+alongside the correlation id instead, so the two join up in a log search without
+crossing the trust boundary. Every 5xx is logged with its `requestId` for exactly
+this reason.
+
+**Validation failures echo the value that was rejected.** Sending
+`{"chunkStrategy": {"mode": "fixed"}}` returns *"Field 'chunkStrategy' must be one
+of: fixed, sentence, paragraph — received `{"mode":"fixed"}`"*. A non-string value
+is passed through verbatim rather than having the default silently substituted,
+because a caller who is told only that a field is wrong cannot tell which of their
+values was the wrong one. Objects and arrays are serialised rather than allowed to
+collapse to `[object Object]`. The distinction from the rule above is intent: the
+caller already knows what they sent, so echoing it discloses nothing.
+
 ## Roles
 
 | Role | Permissions |
@@ -260,7 +279,9 @@ probe cannot hold a token.
 | `RESEND_API_KEY` | No | Enables the `send_email` tool |
 | `EMAIL_FROM` | No | Verified sender address |
 | `COPILOT_RECORD_FILE` | No | JSON fallback path for `write_db_record` when no database is reachable |
-| `DISABLE_TOKEN_ENDPOINT` | No | `true` to remove the demo token issuer |
+| `ENABLE_DEMO_TOKEN_ENDPOINT` | No | `true` re-enables `POST /token` under `NODE_ENV=production`, where it is **off by default**. The local compose stack sets it so the walkthrough, smoke script and evaluation harness work against a container |
+| `DISABLE_TOKEN_ENDPOINT` | No | `true` removes the demo token issuer in every environment. Wins over the variable above |
+| `NODE_ENV` | No | Both Dockerfiles set `production`, which disables the demo token issuer |
 | `MAX_BODY_BYTES` | No | Request body ceiling (default 2 MiB) |
 | `CORS_ORIGIN` | No | Default `*`; safe here because credentials travel in a header, never a cookie |
 | `PORT` | No | Default 4002 |
@@ -335,19 +356,19 @@ them is hallucinating and averaging would hide that. The script exits non-zero
 below its thresholds, so it works as a CI gate.
 
 Measured 2026-09-29 against the containerised service with `openai/gpt-oss-120b`
-and the **local lexical** embedder (6 documents, 26 chunks, 30 queries — 20
-answerable, 10 unanswerable):
+and the **local lexical** embedder (6 documents, 30 queries — 20 answerable, 10
+unanswerable):
 
 | Metric | Score |
 |---|---|
 | Recall@5 | 1.000 |
 | Precision@5 | 1.000 |
 | Correct refusal rate | 100.0% (10/10) |
-| Groundedness (LLM judge) | 0.716 |
-| Answer relevance (LLM judge) | 0.799 |
+| Groundedness (LLM judge) | 0.721 |
+| Answer relevance (LLM judge) | 0.802 |
 | Hallucination rate | 0.0% |
-| p95 latency | 1506 ms |
-| Cost for the full run | $0.003563 |
+| p95 latency | 1366 ms |
+| Cost for the full run | $0.003548 |
 
 **Note the groundedness figure.** An earlier version of this fixture had 3
 documents and 12 queries and scored 0.889. Tripling the corpus and the query set
@@ -401,7 +422,7 @@ dying halfway.
 ## Testing
 
 ```bash
-npm test              # 152 unit tests, no external dependencies
+npm test              # 228 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules
@@ -430,20 +451,39 @@ The third layer is not redundant. It was added after a container that passed the
 entire unit and integration suite crash-looped on startup because it could not
 resolve its database host — a failure invisible to any in-process test.
 
-Coverage is enforced in CI at 90% statements / 87% branches / 95% functions;
-the suite currently sits at 91.6 / 88.6 / 98.2. Thresholds are set just under the
-achieved numbers on purpose — one set far below never fires, and one set above
-fails the build until somebody lowers it. `src/index.ts` is excluded because it
-starts a server on import.
+Coverage is enforced in CI at 98% statements / 91% branches / 97% functions / 99%
+lines; the suite sits at **98.6 / 92.1 / 97.5 / 99.6**. Thresholds are set just
+under the achieved numbers on purpose — one set far below never fires, and one set
+above fails the build until somebody lowers it. `src/index.ts` is excluded because
+it starts a server on import.
 
-> **`npm audit` reports 8 dev-tree advisories; the shipped image reports 0.**
-> They trace to the test runner (`vitest` → `vite` → `esbuild`, `@vitest/mocker`)
-> and to `pdf-parse`'s transitive `glob`, and the vitest ones concern a dev server
-> this project never starts (`vitest --run`, no watch mode). `npm ci --omit=dev`,
-> which is what the Dockerfile's runtime stage does, installs 23 packages and
-> finds nothing. The advertised fix is `vitest@5`, a two-major jump across a
-> config API that changed twice; that is a deliberate follow-up rather than
-> something to land alongside unrelated work. Verify with `npm audit --omit=dev`.
+> Branches is gated at 91 against a measured 92.1, deliberately loose. Two
+> consecutive runs of an unchanged suite reported 92.51 and 92.10: V8's AST-aware
+> remapping attributes some branches differently depending on which worker loaded
+> a module first. A gate with 0.1 of headroom fails intermittently, and a build
+> that is intermittently red teaches everyone to ignore it.
+
+> These figures are **not comparable to the pre-vitest-5 ones** (94.3 / 90.2 /
+> 99.1). vitest 4 changed V8 coverage to AST-aware remapping, which counts
+> branches and functions differently — it now sees function expressions the old
+> mapping folded into their parent. The tests did not change; the accounting did,
+> and the thresholds were re-baselined against the new measurement.
+
+What is left uncovered is deliberate rather than a backlog. The remaining lines
+are `server.ts:167`, the `request.on("error")` handler that exists so an aborted
+upload rejects the read promise instead of leaving it pending forever — modern
+Node emits `aborted` rather than `error` for a client disconnect, so reaching it
+means injecting a fault into the stream itself; `server.ts:460`, ingest blocked by
+the rate limiter, which the limiter's own tests cover directly; and a handful of
+`??` fallbacks unreachable given their callers' validation. Tests that reach those
+would assert against mocks of Node internals, which tests the mock.
+
+> **`npm audit` reports 0 vulnerabilities.** It previously reported 8 dev-tree
+> advisories, all from the test runner's own chain (`vitest` → `vite` →
+> `esbuild`, plus `@vitest/mocker`). Clearing them meant `vitest@5`, which
+> requires Node `^22.12 || ^24 || >=26` — so the runtime moved too. That was
+> overdue regardless: Node 20 reached end of life on 2026-04-30, and the images
+> were still on it. Both now build on `node:24-alpine`, the Active LTS line.
 
 The unit suite is dependency-free so it runs on a clean checkout. `fast-check`
 property tests cover the parts where example-based tests are weakest: cosine
@@ -518,6 +558,8 @@ action the user cannot fix.
   retrieval toward it.
 - **The evaluation fixture is small.** Twelve queries establish a baseline and
   catch regressions; they do not support claims about general accuracy.
-- **`/token` mints a token for any identity.** It exists so the walkthrough above
-  works out of the box. A real deployment issues tokens from its identity
-  provider and sets `DISABLE_TOKEN_ENDPOINT=true`.
+- **`/token` mints a token for any identity**, including `role: "admin"`. It
+  exists so the walkthrough above works out of the box, and it is off by default
+  under `NODE_ENV=production` for that reason — the local compose stack opts back
+  in with `ENABLE_DEMO_TOKEN_ENDPOINT=true`. A real deployment leaves it unset
+  and issues tokens from its identity provider.

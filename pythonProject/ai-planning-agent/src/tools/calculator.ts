@@ -71,6 +71,14 @@ export const calculatorTool: Tool = {
       throw new Error(`Failed to evaluate: ${expression}`);
     }
 
+    // Unreachable as the alphabet stands: with no letters permitted there is no
+    // literal or identifier in `SAFE_EXPRESSION` that yields a string, object or
+    // bigint, so anything that evaluates at all evaluates to a number. It is kept
+    // because that is a property of the regex, not of this function, and widening
+    // the alphabet would silently make it reachable. The property is asserted in
+    // tools.test.ts ("calculator result-type invariant"), which fuzzes the
+    // permitted alphabet and fails if any input ever returns a non-number — so
+    // this branch is verified to be unreachable rather than assumed to be.
     if (typeof result !== "number") {
       throw new Error(`Expression did not evaluate to a number: ${expression}`);
     }

@@ -93,7 +93,11 @@ export function validatePlan(candidate: unknown): Step[] {
   }
 
   return steps.map((raw, position) => {
-    if (raw === null || typeof raw !== "object") {
+    // `Array.isArray` is checked separately because `typeof [] === "object"`.
+    // Without it, `steps: [["calculator", "2+2"]]` — a shape models do emit —
+    // reaches the tool lookup and is reported as "unknown tool 'undefined'",
+    // which points the reader at the tool registry instead of the plan shape.
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
       throw new HttpError(502, "invalid_plan", `Step ${position} is not an object`);
     }
     const step = raw as Partial<Step>;

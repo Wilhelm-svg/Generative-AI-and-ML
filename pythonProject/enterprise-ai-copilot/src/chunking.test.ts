@@ -191,3 +191,41 @@ describe("sentence strategy", () => {
     expect(unique.size).toBe(chunks.length);
   });
 });
+
+describe("sentence chunking around an oversized sentence", () => {
+  /**
+   * An oversized sentence arriving while the overlap buffer still holds carried
+   * sentences is the one ordering the greedy packer has to handle explicitly.
+   *
+   * Without flushing the carry first, those carried sentences stay in the buffer
+   * and get emitted *after* the long sentence's chunks — so the index would hold
+   * the document's content out of order, and a citation would point at text that
+   * reads as though it came later than it did.
+   */
+  const chunkSize = 60;
+  const overlap = 25;
+  const short = "Alpha beta gamma delta.";
+  const carried = "Short one.";
+  const long = `${"Long ".repeat(30)}sentence.`;
+  const text = `${short} ${carried} ${long}`;
+
+  it("keeps chunks in document order", () => {
+    const chunks = chunkText(text, { strategy: "sentence", chunkSize, overlap });
+
+    const firstShort = chunks.findIndex((chunk) => chunk.includes("Alpha beta"));
+    const firstLong = chunks.findIndex((chunk) => chunk.includes("Long"));
+    expect(firstShort).toBeGreaterThanOrEqual(0);
+    expect(firstLong).toBeGreaterThan(firstShort);
+    // The carried sentence must not surface only after the long sentence.
+    expect(chunks.findIndex((chunk) => chunk.includes(carried))).toBeLessThan(firstLong);
+  });
+
+  it("respects the window and loses no words", () => {
+    const chunks = chunkText(text, { strategy: "sentence", chunkSize, overlap });
+
+    for (const chunk of chunks) expect(chunk.length).toBeLessThanOrEqual(chunkSize);
+
+    const emitted = new Set(words(chunks.join(" ")));
+    for (const word of words(text)) expect(emitted.has(word)).toBe(true);
+  });
+});

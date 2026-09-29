@@ -51,6 +51,19 @@ services:
       - EMBEDDINGS_BASE_URL=${EMBEDDINGS_BASE_URL:-}
       - EMBEDDINGS_MODEL=${EMBEDDINGS_MODEL:-}
       - EMBEDDINGS_API_KEY=${EMBEDDINGS_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-}
+      - EVAL_MODEL=${EVAL_MODEL:-}
+      # Second injection layer (Llama Prompt Guard 2). On by default because
+      # GROQ_API_KEY is set; these override the defaults.
+      - PROMPT_GUARD_ENABLED=${PROMPT_GUARD_ENABLED:-}
+      - PROMPT_GUARD_THRESHOLD=${PROMPT_GUARD_THRESHOLD:-}
+      # The image sets NODE_ENV=production, which disables the demo token issuer
+      # because it mints a token for any identity you ask for. This compose file
+      # describes a local demo stack, and the documented curl walkthrough, the
+      # smoke script and the evaluation harness all need to mint tokens — so it
+      # is re-enabled here, explicitly, rather than being on by default in the
+      # image. Do not carry this line into a real deployment.
+      - ENABLE_DEMO_TOKEN_ENDPOINT=true
       - PORT=4002
     depends_on:
       postgres:
@@ -80,6 +93,12 @@ services:
       # Optional egress allowlist for the http-api tool. Empty means "deny
       # private ranges only"; set it to enforce an explicit policy.
       - HTTP_TOOL_ALLOWED_HOSTS=${HTTP_TOOL_ALLOWED_HOSTS:-}
+      # Second injection layer (Llama Prompt Guard 2); see the copilot's block.
+      - PROMPT_GUARD_ENABLED=${PROMPT_GUARD_ENABLED:-}
+      - PROMPT_GUARD_THRESHOLD=${PROMPT_GUARD_THRESHOLD:-}
+      # See the note on the copilot: the image disables the demo token issuer
+      # under NODE_ENV=production, and this local demo stack opts back in.
+      - ENABLE_DEMO_TOKEN_ENDPOINT=true
       - PORT=4003
     depends_on:
       postgres:

@@ -2,7 +2,10 @@
 # service compiles against the sibling shared/ library:
 #   docker build -f enterprise-ai-copilot/Dockerfile .
 
-FROM node:20-alpine AS builder
+# Node 24 "Krypton" — the Active LTS line, supported until 2028-04-30. Node 20
+# reached end of life on 2026-04-30, so the images were running on an unsupported
+# runtime; it is also below the floor vitest 5 requires.
+FROM node:24-alpine AS builder
 WORKDIR /workspace
 
 # Install dependencies first so that source edits do not invalidate the layer.
@@ -20,7 +23,7 @@ WORKDIR /workspace/enterprise-ai-copilot
 RUN npm run build
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
-FROM node:20-alpine
+FROM node:24-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 

@@ -33,6 +33,10 @@ vi.mock("../../shared/db.js", () => ({
   transaction: (fn: (c: typeof client) => Promise<unknown>) => fn(client),
 }));
 
+/** Stand-in for the PDF parser; see the "PDF extraction" block for why. */
+const pdfParse = vi.fn();
+vi.mock("pdf-parse", () => ({ default: (...args: unknown[]) => pdfParse(...args) }));
+
 const { countChunks, deleteDocument, hybridRetrieve, ingestDocument } =
   await import("./vectordb.js");
 const { createEmbedder } = await import("./embeddings.js");
@@ -379,5 +383,100 @@ describe("countChunks", () => {
     const counts = await countChunks();
     expect(counts).toEqual({ documents: 2, chunks: 9 });
     expect(typeof counts.chunks).toBe("number");
+  });
+});
+
+/**
+ * PDF extraction.
+ *
+ * The magic-byte guard was already tested, but the parser call behind it had
+ * never run, so "PDF support" rested on a dynamic import no test had executed.
+ *
+ * `pdf-parse` is stubbed at the module boundary rather than fed a synthetic PDF.
+ * It bundles pdf.js 1.10.100 (2018), whose cross-reference reader rejects a
+ * hand-built file even with a byte-correct xref table and falls through to its
+ * recovery scan, which also rejects it. Authoring a fixture that satisfies an
+ * eight-year-old vendored parser would test that parser, not this service. What
+ * belongs to this service is the four decisions around the call, and those are
+ * what is asserted here: check the signature first, hand over the bytes, index
+ * the returned text rather than the raw buffer, and translate a parser throw into
+ * 422 instead of a 500. A real PDF is exercised end to end by the smoke script.
+ */
+describe("PDF extraction", () => {
+  const validHeader = (body: Buffer): Buffer =>
+    Buffer.concat([Buffer.from("%PDF-1.7\n", "latin1"), body]);
+
+  beforeEach(() => {
+    pdfParse.mockReset();
+  });
+
+  it("indexes the extracted text, not the raw bytes", async () => {
+    responses = [[{ id: "88888888-8888-4888-8888-888888888888" }], []];
+    pdfParse.mockResolvedValue({ text: "Reports are due by the fifth." });
+
+    const bytes = validHeader(Buffer.from([0x0a, 0xde, 0xad, 0xbe, 0xef]));
+    const result = await ingestDocument(
+      { fileBuffer: bytes, fileName: "policy.pdf", permissions },
+      embedder,
+    );
+
+    expect(result.chunksCreated).toBe(1);
+    expect(result.documentName).toBe("policy.pdf");
+
+    // The parser receives the bytes as sent, not a re-encoded copy.
+    const [parsedBuffer] = pdfParse.mock.calls[0] as [Buffer];
+    expect(parsedBuffer.equals(bytes)).toBe(true);
+
+    const [insertDocument] = queries;
+    expect(insertDocument.sql).toMatch(/INSERT INTO documents/);
+    expect(insertDocument.values[1]).toBe("Reports are due by the fifth.");
+    expect(String(insertDocument.values[1])).not.toContain("%PDF-");
+  });
+
+  it("reports a parser failure as unparsable rather than as a server fault", async () => {
+    // Correct signature, corrupt body: a genuinely broken upload. A 500 here
+    // would blame the service for the caller's file.
+    pdfParse.mockRejectedValue(new Error("Invalid XRef stream header"));
+    const bytes = validHeader(Buffer.from([0xff, 0xfe, 0x00]));
+
+    await expect(
+      ingestDocument({ fileBuffer: bytes, fileName: "corrupt.pdf", permissions }, embedder),
+    ).rejects.toMatchObject({ status: 422, code: "unparsable_document" });
+
+    // The message has to name the file and the underlying reason, because the
+    // uploader is the only person who can fix the document.
+    await expect(
+      ingestDocument({ fileBuffer: bytes, fileName: "corrupt.pdf", permissions }, embedder),
+    ).rejects.toThrow(/corrupt\.pdf.*Invalid XRef stream header/s);
+
+    expect(queries).toHaveLength(0);
+  });
+
+  it("never reaches the parser when the signature is wrong", async () => {
+    // The guard exists so that a PDF mangled by the JSON `text` field produces an
+    // actionable message instead of an unintelligible parser error.
+    await expect(
+      ingestDocument(
+        { fileBuffer: Buffer.from("%PDX-1.7 nope"), fileName: "report.pdf", permissions },
+        embedder,
+      ),
+    ).rejects.toMatchObject({ status: 422, code: "unparsable_document" });
+
+    expect(pdfParse).not.toHaveBeenCalled();
+  });
+
+  it("rejects a PDF that parses to no text at all", async () => {
+    // A scanned page with no text layer parses fine and yields nothing. Indexing
+    // it would add a document that can never be retrieved.
+    pdfParse.mockResolvedValue({ text: "   \n\n  " });
+
+    await expect(
+      ingestDocument(
+        { fileBuffer: validHeader(Buffer.from([0x0a])), fileName: "scan.pdf", permissions },
+        embedder,
+      ),
+    ).rejects.toMatchObject({ status: 422, code: "empty_document" });
+
+    expect(queries).toHaveLength(0);
   });
 });

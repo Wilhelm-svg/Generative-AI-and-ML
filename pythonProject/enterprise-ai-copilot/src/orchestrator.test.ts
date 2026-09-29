@@ -175,13 +175,32 @@ describe("handleChat", () => {
   it("surfaces a retrieval outage as 503 rather than as an empty corpus", async () => {
     // Reporting "nothing found" during a database outage is the most misleading
     // thing this service could do: it looks like a correct, empty answer.
-    hybridRetrieve.mockRejectedValue(new Error("connection terminated"));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    hybridRetrieve.mockRejectedValue(
+      new Error('connection terminated: host=db.internal port=5432 db="ai_platform"'),
+    );
 
-    await expect(handleChat({ message: "anything" }, deps(), token)).rejects.toThrow(HttpError);
-    await expect(handleChat({ message: "anything" }, deps(), token)).rejects.toMatchObject({
-      status: 503,
-      code: "retrieval_unavailable",
-    });
+    try {
+      await expect(handleChat({ message: "anything" }, deps(), token)).rejects.toThrow(HttpError);
+      await expect(handleChat({ message: "anything" }, deps(), token)).rejects.toMatchObject({
+        status: 503,
+        code: "retrieval_unavailable",
+      });
+
+      // The driver's message names the host, port and database name. That is
+      // useful to an operator and useful to an attacker, so it goes to stderr
+      // and the client gets the condition and its code instead.
+      const thrown: unknown = await handleChat({ message: "anything" }, deps(), token).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect((thrown as Error).message).not.toMatch(/db\.internal|5432|ai_platform/);
+      expect(consoleError.mock.calls.map((call) => String(call[0])).join("\n")).toContain(
+        "db.internal",
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("executes a tool instead of retrieving when the message is an action", async () => {

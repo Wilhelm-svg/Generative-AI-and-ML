@@ -19,6 +19,11 @@ export const COST_PER_1M_TOKENS: Readonly<Record<string, { input: number; output
   "openai/gpt-oss-120b": { input: 0.15, output: 0.75 },
   "openai/gpt-oss-20b": { input: 0.1, output: 0.5 },
   "qwen/qwen3.8-27b": { input: 0.29, output: 0.59 },
+  // Injection classifier. Priced despite being almost free to run — an unpriced
+  // model records 0 spend, which is indistinguishable from not being called, and
+  // "is the security layer actually running?" is a question the ledger should be
+  // able to answer. It emits no completion tokens, so only the input rate bites.
+  "meta-llama/llama-prompt-guard-2-86m": { input: 0.04, output: 0.04 },
 };
 
 /**

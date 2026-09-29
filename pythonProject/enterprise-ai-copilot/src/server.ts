@@ -26,7 +26,12 @@ import { randomUUID } from "node:crypto";
 import { authenticate, generateToken, type TokenPayload } from "./auth.js";
 import { handleChat, type OrchestratorDeps } from "./orchestrator.js";
 import { countChunks, deleteDocument, ingestDocument } from "./vectordb.js";
-import { isChunkStrategy, DEFAULT_CHUNK_SIZE, DEFAULT_OVERLAP } from "./chunking.js";
+import {
+  CHUNK_STRATEGIES,
+  isChunkStrategy,
+  DEFAULT_CHUNK_SIZE,
+  DEFAULT_OVERLAP,
+} from "./chunking.js";
 import { HttpError, toErrorResponse } from "./errors.js";
 import { hasPermission, ROLES, securityCheck, type Role } from "../../shared/security.js";
 import { withObservability, getStats } from "../../shared/observability.js";
@@ -257,19 +262,43 @@ function sanitizeFileName(value: string | undefined, fallback: string): string {
 // ── Handlers ──────────────────────────────────────────────────────────────
 
 /**
+ * Whether the demo token issuer is reachable.
+ *
+ * The issuer mints a signed token for **any** identity presented to it, so
+ * reaching it in a real deployment is a complete authentication bypass: ask for
+ * `{"userId":"anyone","role":"admin"}` and you are an admin.
+ *
+ * It is therefore off by default under `NODE_ENV=production`, which is what the
+ * Dockerfile sets. Previously it was on unless someone had read a README line and
+ * set `DISABLE_TOKEN_ENDPOINT` — that makes the safe state the one you have to
+ * opt into, which is the wrong way round for an auth bypass.
+ *
+ * Precedence, most specific first:
+ *   DISABLE_TOKEN_ENDPOINT=true      always off, including in development
+ *   ENABLE_DEMO_TOKEN_ENDPOINT=true  on even in production (the compose stack
+ *                                    sets this so the documented walkthrough,
+ *                                    the smoke script and the evaluation
+ *                                    harness keep working against a container)
+ *   otherwise                        on everywhere except production
+ */
+export function isTokenEndpointEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.DISABLE_TOKEN_ENDPOINT === "true") return false;
+  if (env.ENABLE_DEMO_TOKEN_ENDPOINT === "true") return true;
+  return env.NODE_ENV !== "production";
+}
+
+/**
  * Demo token issuer.
  *
- * This mints a signed token for any requested identity and therefore must not
- * be reachable in a real deployment — a genuine system issues tokens from its
- * identity provider. It exists so the documented curl walkthrough works out of
- * the box; set DISABLE_TOKEN_ENDPOINT=true to remove it.
+ * A genuine system issues tokens from its identity provider. This exists so the
+ * documented curl walkthrough works out of the box.
  */
 async function handleToken(
   request: IncomingMessage,
   response: ServerResponse,
   context: RequestContext,
 ): Promise<void> {
-  if (process.env.DISABLE_TOKEN_ENDPOINT === "true") {
+  if (!isTokenEndpointEnabled()) {
     throw new HttpError(404, "not_found", "The demo token endpoint is disabled");
   }
 
@@ -441,10 +470,15 @@ async function handleIngest(
   );
 
   if (!isChunkStrategy(chunkStrategy)) {
+    // Echo what arrived. `readDocument` deliberately passes a non-string value
+    // through verbatim (rather than substituting the default) so that this
+    // message can name it — otherwise the caller is told the field is wrong but
+    // not which of their values was the wrong one.
     throw new HttpError(
       400,
       "invalid_field",
-      "Field 'chunkStrategy' must be one of: fixed, sentence, paragraph",
+      `Field 'chunkStrategy' must be one of: ${CHUNK_STRATEGIES.join(", ")} ` +
+        `— received '${chunkStrategy}'`,
     );
   }
 

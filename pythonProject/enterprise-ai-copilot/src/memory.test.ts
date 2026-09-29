@@ -25,7 +25,7 @@ vi.mock("../../shared/db.js", () => ({
 // type is imported separately because a destructured binding is not a type.
 import type { MemoryStore as MemoryStoreType } from "./memory.js";
 
-const { InMemoryKVStore, MAX_INTERACTIONS, MemoryStore, PostgresKVStore } =
+const { createKVStore, InMemoryKVStore, MAX_INTERACTIONS, MemoryStore, PostgresKVStore } =
   await import("./memory.js");
 
 beforeEach(() => {
@@ -210,5 +210,57 @@ describe("PostgresKVStore", () => {
     });
 
     expect(queries[2].values).toEqual(["bob", "profile", "created"]);
+  });
+});
+
+describe("createKVStore backend selection", () => {
+  it("uses Postgres when a database is configured", () => {
+    expect(
+      createKVStore({ DATABASE_URL: "postgresql://ai:secret@localhost:5432/ai_platform" }),
+    ).toBeInstanceOf(PostgresKVStore);
+  });
+
+  it("falls back to the in-process store and warns that memory is not durable", () => {
+    // Silently using a volatile store is the problem: memory appears to work in
+    // development and then evaporates on every deploy, which looks like a bug in
+    // the memory logic rather than a missing environment variable.
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(createKVStore({})).toBeInstanceOf(InMemoryKVStore);
+      expect(consoleWarn).toHaveBeenCalledTimes(1);
+      expect(consoleWarn.mock.calls[0][0]).toMatch(/lost on restart/);
+    } finally {
+      consoleWarn.mockRestore();
+    }
+  });
+
+  it("treats an empty DATABASE_URL as unset", () => {
+    // docker compose passes through "" for a variable missing from .env; an empty
+    // connection string would otherwise send every query to a pool that cannot
+    // connect, turning a config gap into a runtime outage.
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(createKVStore({ DATABASE_URL: "" })).toBeInstanceOf(InMemoryKVStore);
+    } finally {
+      consoleWarn.mockRestore();
+    }
+  });
+
+  it("reads process.env when no environment is passed", () => {
+    // The production call site passes no argument, so the default parameter is
+    // the path that actually runs in the container.
+    const original = process.env.DATABASE_URL;
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      process.env.DATABASE_URL = "postgresql://ai:secret@localhost:5432/ai_platform";
+      expect(createKVStore()).toBeInstanceOf(PostgresKVStore);
+
+      delete process.env.DATABASE_URL;
+      expect(createKVStore()).toBeInstanceOf(InMemoryKVStore);
+    } finally {
+      consoleWarn.mockRestore();
+      if (original === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = original;
+    }
   });
 });
