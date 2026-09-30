@@ -42,9 +42,9 @@ than skipping. A suite that skips silently reports green and proves nothing.
 docker compose up -d postgres redis enterprise-ai-copilot ai-planning-agent \
   ai-automation-system
 
-cd tests
+# pythonProject/ is an npm workspace root, so one install covers everything.
 npm ci
-npm test
+npm test --workspace=tests
 ```
 
 Override the targets with `COPILOT_URL`, `AGENT_URL` and `AUTOMATION_URL` if you

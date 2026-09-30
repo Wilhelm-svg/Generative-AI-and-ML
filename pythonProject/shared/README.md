@@ -16,9 +16,13 @@ implementations where only one gets the next fix.
 | `db.ts` | PostgreSQL pool |
 
 ```bash
+# From pythonProject/ — the npm workspace root. One lockfile covers this library
+# and every service that depends on it.
 npm ci
-npm run lint && npm run format:check && npm run typecheck
-npm test              # 32 unit tests, no database or network
+npm run lint --workspace=shared
+npm run format:check --workspace=shared
+npm run typecheck --workspace=shared
+npm test --workspace=shared    # 38 unit tests, no database or network
 npm run build         # emits dist/, needed by the eval harness
 npm run injection-eval   # measures the injection layers; needs GROQ_API_KEY
 ```
@@ -117,9 +121,9 @@ answer.
 ### Reproducing
 
 ```bash
-cd pythonProject/shared
+cd pythonProject
 npm ci
-GROQ_API_KEY=gsk_... npm run injection-eval
+GROQ_API_KEY=gsk_... npm run injection-eval --workspace=shared
 ```
 
 Exits non-zero below 70% recall or above 0% false positives. The recall gate sits

@@ -37,16 +37,17 @@ jobs:
           # Node 24 "Krypton", the Active LTS line. Node 20 reached end of life
           # on 2026-04-30, and vitest 5 requires ^22.12 || ^24 || >=26.
           node-version: "24"
+          cache: npm
+          cache-dependency-path: pythonProject/package-lock.json
+      # One install at the workspace root covers every package. There used to be a
+      # separate `npm ci` per directory against a separate lockfile, which is how
+      # four vulnerability advisories and two different major versions of vitest
+      # coexisted without any single audit ever seeing them.
       - run: npm ci --ignore-scripts
-        working-directory: pythonProject/shared
-      - run: npm run lint
-        working-directory: pythonProject/shared
-      - run: npm run format:check
-        working-directory: pythonProject/shared
-      - run: npm run typecheck
-        working-directory: pythonProject/shared
-      - run: npm test
-        working-directory: pythonProject/shared
+      - run: npm run lint --workspace=shared
+      - run: npm run format:check --workspace=shared
+      - run: npm run typecheck --workspace=shared
+      - run: npm test --workspace=shared
 
   # ── Reviewed services ────────────────────────────────────────────────────
   # The copilot and the planning agent are held to the full gate: lint, format,
@@ -75,46 +76,36 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: |
-            pythonProject/shared/package-lock.json
-            pythonProject/${{ matrix.project }}/package-lock.json
+          cache-dependency-path: pythonProject/package-lock.json
 
-      # Services compile against the sibling shared/ library, so its
-      # dependencies must be resolvable from shared/ itself.
-      - name: Install shared library dependencies
-        run: npm ci --ignore-scripts
-        working-directory: pythonProject/shared
-
-      - name: Install dependencies
+      # One install at the workspace root. Services compile against the sibling
+      # shared/ library and this resolves its dependencies too, which is what the
+      # separate `npm ci` in shared/ used to be for.
+      - name: Install workspace dependencies
         run: npm ci
-        working-directory: pythonProject/${{ matrix.project }}
 
       - name: Lint
-        run: npm run lint
-        working-directory: pythonProject/${{ matrix.project }}
+        run: npm run lint --workspace=${{ matrix.project }}
 
       - name: Format check
-        run: npm run format:check
-        working-directory: pythonProject/${{ matrix.project }}
+        run: npm run format:check --workspace=${{ matrix.project }}
 
       - name: Type check (source and tests)
-        run: npm run typecheck
-        working-directory: pythonProject/${{ matrix.project }}
+        run: npm run typecheck --workspace=${{ matrix.project }}
 
       - name: Build
-        run: npm run build
-        working-directory: pythonProject/${{ matrix.project }}
+        run: npm run build --workspace=${{ matrix.project }}
 
       # Enforces the coverage thresholds. A threshold that is never checked in CI
       # is a comment, not a gate. `coverage` runs the full suite, so there is no
       # separate `npm test` step — it would run the same tests twice.
       - name: Test and coverage thresholds
-        run: npm run coverage
-        working-directory: pythonProject/${{ matrix.project }}
+        run: npm run coverage --workspace=${{ matrix.project }}
 
+      # Run at the workspace root, because that is where the single lockfile is and
+      # therefore the only place an audit sees the whole resolved graph.
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
-        working-directory: pythonProject/${{ matrix.project }}
 
   # ── Remaining services ───────────────────────────────────────────────────
   # These have not yet been through the review the two services above received,
@@ -134,15 +125,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Install shared library dependencies
-        run: npm ci --ignore-scripts
-        working-directory: pythonProject/shared
-      - name: Install dependencies
+          cache: npm
+          cache-dependency-path: pythonProject/package-lock.json
+      - name: Install workspace dependencies
         run: npm ci
-        working-directory: pythonProject/${{ matrix.project }}
       - name: Test
-        run: npm test
-        working-directory: pythonProject/${{ matrix.project }}
+        run: npm test --workspace=${{ matrix.project }}
 
   # ── Integration tests against real Postgres + pgvector ───────────────────
   # These catch the one class of bug unit tests cannot: SQL that does not match
@@ -177,6 +165,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: pythonProject/package-lock.json
 
       # `defaults.run.working-directory` above puts every `run` step in
       # pythonProject/, so this path is relative to that — not to the repository
@@ -187,48 +177,31 @@ jobs:
       - name: Apply schema
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f infra/postgres/init.sql
 
-      - run: npm ci --ignore-scripts
-        working-directory: pythonProject/shared
+      # One install at the workspace root replaces the four that used to be here.
+      - name: Install workspace dependencies
+        run: npm ci
 
-      - run: npm ci
-        working-directory: pythonProject/enterprise-ai-copilot
-
-      - name: Build enterprise-ai-copilot
-        run: npm run build
-        working-directory: pythonProject/enterprise-ai-copilot
+      - name: Build the three reviewed services
+        run: |
+          npm run build --workspace=enterprise-ai-copilot
+          npm run build --workspace=ai-planning-agent
+          npm run build --workspace=ai-automation-system
 
       - name: Integration tests (enterprise-ai-copilot)
-        run: npm run test:integration
-        working-directory: pythonProject/enterprise-ai-copilot
-
-      - run: npm ci
-        working-directory: pythonProject/ai-planning-agent
-
-      - name: Build ai-planning-agent
-        run: npm run build
-        working-directory: pythonProject/ai-planning-agent
+        run: npm run test:integration --workspace=enterprise-ai-copilot
 
       # Catches the class of bug that left this service inserting into columns
       # that did not exist: every unit test mocked the database and passed.
       - name: Integration tests (ai-planning-agent)
-        run: npm run test:integration
-        working-directory: pythonProject/ai-planning-agent
+        run: npm run test:integration --workspace=ai-planning-agent
         env:
           JWT_SECRET: ci-integration-secret
-
-      - run: npm ci
-        working-directory: pythonProject/ai-automation-system
-
-      - name: Build ai-automation-system
-        run: npm run build
-        working-directory: pythonProject/ai-automation-system
 
       # Catches the class of bug that left every one of this service's statements
       # written against columns that do not exist. The 77-test unit suite passed
       # throughout, because it mocked the pool.
       - name: Integration tests (ai-automation-system)
-        run: npm run test:integration
-        working-directory: pythonProject/ai-automation-system
+        run: npm run test:integration --workspace=ai-automation-system
         env:
           JWT_SECRET: ci-integration-secret
 
@@ -364,22 +337,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: pythonProject/package-lock.json
       - name: Apply schema
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f infra/postgres/init.sql
 
-      - run: npm ci --ignore-scripts
-        working-directory: pythonProject/shared
+      # One install at the workspace root covers the shared library, all three
+      # services and the contract-test package at the end of this job.
+      - name: Install workspace dependencies
+        run: npm ci
 
       # Measures the two injection layers against the labelled set and enforces
       # its own recall and false-positive gates.
       - name: Injection detection
-        run: npm run injection-eval
-        working-directory: pythonProject/shared
+        run: npm run injection-eval --workspace=shared
 
-      - run: npm ci
-        working-directory: pythonProject/enterprise-ai-copilot
-      - run: npm run build
-        working-directory: pythonProject/enterprise-ai-copilot
+      - run: npm run build --workspace=enterprise-ai-copilot
       - name: Start the copilot
         run: |
           node dist/enterprise-ai-copilot/src/index.js &
@@ -388,15 +361,11 @@ jobs:
         env:
           PORT: "4002"
       - name: RAG evaluation
-        run: npm run evaluate
-        working-directory: pythonProject/enterprise-ai-copilot
+        run: npm run evaluate --workspace=enterprise-ai-copilot
         env:
           BASE_URL: http://localhost:4002
 
-      - run: npm ci
-        working-directory: pythonProject/ai-planning-agent
-      - run: npm run build
-        working-directory: pythonProject/ai-planning-agent
+      - run: npm run build --workspace=ai-planning-agent
       - name: Start the planning agent
         run: |
           node dist/ai-planning-agent/src/index.js &
@@ -405,15 +374,11 @@ jobs:
         env:
           PORT: "4003"
       - name: Plan-quality evaluation
-        run: npm run evaluate
-        working-directory: pythonProject/ai-planning-agent
+        run: npm run evaluate --workspace=ai-planning-agent
         env:
           BASE_URL: http://localhost:4003
 
-      - run: npm ci
-        working-directory: pythonProject/ai-automation-system
-      - run: npm run build
-        working-directory: pythonProject/ai-automation-system
+      - run: npm run build --workspace=ai-automation-system
       # The worker runs in the same process as the server, so starting the entry
       # point is enough for the harness to see jobs complete.
       - name: Start the automation system
@@ -427,8 +392,7 @@ jobs:
       # rate, the verification verdict, classification accuracy and 100% of the
       # guardrail cases refused at the boundary.
       - name: Extraction-quality evaluation
-        run: npm run evaluate
-        working-directory: pythonProject/ai-automation-system
+        run: npm run evaluate --workspace=ai-automation-system
         env:
           BASE_URL: http://localhost:4001
 
@@ -442,11 +406,8 @@ jobs:
       # two of its assertions submit a real document and wait for a real model to
       # answer, which is exactly the part worth asserting and exactly the part
       # that cannot run on every push without a key and a bill.
-      - run: npm ci
-        working-directory: pythonProject/tests
       - name: Cross-service contract tests
-        run: npm test
-        working-directory: pythonProject/tests
+        run: npm test --workspace=tests
         env:
           COPILOT_URL: http://localhost:4002
           AGENT_URL: http://localhost:4003

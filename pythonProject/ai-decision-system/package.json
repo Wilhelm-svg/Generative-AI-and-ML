@@ -16,10 +16,11 @@
     "redis": "^5.11.0",
     "typescript": "^5.3.3"
   },
+  "//devDependencies": "vitest is pinned to the same major as the other workspaces. It was ^1.2.2, which resolved a vite/esbuild chain carrying four advisories — invisible while every service had its own lockfile, and the first thing a single `npm audit` at the workspace root reported.",
   "devDependencies": {
-    "@types/node": "^20.11.5",
+    "@types/node": "^24.0.0",
     "fast-check": "^3.15.0",
     "ts-node": "^10.9.2",
-    "vitest": "^1.2.2"
+    "vitest": "^5.0.2"
   }
 }

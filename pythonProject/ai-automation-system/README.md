@@ -398,8 +398,12 @@ npm run smoke
 # 52 cross-service contract assertions, shared with projects 1 and 2.
 docker compose up -d postgres redis enterprise-ai-copilot ai-planning-agent \
   ai-automation-system
-npm --prefix ../tests ci && npm --prefix ../tests test
+npm --prefix .. test --workspace=tests
 ```
+
+> Dependencies come from the workspace root. `pythonProject/` is an npm workspace, so
+> `npm ci` there installs this service, the shared library and every sibling from one
+> lockfile — there is no per-service install step.
 
 Four layers, each catching what the one below cannot:
 
