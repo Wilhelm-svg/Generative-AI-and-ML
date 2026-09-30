@@ -46,8 +46,13 @@ export default defineConfig({
        * figure. A threshold above what the suite achieves fails the build for
        * everyone until someone lowers it; one far below never fires.
        *
-       * Measured on vitest 5 with 159 tests: 97.3 statements / 85.9 branches /
-       * 94.5 functions / 98.0 lines.
+       * Measured on vitest 5 with 165 tests: 97.2 statements / 86.6 branches /
+       * 94.7 functions / 98.1 lines.
+       *
+       * Each floor sits roughly a point below its measurement. That margin is the
+       * point: a gate set flush against the current number fails the moment anyone
+       * adds a guard clause with an unreachable else, and a build that goes red for
+       * bookkeeping reasons is a build people learn to override.
        *
        * Branches is deliberately the loosest of the four. V8's AST-aware remapping
        * attributes some branches differently depending on which worker loaded a
@@ -71,9 +76,9 @@ export default defineConfig({
        * which tests the mock rather than the service.
        */
       thresholds: {
-        statements: 97,
+        statements: 96,
         branches: 85,
-        functions: 94,
+        functions: 93,
         lines: 97,
       },
     },

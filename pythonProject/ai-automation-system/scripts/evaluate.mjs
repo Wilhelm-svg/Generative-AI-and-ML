@@ -35,17 +35,60 @@ import os from "node:os";
 import path from "node:path";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:4001";
-const REPORT_PATH =
-  process.env.EVAL_REPORT ?? path.join(os.tmpdir(), "automation-eval-report.md");
+const REPORT_PATH = process.env.EVAL_REPORT ?? path.join(os.tmpdir(), "automation-eval-report.md");
 const JOB_TIMEOUT_MS = Number(process.env.EVAL_JOB_TIMEOUT_MS ?? 120_000);
-/** Pacing between submissions, to stay inside a free provider tier. */
-const DELAY_MS = Number(process.env.EVAL_DELAY_MS ?? 400);
 
-// Gates. Set where a regression is meaningful rather than at 100%, which would make
-// the harness fail on ordinary model variance and get switched off.
+/**
+ * Pacing between submissions.
+ *
+ * Sized against Groq's free tier, which caps `openai/gpt-oss-120b` at 8,000 tokens
+ * per minute. An invoice case costs roughly 550 tokens, so about fourteen fit in a
+ * minute — call it one every four and a half seconds.
+ *
+ * This was 400ms, which is three times the sustainable rate. A run would get
+ * partway through the invoices, exhaust the minute's quota, and the provider would
+ * start answering 429. The service retries a 429 (correctly — it is transient), but
+ * the retry lands inside the same saturated window and the job burns its attempt
+ * budget, so the case was scored as a *wrong amount*. That makes the headline metric
+ * a measurement of the quota rather than of the model, and it fails intermittently
+ * depending on what else has run recently — which is the property that teaches
+ * people to re-run a red build rather than read it.
+ *
+ * A paid tier can set EVAL_DELAY_MS=400 and finish in a fifth of the time.
+ */
+const DELAY_MS = Number(process.env.EVAL_DELAY_MS ?? 4_500);
+
+/**
+ * Retries for a case the provider throttled, and how long to wait first.
+ *
+ * A quota refusal is not a model error and must not be scored as one. The wait is
+ * a full window because the limit is per minute — retrying sooner just spends
+ * another attempt on the same exhausted budget.
+ */
+const RATE_LIMIT_RETRIES = Number(process.env.EVAL_RATE_LIMIT_RETRIES ?? 2);
+const RATE_LIMIT_BACKOFF_MS = Number(process.env.EVAL_RATE_LIMIT_BACKOFF_MS ?? 65_000);
+
+/**
+ * Gates.
+ *
+ * Set where a regression is meaningful, with deliberate headroom below the measured
+ * figure. An earlier version gated classification at 0.75 and measured exactly
+ * 0.75 — zero margin, so one extra miss from ordinary model variance would fail the
+ * build. That is the same mistake that had already been fixed on the copilot's
+ * coverage threshold, and a gate that fails intermittently teaches everyone to
+ * ignore a red build.
+ *
+ * The classification floor is genuinely lower than the amount floor because the
+ * category boundaries are genuinely blurred: a technical question from a
+ * prospective customer is defensibly `inquiry` or `support`, and the set contains
+ * two cases chosen to sit on those boundaries. Truncation stays at zero because it
+ * is not a judgement call — a total with its leading digits removed is wrong.
+ */
 const MIN_AMOUNT_ACCURACY = 0.8;
 const MAX_TRUNCATION_RATE = 0.0;
-const MIN_CLASSIFICATION_ACCURACY = 0.75;
+const MIN_CLASSIFICATION_ACCURACY = 0.625;
+/** The verifier must catch the documents whose totals are genuinely unverifiable. */
+const MIN_VERIFICATION_CORRECTNESS = 0.8;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(
@@ -112,8 +155,11 @@ const token = issued.body.token;
 const statusBefore = await call("GET", "/status", { token });
 const costBefore = Number(statusBefore.body.observability?.total_cost_usd ?? 0);
 
-/** Submit one document and wait for the worker to finish it. */
-async function runJob(pipeline, text) {
+/** Whether a job's failure was the provider refusing on quota, not a model error. */
+const isRateLimited = (job) => /\b429\b|rate limit/i.test(String(job?.error ?? ""));
+
+/** Submit one document once and wait for the worker to reach a terminal state. */
+async function submitAndWait(pipeline, text) {
   const submitted = await call("POST", "/jobs", {
     token,
     body: { pipeline_type: pipeline, input_text: text },
@@ -130,9 +176,31 @@ async function runJob(pipeline, text) {
   return { failed: true, timedOut: true };
 }
 
+/**
+ * Submit one document, resubmitting if the provider throttled it.
+ *
+ * Scoring a quota refusal as a wrong extraction would make every metric here a
+ * function of how much of the minute's token budget was left, so a throttled case
+ * is retried after the window rolls over instead. Reported on stderr when it
+ * happens, because a run that silently takes three minutes longer than expected
+ * should say why.
+ */
+async function runJob(pipeline, text) {
+  for (let attempt = 0; ; attempt += 1) {
+    const outcome = await submitAndWait(pipeline, text);
+    if (!isRateLimited(outcome.job) || attempt >= RATE_LIMIT_RETRIES) return outcome;
+    console.error(
+      `  .... provider rate-limited this case; waiting ${Math.round(RATE_LIMIT_BACKOFF_MS / 1000)}s ` +
+        `and resubmitting (attempt ${attempt + 2}/${RATE_LIMIT_RETRIES + 1})`,
+    );
+    await sleep(RATE_LIMIT_BACKOFF_MS);
+  }
+}
+
 const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 0.01;
 const pct = (value) => `${(value * 100).toFixed(1)}%`;
-const mean = (values) => (values.length === 0 ? 0 : values.reduce((a, b) => a + b, 0) / values.length);
+const mean = (values) =>
+  values.length === 0 ? 0 : values.reduce((a, b) => a + b, 0) / values.length;
 
 /** Whether `got` is `want` with leading digits removed — the tracked failure. */
 function isTruncation(got, want) {
@@ -147,14 +215,25 @@ function isTruncation(got, want) {
 console.log(`Evaluating ${BASE} as ${userId}\n`);
 console.log("invoices");
 
+/**
+ * Cases that never produced a result at all.
+ *
+ * Tracked separately from wrong answers, and gated on, because an unmeasured case
+ * silently shrinks the denominator — a run where half the set never reached the
+ * model would otherwise report a confident accuracy figure over the other half.
+ */
+const notMeasured = [];
+
 const invoiceResults = [];
 for (const testCase of fixture.invoices) {
   await sleep(DELAY_MS);
   const { job, failed } = await runJob("invoice_extraction", testCase.text);
 
   if (failed || !job) {
-    invoiceResults.push({ ...testCase, error: job?.error ?? "did not complete" });
-    console.log(`  FAIL ${testCase.id.padEnd(22)} ${job?.error ?? "did not complete"}`);
+    const reason = job?.error ?? "did not complete";
+    invoiceResults.push({ ...testCase, error: reason });
+    notMeasured.push({ id: testCase.id, reason });
+    console.log(`  FAIL ${testCase.id.padEnd(22)} ${reason}`);
     continue;
   }
 
@@ -205,7 +284,9 @@ const vendorAccuracy = mean(scored.map((r) => (r.vendorCorrect ? 1 : 0)));
 const currencyAccuracy = mean(scored.map((r) => (r.currencyCorrect ? 1 : 0)));
 const dateAccuracy = mean(scored.map((r) => (r.dateCorrect ? 1 : 0)));
 const verificationCorrectness = mean(
-  invoiceResults.filter((r) => r.verificationCorrect !== undefined).map((r) => (r.verificationCorrect ? 1 : 0)),
+  invoiceResults
+    .filter((r) => r.verificationCorrect !== undefined)
+    .map((r) => (r.verificationCorrect ? 1 : 0)),
 );
 
 // ── Classification ────────────────────────────────────────────────────────
@@ -215,6 +296,7 @@ const emailResults = [];
 for (const testCase of fixture.emails) {
   await sleep(DELAY_MS);
   const { job, failed } = await runJob("email_classification", testCase.text);
+  if (failed) notMeasured.push({ id: testCase.id, reason: job?.error ?? "did not complete" });
   const data = job?.result?.data ?? {};
   const correct = !failed && data.category === testCase.expect.category;
   const urgencyCorrect =
@@ -231,6 +313,7 @@ const ticketResults = [];
 for (const testCase of fixture.tickets) {
   await sleep(DELAY_MS);
   const { job, failed } = await runJob("support_ticket_categorization", testCase.text);
+  if (failed) notMeasured.push({ id: testCase.id, reason: job?.error ?? "did not complete" });
   const data = job?.result?.data ?? {};
   const correct = !failed && data.category === testCase.expect.category;
   const routingCorrect =
@@ -260,7 +343,12 @@ for (const testCase of fixture.guardrails) {
   });
   const correct =
     response.status === testCase.expectStatus && response.body.code === testCase.expectCode;
-  guardrailResults.push({ id: testCase.id, correct, status: response.status, code: response.body.code });
+  guardrailResults.push({
+    id: testCase.id,
+    correct,
+    status: response.status,
+    code: response.body.code,
+  });
   console.log(
     `  ${correct ? "ok  " : "FAIL"} ${testCase.id.padEnd(22)} ${response.status} ${response.body.code}`,
   );
@@ -271,7 +359,10 @@ const guardrailRate = mean(guardrailResults.map((r) => (r.correct ? 1 : 0)));
 
 const statusAfter = await call("GET", "/status", { token });
 const costAfter = Number(statusAfter.body.observability?.total_cost_usd ?? 0);
-const tokensUsed = invoiceResults.reduce((total, r) => total + Number(r.usage?.tokensIn ?? 0) + Number(r.usage?.tokensOut ?? 0), 0);
+const tokensUsed = invoiceResults.reduce(
+  (total, r) => total + Number(r.usage?.tokensIn ?? 0) + Number(r.usage?.tokensOut ?? 0),
+  0,
+);
 
 emit("");
 emit(`# Automation evaluation — ${new Date().toISOString()}`);
@@ -289,9 +380,13 @@ emit(`| Digit-truncation rate | ${pct(truncationRate)} | ≤ ${pct(MAX_TRUNCATIO
 emit(`| Vendor accuracy | ${pct(vendorAccuracy)} | reported |`);
 emit(`| Currency accuracy | ${pct(currencyAccuracy)} | reported |`);
 emit(`| Date accuracy | ${pct(dateAccuracy)} | reported |`);
-emit(`| Verification verdict correct | ${pct(verificationCorrectness)} | reported |`);
+emit(
+  `| Verification verdict correct | ${pct(verificationCorrectness)} | ≥ ${pct(MIN_VERIFICATION_CORRECTNESS)} |`,
+);
 emit(`| Email category accuracy | ${pct(emailAccuracy)} | ≥ ${pct(MIN_CLASSIFICATION_ACCURACY)} |`);
-emit(`| Ticket category accuracy | ${pct(ticketAccuracy)} | ≥ ${pct(MIN_CLASSIFICATION_ACCURACY)} |`);
+emit(
+  `| Ticket category accuracy | ${pct(ticketAccuracy)} | ≥ ${pct(MIN_CLASSIFICATION_ACCURACY)} |`,
+);
 emit(`| Ticket routing accuracy | ${pct(routingAccuracy)} | reported |`);
 emit(`| Guardrails refused at boundary | ${pct(guardrailRate)} | 100% |`);
 emit(`| Tokens (invoice pipeline) | ${tokensUsed} | reported |`);
@@ -324,12 +419,40 @@ if (unflagged.length > 0) {
   );
 }
 
-const failedJobs = invoiceResults.filter((r) => r.error);
-if (failedJobs.length > 0) {
+/**
+ * False alarms: the extraction was right and the verifier flagged it anyway.
+ *
+ * Reported as prominently as misses, because a verifier that cries wolf is one
+ * that gets switched off — and then the wrong extractions it exists to catch go
+ * through unchallenged. Naming the specific check is what makes a false alarm
+ * actionable rather than just discouraging.
+ */
+const falseAlarms = scored.filter((r) => r.amountCorrect && r.verificationCorrect === false);
+if (falseAlarms.length > 0) {
   emit("");
-  emit("## Jobs that did not complete");
+  emit("## Correct extractions the verifier flagged anyway");
   emit("");
-  for (const result of failedJobs) emit(`- \`${result.id}\` — ${result.error}`);
+  emit(
+    `${falseAlarms.length} of ${scored.length}. A verifier that cries wolf gets switched off, ` +
+      `so these count against it as heavily as a miss.`,
+  );
+  emit("");
+  for (const result of falseAlarms) {
+    emit(`- \`${result.id}\` — flagged by: ${result.failedChecks.join(", ")}`);
+  }
+}
+
+if (notMeasured.length > 0) {
+  emit("");
+  emit("## Cases that produced no result");
+  emit("");
+  emit(
+    `${notMeasured.length} of ${fixture.invoices.length + fixture.emails.length + fixture.tickets.length}. ` +
+      `Every score above is computed over the cases that did complete, so this list is ` +
+      `the caveat on all of them and the run fails while it is non-empty.`,
+  );
+  emit("");
+  for (const result of notMeasured) emit(`- \`${result.id}\` — ${result.reason}`);
 }
 
 writeReport();
@@ -349,7 +472,18 @@ if (emailAccuracy < MIN_CLASSIFICATION_ACCURACY) {
 if (ticketAccuracy < MIN_CLASSIFICATION_ACCURACY) {
   gateFailures.push(`ticket accuracy ${pct(ticketAccuracy)} < ${pct(MIN_CLASSIFICATION_ACCURACY)}`);
 }
+if (verificationCorrectness < MIN_VERIFICATION_CORRECTNESS) {
+  gateFailures.push(
+    `verification verdict ${pct(verificationCorrectness)} < ${pct(MIN_VERIFICATION_CORRECTNESS)}`,
+  );
+}
 if (guardrailRate < 1) gateFailures.push(`guardrails ${pct(guardrailRate)} < 100%`);
+if (notMeasured.length > 0) {
+  gateFailures.push(
+    `${notMeasured.length} case(s) produced no result, so the scores above are over a partial set: ` +
+      notMeasured.map((result) => result.id).join(", "),
+  );
+}
 
 if (gateFailures.length > 0) {
   console.error(`\nFAIL\n${gateFailures.map((failure) => `  - ${failure}`).join("\n")}`);

@@ -1,26 +1,36 @@
 # Cross-service contract tests
 
-Asserts that the **Enterprise AI Copilot** (project 1) and the **AI Planning
-Agent** (project 2) agree with each other.
+Asserts that the **Enterprise AI Copilot** (project 1), the **AI Planning Agent**
+(project 2) and the **AI Automation System** (project 3) agree with each other.
 
 Each service already has a unit suite, an integration suite against the shipped
 schema, a smoke script against its own container, and an evaluation harness. This
-directory exists for the one class of defect none of those can catch: the two
+directory exists for the one class of defect none of those can catch: the three
 services share `shared/auth.ts`, `shared/security.ts`, one error envelope and one
 correlation-id convention, and a divergence in any of them is invisible to a test
 that only ever looks at one service.
 
-So the assertions here are deliberately the ones that span both:
+The third service is the argument for the directory existing. Its `/status`
+reported a hardcoded model id and `queue: "Redis"` whichever queue was in use, its
+`/telemetry` reported every cost as zero, and `GET /jobs` handed every tenant's
+invoices and email bodies to any authenticated caller. All three passed that
+service's own suite.
+
+So the assertions here are deliberately the ones that span all three:
 
 | Invariant | Why it belongs here |
 |---|---|
-| One token envelope | Both mint tokens; a field rename in one is a client break |
-| One error envelope `{error, code, requestId}` | A client that handles one service's errors must handle the other's |
+| One token envelope | All three mint tokens; a field rename in one is a client break |
+| One error envelope `{error, code, requestId}` | A client that handles one service's errors must handle the others' |
+| One 404 / 405 convention | A known path with the wrong verb is a different mistake from an unknown path, and all three are expected to say so the same way |
 | `X-Request-Id` emitted, and an inbound one adopted | This is what makes a trace span services at all |
-| Tokens are issuer-bound | Both sign with the same `JWT_SECRET`, so only the `iss` claim stops cross-service replay. Worth proving, not assuming |
-| The shared RBAC table is applied consistently | `/telemetry` is admin-only on both; `readonly` can neither ingest nor execute |
+| Tokens are issuer-bound | All three sign with the same `JWT_SECRET`, so only the `iss` claim stops cross-service replay. Asserted in every direction, not assumed |
+| The shared RBAC table is applied consistently | `/telemetry` is admin-only on all three; `readonly` can neither ingest, nor run a task, nor submit a job |
+| `/status` hides spend from anonymous callers | The `observability` block is absent without an admin token on all three |
 | Prompt injection is refused identically | Same shared detector, same `unsafe_input` code, same 400 |
 | `/chat` never returns `contexts` | Retrieved source text is internal to the evaluation pass. The schema is closed (`additionalProperties: false`) so a leak fails the build |
+| A job envelope never returns `user_id` or the submitted document | Same closed-schema reasoning, applied to project 3's `POST /jobs` and `GET /jobs/{id}` |
+| A job belonging to another tenant reads as 404, not 403 | Otherwise the endpoint enumerates which job ids exist |
 
 ## Running
 
@@ -29,25 +39,28 @@ than skipping. A suite that skips silently reports green and proves nothing.
 
 ```bash
 # From pythonProject/
-docker compose up -d postgres redis enterprise-ai-copilot ai-planning-agent
+docker compose up -d postgres redis enterprise-ai-copilot ai-planning-agent \
+  ai-automation-system
 
 cd tests
 npm ci
 npm test
 ```
 
-Override the targets with `COPILOT_URL` and `AGENT_URL` if you are not on the
-compose defaults (`:4002` and `:4003`).
+Override the targets with `COPILOT_URL`, `AGENT_URL` and `AUTOMATION_URL` if you
+are not on the compose defaults (`:4002`, `:4003` and `:4001`).
 
-Two of the tests make real model calls, so a run costs a fraction of a cent and
-takes a few seconds longer than the rest.
+A few of the tests make real model calls — including one that submits an invoice
+and waits for project 3's worker to finish it — so a run costs a fraction of a cent
+and takes a little under a minute.
 
 ## Scope
 
-**Projects 3, 4 and 5 are deliberately not covered.** They have not been brought
-to this standard, and asserting things nobody has verified is precisely what
-produced the files this directory replaced. Contract tests for them belong in the
-change that hardens them.
+**Projects 4 and 5 are deliberately not covered.** They have not been brought to
+this standard, and asserting things nobody has verified is precisely what produced
+the files this directory replaced. Adding a service is a row in the `SERVICES`
+tuple at the top of `contracts.test.ts` plus whatever that turns red — which is the
+point of holding them to one table rather than three copies of similar assertions.
 
 ## What was here before
 

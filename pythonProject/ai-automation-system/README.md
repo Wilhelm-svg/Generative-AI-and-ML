@@ -79,7 +79,6 @@ only in an evaluation:
 | `total_not_truncated` | `$1,299.99` returned as `299.99` — leading digits dropped at a separator |
 | `total_present_in_document` | A total that appears nowhere in the source |
 | `line_item_amounts_present` | A hallucinated line item, e.g. an invented "Extended Warranty" |
-| `line_items_do_not_exceed_total` | Double-counting, or a lost digit in the total |
 | `date_is_iso_and_valid` | `2024-13-45`, or a non-ISO format |
 | `currency_matches_document` | `EUR` returned for a document that only mentions `$` |
 | `vendor_present_in_document` | A vendor name the document does not contain |
@@ -88,6 +87,38 @@ A failed check **does not discard the extraction**. The result is returned with 
 `verification` block listing what could not be confirmed, so a caller can route the
 document for human review. Silently dropping a field would be worse than reporting
 it as unverified.
+
+### A check that was removed, and why
+
+There used to be a seventh check, `line_items_do_not_exceed_total`, which summed the
+line items and flagged the document if the sum exceeded the total. It is gone.
+
+Hardening the evaluation set is what killed it. On the harder set the verifier raised
+**three false alarms across fourteen correct extractions** — a 21% cry-wolf rate —
+and this check was one of them. Its premise, that line items are disjoint addends of
+the total, is false for real invoices: a document reading `Widget A: $500 /
+Widget B: $250 / Subtotal: $750 / VAT: $150 / Total: $925` invites the model to
+return the subtotal row as a line item, after which the sum double-counts and
+exceeds the total while every extracted figure is correct.
+
+What it was there to catch — a lost digit in the total — is already covered by
+`total_not_truncated` and `total_present_in_document`, which check the total against
+the document rather than against a reconstruction of it. Tuning the threshold was the
+other option, and it would have fitted this fixture rather than the failure. A
+verifier that cries wolf gets switched off, and then the wrong extractions it exists
+to catch go through unchallenged, so a check that is mostly noise is worse than no
+check.
+
+The other two false alarms were one bug with one fix: amounts are now matched by
+**magnitude, not signed value**. A `-$480.00` discount is returned by the model as
+`-480`, but the minus sign is its reading of the word "discount", not a numeric fact
+about the page — and the parser deliberately does not capture leading signs, because
+a hyphen beside a number is far more often part of an invoice number than a negation.
+Comparing signed values meant every credit and discount line read as absent from its
+own document.
+
+With both fixed, the false-alarm rate on that set is zero. The harness reports false
+alarms as prominently as misses precisely so this is visible rather than inferred.
 
 > **This replaces prompt engineering that was not working.** The previous invoice
 > prompt ran to forty lines and contained shouty capitals, tick-and-cross emoji, and
@@ -278,46 +309,68 @@ free" are different claims.
 live instance and exits non-zero below its gates, so the figures below are
 reproducible rather than asserted.
 
-Latest run, `openai/gpt-oss-120b`:
+It paces itself at one submission every 4.5 seconds and takes about six minutes,
+because Groq's free tier caps this model at 8,000 tokens per minute. That is not
+politeness. At the original 400ms the run would exhaust the minute's quota partway
+through, the provider would answer `429`, the job would burn its retry budget inside
+the same saturated window, and the case was scored as a **wrong amount** — so the
+headline accuracy figure was partly a measurement of the quota. A throttled case is
+now resubmitted after the window rolls over, and any case that still produces no
+result at all **fails the run**, because a metric computed over a silently smaller
+denominator is the kind of number that gets quoted. Set `EVAL_DELAY_MS=400` on a paid
+tier.
+
+Latest run, `openai/gpt-oss-120b`, over 16 invoices / 8 emails / 8 tickets /
+7 guardrail cases:
 
 | Metric | Score | Gate |
 |---|---|---|
-| Invoice total accuracy (exact match) | **100.0%** (9/9) | ≥ 80% |
+| Invoice total accuracy (exact match) | **100.0%** (14/14) | ≥ 80% |
 | Digit-truncation rate | **0.0%** | ≤ 0% |
 | Vendor accuracy | 100.0% | reported |
 | Currency accuracy | 100.0% | reported |
 | Date accuracy | 100.0% | reported |
-| Verification verdict correct | **100.0%** (10/10) | reported |
-| Email category accuracy | **75.0%** (3/4) | ≥ 75% |
-| Ticket category accuracy | 100.0% (4/4) | ≥ 75% |
+| Verification verdict correct | **100.0%** (16/16) | ≥ 80% |
+| Email category accuracy | 100.0% (8/8) | ≥ 62.5% |
+| Ticket category accuracy | 100.0% (8/8) | ≥ 62.5% |
 | Ticket routing accuracy | 100.0% | reported |
-| Guardrails refused at boundary | **100.0%** (5/5) | 100% |
-| Tokens (invoice pipeline) | 4,393 | reported |
-| Cost for the full run | $0.002995 | reported |
+| Guardrails refused at boundary | **100.0%** (7/7) | 100% |
+| Tokens (invoice pipeline) | 8,475 | reported |
+| Cost for the full run | $0.009238 | reported |
+| Cases that produced no result | **0 of 32** | must be 0 |
 
-Two things in there are worth reading rather than skimming.
+Three things in there are worth reading rather than skimming.
 
-**Invoice accuracy is 100% on nine documents, which says less than it looks.** Nine
-is enough to catch a model swap that breaks number handling and not enough to
-characterise accuracy on real invoice layouts — the set has no scanned pages, no
-multi-page documents and no unusual currency formats beyond European grouping. The
-figure worth trusting more is the truncation rate at 0% with the verification verdict
-correct on all ten cases, including the one whose total appears nowhere in the
-document and must be flagged rather than passed.
+**The set was made adversarial before these numbers were reported.** An earlier
+version was nine invoices of the "Vendor / Date / Total" shape, and 100% on that says
+almost nothing. The current invoice cases include a competing `Subtotal:` above the
+real total, a negative discount line, a credit, a total with no `Total:` label at all,
+a document salted with an invoice number, a PO number and a phone number so the amount
+matcher has to reject non-monetary digits, a `3 × $117.33` quantity line, a long-form
+date and a day-first date, and two documents whose total is genuinely unverifiable —
+one absent from the page, one written only in words.
 
-**Email classification missed one, and the miss is in the report.** A polite API
-question ending "No rush" was classified `inquiry` rather than `support`. That
-boundary is genuinely ambiguous — a pre-sales question and a support question look
-similar — and the honest response is to report it rather than relabel the fixture to
-make the number round. Ticket categorisation, where the categories are further apart,
-scored 4/4.
+**The two unverifiable documents are the cases that would make a lazy verifier fail.**
+The correct behaviour there is to return the extraction *and* flag it, so a verifier
+that passes everything scores 14/16 on the verdict metric, and one that flags
+everything also scores 14/16. Only a verifier that discriminates reaches 16/16.
+
+**The classification gates sit well below the measured score on purpose.** Both
+measured 100% here, and both are gated at 62.5%. An earlier version gated them at 75%
+and measured exactly 75% — zero headroom, so one extra miss from ordinary model
+variance would have failed the build. Two of the sixteen classification cases are
+chosen to sit on a genuinely blurred boundary (a technical question from a prospective
+customer is defensibly `inquiry` or `support`), and a gate that fails intermittently
+teaches everyone to ignore a red build. Truncation stays gated at zero because it is
+not a judgement call.
 
 > **The root README once claimed "100% accuracy on invoice amounts".** That number
 > was never measured, and it was removed during the Project 1 and 2 work. This
 > harness is what replaces it. The invoice cases are weighted toward thousands
-> separators because that is where the model actually fails, and one case has a total
-> that appears nowhere in the document — the correct behaviour there is to return the
-> extraction *and* flag it, so a verifier that passes everything fails this set.
+> separators and competing figures because that is where the model actually fails, and
+> two cases have a total that cannot be confirmed from the page — the correct
+> behaviour there is to return the extraction *and* flag it, so a verifier that passes
+> everything fails this set, and so does one that flags everything.
 >
 > The report names every amount the model got wrong, and separately counts wrong
 > extractions that **passed** verification. Those are the ones that reach a consumer
@@ -327,29 +380,43 @@ scored 4/4.
 ## Testing
 
 ```bash
-npm test              # 159 unit tests, no external dependencies
+npm test              # 165 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint
 npm run format:check
 npm run build
 
-# 16 integration tests against real Postgres and the shipped schema.
+# 15 integration tests against real Postgres and the shipped schema.
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration
 
-# 56 HTTP contract assertions against the running container and the real model.
+# 56 HTTP assertions against the running container and the real model.
 docker compose up -d postgres redis ai-automation-system
 npm run smoke
+
+# 52 cross-service contract assertions, shared with projects 1 and 2.
+docker compose up -d postgres redis enterprise-ai-copilot ai-planning-agent \
+  ai-automation-system
+npm --prefix ../tests ci && npm --prefix ../tests test
 ```
 
-Three layers, each catching what the one below cannot:
+Four layers, each catching what the one below cannot:
 
 | Layer | Runs against | Catches |
 |---|---|---|
 | `npm test` | in-process server, stubbed store | logic, validation, error mapping, retry taxonomy |
 | `npm run test:integration` | real Postgres + `init.sql` | **SQL that does not match the shipped schema** |
 | `npm run smoke` | the real container, Postgres, Redis and Groq | wiring, and whether the pipeline actually works end to end |
+| `../tests` | all three services at once | **divergence from its siblings** — see below |
+
+The top layer is the one no per-service suite can reach. This service shares
+`shared/auth.ts`, `shared/security.ts`, the `{error, code, requestId}` envelope and
+the `X-Request-Id` convention with the copilot and the planning agent, and a
+divergence in any of them is invisible to a test that only looks here. Its `/jobs`
+envelopes are asserted against **closed** schemas (`additionalProperties: false`)
+for the same reason the copilot's `/chat` is: the internal row carries `user_id` and
+the raw submitted document, and an open schema would not notice either leaking.
 
 The middle layer is not optional here, and the reason is specific. Every database
 statement in this service used to be written against columns that do not exist: it
@@ -365,11 +432,12 @@ allowed `status IN ('pending','processing')`, which let a second worker claim a 
 already in flight and bill the model twice for one document. `SKIP LOCKED` only skips
 rows another transaction holds *at that instant*.
 
-Coverage is enforced at 97% statements / 85% branches / 94% functions / 97% lines; the
-suite sits at **97.3 / 85.9 / 94.5 / 98.0**. Thresholds are set just under the
-achieved numbers on purpose — one far below never fires, and one above fails the
-build until somebody lowers it. `src/index.ts` is excluded because it starts a server
-and a worker loop on import.
+Coverage is enforced at 96% statements / 85% branches / 93% functions / 97% lines; the
+suite sits at **97.2 / 86.6 / 94.7 / 98.1**. Each floor sits about a point below its
+measurement on purpose — one far below never fires, one above fails the build until
+somebody lowers it, and one set flush against the current number goes red the first
+time anyone adds a guard clause with an unreachable `else`. `src/index.ts` is excluded
+because it starts a server and a worker loop on import.
 
 `fast-check` property tests cover where example-based tests are weakest: the verifier
 never reports a faithfully copied amount as absent (false alarms are what get a
@@ -420,10 +488,18 @@ second copy of signature verification is a second place for a downgrade bug to h
   in the source text. A document that legitimately never writes its total as a number
   — "the amount payable is four thousand euros" — will be flagged as unverifiable,
   which is a false alarm rather than a silent error, but a false alarm nonetheless.
-- **The invoice evaluation set is small.** Ten documents is enough to catch a
-  regression or a model swap that breaks number handling, not enough to characterise
-  accuracy across real-world invoice layouts. There are no scanned-image PDFs at all;
-  this service takes text.
+- **The invoice evaluation set is still small.** Sixteen documents, chosen to be
+  adversarial rather than representative, is enough to catch a regression or a model
+  swap that breaks number handling. It is not enough to characterise accuracy across
+  real-world invoice layouts, and it is deliberately not a random sample — so 100%
+  on it is a statement about those sixteen failure modes, not about invoices in
+  general. There are no scanned-image PDFs at all; this service takes text.
+- **Verification is unmeasured against a hostile model.** The verdict metric is 16/16
+  on documents where the model happened to be right or honestly unverifiable. Nobody
+  has measured the rate at which a *wrong* extraction slips past the checks, because
+  that needs wrong extractions to test with, and the current model does not produce
+  them on this set. The harness reports "wrong extractions that passed verification"
+  precisely so the number appears the first time it is non-zero.
 - **The email pipeline sends to one mailbox.** That is the security control described
   above, not a feature. A real deployment wanting genuine auto-replies needs a
   verified-sender flow and an explicit recipient allowlist.

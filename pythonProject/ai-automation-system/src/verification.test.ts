@@ -55,6 +55,84 @@ describe("monetaryAmounts", () => {
   it("returns nothing for text with no numbers", () => {
     expect(monetaryAmounts("no digits here at all")).toEqual([]);
   });
+
+  /**
+   * The false-pass this filter closes.
+   *
+   * An earlier version ended its candidate pattern in a bare `\d+`, so every
+   * integer anywhere in the document counted as a monetary amount. That made
+   * `total_present_in_document` passable by coincidence: an invoice numbered
+   * `INV-2024-0042` contributed 2024 and 42, and a date of `2024-03-15`
+   * contributed three more. A model returning 2024 as the total would have been
+   * reported as verified — a wrong number carrying a clean bill of health, which
+   * is the single worst thing this module could produce.
+   */
+  it("ignores numbers embedded in identifiers and dates", () => {
+    const amounts = monetaryAmounts(SOURCE);
+
+    // From "Invoice: INV-2024-0042" and "Date: 2024-03-15".
+    for (const identifierPart of [2024, 42, 3]) {
+      expect(amounts, `${identifierPart} should not count as an amount`).not.toContain(
+        identifierPart,
+      );
+    }
+    // The real amounts are still found.
+    expect(amounts).toContain(1445.48);
+  });
+
+  it("ignores numbers that are part of a product name", () => {
+    // "Dell Laptop XPS 15" and "Microsoft Office 365" contribute 15 and 365 as
+    // ordinary standalone tokens, so the identifier filter alone does not reject
+    // them. A model returning 15 as the invoice total would otherwise have been
+    // reported as verified, because 15 genuinely appears in the document.
+    const amounts = monetaryAmounts(SOURCE);
+
+    expect(amounts).not.toContain(15);
+    expect(amounts).not.toContain(365);
+    // Only the numbers written as money survive.
+    expect(amounts.sort((a, b) => a - b)).toEqual([45.5, 99.99, 1299.99, 1445.48]);
+  });
+
+  it("falls back to every candidate when the document writes no number as money", () => {
+    // Rejecting too much produces false alarms on ordinary documents, which is how
+    // a verifier gets switched off. A bare total with no symbol still has to work.
+    expect(monetaryAmounts("Total: 3000")).toContain(3000);
+    expect(monetaryAmounts("Vendor: Acme\nTotal 42")).toContain(42);
+  });
+
+  it("does not treat a reference number as an amount", () => {
+    for (const text of [
+      "Invoice: INV-2024-0042",
+      "PO-88231",
+      "Order 2024/0199",
+      "Ref: ACC_77410",
+      "Due 2024-03-15",
+      "Tel: 555-0134",
+    ]) {
+      expect(monetaryAmounts(text), text).toEqual([]);
+    }
+  });
+
+  it("still finds a bare total with no currency symbol", () => {
+    // Rejecting too much would produce false alarms on ordinary documents, which
+    // is how a verifier gets switched off.
+    expect(monetaryAmounts("Total: 3000")).toContain(3000);
+    expect(monetaryAmounts("Amount due 1450.75 on receipt")).toContain(1450.75);
+    expect(monetaryAmounts("Total: 3000.")).toContain(3000);
+  });
+
+  it("disambiguates the decimal separator by which one comes last", () => {
+    // The same value written two ways. Reading the convention backwards changes it
+    // by a factor of a thousand, in the direction that makes an invoice look cheap.
+    expect(monetaryAmounts("1,299.99")).toContain(1299.99);
+    expect(monetaryAmounts("1.299,99")).toContain(1299.99);
+    // A lone comma with two trailing digits is a decimal, not grouping.
+    expect(monetaryAmounts("1299,99")).toContain(1299.99);
+    // A lone comma with three is grouping.
+    expect(monetaryAmounts("1,299")).toContain(1299);
+    // Dot grouping without a decimal part.
+    expect(monetaryAmounts("1.299")).toContain(1299);
+  });
 });
 
 describe("looksTruncated", () => {
@@ -142,34 +220,71 @@ describe("verifyInvoice", () => {
     expect(check.detail).toMatch(/Extended Warranty/);
   });
 
-  it("flags line items that sum to more than the total", () => {
+  it("does not reconcile line items against the total at all", () => {
+    /**
+     * A check for this existed and was removed after the evaluation set measured
+     * it producing a false alarm and catching nothing the other checks miss.
+     *
+     * Its premise — line items are disjoint addends of the total — is false for
+     * real invoices: a document with a `Subtotal:` row invites a model to return it
+     * as a line item, and then the sum double-counts while every extracted figure
+     * is correct. A lost digit in the total is already caught directly by
+     * `total_not_truncated`.
+     *
+     * Asserted as an absence so the removal is deliberate rather than a
+     * regression somebody re-adds.
+     */
     const report = verifyInvoice(
       invoice({
-        amount: 99.99,
+        amount: 1445.48,
         line_items: [
           { description: "Dell Laptop XPS 15", amount: 1299.99 },
-          { description: "Microsoft Office 365", amount: 99.99 },
+          { description: "Subtotal", amount: 1445.48 },
         ],
       }),
       SOURCE,
     );
 
-    expect(checkNamed(report, "line_items_do_not_exceed_total").passed).toBe(false);
+    expect(report.checks.map((check) => check.name)).not.toContain(
+      "line_items_do_not_exceed_total",
+    );
+    // Every figure is present in the document, so nothing is flagged.
+    expect(report.passed).toBe(true);
   });
 
-  it("allows a total larger than the sum of line items", () => {
-    // Tax and shipping are legitimately in the total and not line items, so this
-    // must not be asserted as equality — a verifier that cries wolf on every real
-    // invoice gets switched off.
+  it("verifies a discount line by magnitude, not by signed value", () => {
+    /**
+     * A document writes a discount as `-$480.00` and a model reasonably returns
+     * that line item as `-480`. The minus is the model's reading of the word
+     * "discount", not a numeric fact in the document, and the amount parser
+     * deliberately does not capture leading signs — a hyphen beside a number
+     * usually means an identifier.
+     *
+     * Comparing signed values meant every credit and discount line was reported as
+     * absent. On the evaluation set that was two of three false alarms.
+     */
+    const document = `Vendor: Tyrell Corporation
+Date: 2024-09-02
+Nexus Support Plan: $4,800.00
+Loyalty discount: -$480.00
+Amount Due: $4,320.00`;
+
     const report = verifyInvoice(
-      invoice({
-        amount: 1445.48,
-        line_items: [{ description: "Dell Laptop XPS 15", amount: 1299.99 }],
-      }),
-      SOURCE,
+      {
+        vendor: "Tyrell Corporation",
+        amount: 4320,
+        currency: "USD",
+        date: "2024-09-02",
+        line_items: [
+          { description: "Nexus Support Plan", amount: 4800 },
+          { description: "Loyalty discount", amount: -480 },
+        ],
+      },
+      document,
     );
 
-    expect(checkNamed(report, "line_items_do_not_exceed_total").passed).toBe(true);
+    expect(checkNamed(report, "line_item_amounts_present").passed).toBe(true);
+    expect(report.passed).toBe(true);
   });
 
   it("rejects a date that is not a real ISO date", () => {

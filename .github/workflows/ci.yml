@@ -323,12 +323,17 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
-  # ── Evaluation harnesses (manual) ─────────────────────────────────────────
+  # ── Evaluation harnesses and cross-service contracts (manual) ─────────────
   # These make real model calls against a live stack, so they cost money and
   # cannot run on every push. They are the measurements the READMEs quote, and
   # this job is how those numbers are reproduced on demand.
+  #
+  # The job builds up to all three reviewed services running at once, then
+  # finishes with the cross-service contract suite — the only test that can
+  # assert the three agree with each other rather than each being internally
+  # consistent.
   evaluate:
-    name: Evaluation harnesses
+    name: Evaluation harnesses and contracts
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     services:
@@ -404,3 +409,45 @@ jobs:
         working-directory: pythonProject/ai-planning-agent
         env:
           BASE_URL: http://localhost:4003
+
+      - run: npm ci
+        working-directory: pythonProject/ai-automation-system
+      - run: npm run build
+        working-directory: pythonProject/ai-automation-system
+      # The worker runs in the same process as the server, so starting the entry
+      # point is enough for the harness to see jobs complete.
+      - name: Start the automation system
+        run: |
+          node dist/ai-automation-system/src/index.js &
+          npx --yes wait-on -t 60000 http://localhost:4001/health
+        working-directory: pythonProject/ai-automation-system
+        env:
+          PORT: "4001"
+      # Enforces its own gates: invoice-total accuracy, a zero digit-truncation
+      # rate, the verification verdict, classification accuracy and 100% of the
+      # guardrail cases refused at the boundary.
+      - name: Extraction-quality evaluation
+        run: npm run evaluate
+        working-directory: pythonProject/ai-automation-system
+        env:
+          BASE_URL: http://localhost:4001
+
+      # ── Cross-service contracts ──────────────────────────────────────────
+      # This runs here rather than in its own job because it needs all three
+      # services live at once, and they are already running by this point.
+      # Standing up a second copy of the stack to assert the same thing would
+      # double the cost of a manual run for nothing.
+      #
+      # It is on workflow_dispatch for the same reason the harnesses above are:
+      # two of its assertions submit a real document and wait for a real model to
+      # answer, which is exactly the part worth asserting and exactly the part
+      # that cannot run on every push without a key and a bill.
+      - run: npm ci
+        working-directory: pythonProject/tests
+      - name: Cross-service contract tests
+        run: npm test
+        working-directory: pythonProject/tests
+        env:
+          COPILOT_URL: http://localhost:4002
+          AGENT_URL: http://localhost:4003
+          AUTOMATION_URL: http://localhost:4001

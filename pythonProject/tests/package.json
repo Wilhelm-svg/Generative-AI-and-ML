@@ -1,7 +1,7 @@
 {
   "name": "cross-service-contract-tests",
   "version": "1.0.0",
-  "description": "Cross-service HTTP contract tests: asserts the copilot and planning agent agree on auth, error envelopes, correlation ids and RBAC",
+  "description": "Cross-service HTTP contract tests: asserts the copilot, planning agent and automation system agree on auth, error envelopes, correlation ids and RBAC",
   "private": true,
   "type": "module",
   "engines": {
@@ -15,6 +15,7 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "ajv": "^8.17.1",
+    "ajv-formats": "3.0.1",
     "typescript": "^5.6.0",
     "vitest": "^5.0.2"
   }
