@@ -1,71 +1,194 @@
 /**
- * Redis-backed job queue — replaces in-memory FIFO
- * Durable, supports multiple workers, survives restarts
+ * Job queue.
+ *
+ * The queue carries job ids only. The database is the source of truth for the
+ * work itself, and `PgJobStore.claimJob` decides who owns a job — so a duplicated
+ * or replayed queue entry cannot cause the same job to be processed twice, and a
+ * lost queue entry is recoverable by the stalled-job sweep. That separation is
+ * what makes the Redis-versus-memory choice an availability decision rather than a
+ * correctness one.
  */
 
-import { createClient } from "redis";
+import type { RedisClientType } from "redis";
 
 const QUEUE_KEY = "automation:jobs";
 
-let client: ReturnType<typeof createClient> | null = null;
-
-async function getClient() {
-  if (!client) {
-    const url = process.env.REDIS_URL ?? "redis://localhost:6379";
-    client = createClient({ url });
-    client.on("error", e => console.error("[redis-queue] Error:", e));
-    await client.connect();
-  }
-  return client;
+export interface JobQueue {
+  enqueue(jobId: string): Promise<void>;
+  /**
+   * Wait up to `timeoutSeconds` for a job id, returning null on timeout.
+   *
+   * One method, not the previous pair of `waitForItem()` then `dequeue()`. That
+   * pair lost jobs: `waitForItem` issued a blocking `BLPOP`, which *removes* an
+   * element, and then discarded the value it received — so every wait consumed a
+   * job and threw it away before `dequeue` popped a different one. It survived
+   * only because the worker never called it.
+   */
+  take(timeoutSeconds: number): Promise<string | null>;
+  depth(): Promise<number>;
+  close(): Promise<void>;
 }
 
-export class RedisJobQueue {
-  async enqueue(job_id: string): Promise<void> {
-    const redis = await getClient();
-    await redis.rPush(QUEUE_KEY, job_id);
+// ── Redis ─────────────────────────────────────────────────────────────────
+
+export class RedisJobQueue implements JobQueue {
+  private client: RedisClientType | null = null;
+  /** In-flight connection, shared by every caller that arrives during it. */
+  private connecting: Promise<RedisClientType> | null = null;
+  /**
+   * A second connection, used only for blocking reads.
+   *
+   * `BLPOP` occupies its connection for the whole timeout, so issuing one on the
+   * shared client would stall every concurrent `enqueue` behind it — the HTTP
+   * handler would block on the worker's idle wait.
+   */
+  private blockingClient: RedisClientType | null = null;
+  private blockingConnecting: Promise<RedisClientType> | null = null;
+
+  constructor(private readonly url = process.env.REDIS_URL ?? "redis://localhost:6379") {}
+
+  /**
+   * Connect at most once per client.
+   *
+   * The previous implementation checked `if (!client)` and then awaited
+   * `connect()`, so every caller arriving before the first connection completed
+   * started its own. A cold start under load opened one Redis connection per
+   * concurrent request and leaked all but the last, each holding a socket and a
+   * reconnect timer for the life of the process.
+   */
+  private connect(which: "shared" | "blocking"): Promise<RedisClientType> {
+    const existing = which === "shared" ? this.client : this.blockingClient;
+    if (existing) return Promise.resolve(existing);
+
+    const inFlight = which === "shared" ? this.connecting : this.blockingConnecting;
+    if (inFlight) return inFlight;
+
+    const attempt = (async (): Promise<RedisClientType> => {
+      const { createClient } = await import("redis");
+      const client = createClient({ url: this.url }) as RedisClientType;
+      client.on("error", (error: Error) => {
+        console.error(`[queue] Redis error: ${error.message}`);
+      });
+      try {
+        await client.connect();
+      } catch (error) {
+        try {
+          client.destroy();
+        } catch {
+          // Never connected; nothing to release.
+        }
+        throw error;
+      }
+      if (which === "shared") this.client = client;
+      else this.blockingClient = client;
+      return client;
+    })().finally(() => {
+      if (which === "shared") this.connecting = null;
+      else this.blockingConnecting = null;
+    });
+
+    if (which === "shared") this.connecting = attempt;
+    else this.blockingConnecting = attempt;
+    return attempt;
   }
 
-  async dequeue(): Promise<string | null> {
-    const redis = await getClient();
-    return redis.lPop(QUEUE_KEY);
+  async enqueue(jobId: string): Promise<void> {
+    const client = await this.connect("shared");
+    await client.rPush(QUEUE_KEY, jobId);
   }
 
-  async length(): Promise<number> {
-    const redis = await getClient();
-    return redis.lLen(QUEUE_KEY);
+  async take(timeoutSeconds: number): Promise<string | null> {
+    const client = await this.connect("blocking");
+    // BLPOP rather than a poll: the previous worker slept 500ms between LPOPs,
+    // which added up to a quarter-second of latency per job for no reason and
+    // issued two commands per second per worker while idle.
+    const popped = await client.blPop(QUEUE_KEY, timeoutSeconds);
+    return popped?.element ?? null;
   }
 
-  async waitForItem(): Promise<void> {
-    // Blocking pop with 1s timeout — efficient polling
-    const redis = await getClient();
-    await redis.blPop(QUEUE_KEY, 1);
+  async depth(): Promise<number> {
+    const client = await this.connect("shared");
+    return client.lLen(QUEUE_KEY);
+  }
+
+  async close(): Promise<void> {
+    // `quit` drains in-flight commands; `destroy` would drop them.
+    await Promise.allSettled([this.client?.quit(), this.blockingClient?.quit()]);
+    this.client = null;
+    this.blockingClient = null;
   }
 }
 
-// Fallback in-memory queue for when Redis is unavailable
-export class InMemoryFallbackQueue {
-  private queue: string[] = [];
-  private listeners: Array<() => void> = [];
+// ── In-process fallback ───────────────────────────────────────────────────
 
-  enqueue(job_id: string): void {
-    this.queue.push(job_id);
-    this.listeners.forEach(fn => fn());
+/**
+ * Used when no Redis is configured.
+ *
+ * Reported honestly by `/status` as `in-memory`, because its durability guarantees
+ * are different: a restart loses whatever had been enqueued but not claimed. Those
+ * jobs are not lost permanently — they are still `pending` rows in Postgres, and
+ * the stalled-job sweep re-enqueues them — but they wait for the sweep rather than
+ * being picked up immediately.
+ */
+export class InMemoryJobQueue implements JobQueue {
+  private readonly items: string[] = [];
+  private waiters: ((value: string | null) => void)[] = [];
+
+  enqueue(jobId: string): Promise<void> {
+    const waiter = this.waiters.shift();
+    if (waiter) waiter(jobId);
+    else this.items.push(jobId);
+    return Promise.resolve();
   }
 
-  dequeue(): string | undefined {
-    return this.queue.shift();
-  }
+  take(timeoutSeconds: number): Promise<string | null> {
+    const immediate = this.items.shift();
+    if (immediate !== undefined) return Promise.resolve(immediate);
 
-  get length(): number { return this.queue.length; }
-
-  waitForItem(): Promise<void> {
-    if (this.queue.length > 0) return Promise.resolve();
-    return new Promise(resolve => {
-      const listener = () => {
-        this.listeners = this.listeners.filter(l => l !== listener);
-        resolve();
+    return new Promise<string | null>((resolve) => {
+      const waiter = (value: string | null): void => {
+        clearTimeout(timer);
+        this.waiters = this.waiters.filter((entry) => entry !== waiter);
+        resolve(value);
       };
-      this.listeners.push(listener);
+      // `unref` so an idle waiter cannot hold the event loop open and delay
+      // shutdown by the full timeout.
+      const timer = setTimeout(() => waiter(null), timeoutSeconds * 1000);
+      timer.unref();
+      this.waiters.push(waiter);
     });
   }
+
+  depth(): Promise<number> {
+    return Promise.resolve(this.items.length);
+  }
+
+  close(): Promise<void> {
+    // Release anything waiting so a shutdown does not hang on an idle worker.
+    for (const waiter of this.waiters.splice(0)) waiter(null);
+    return Promise.resolve();
+  }
+}
+
+/**
+ * Choose a queue from the environment.
+ *
+ * Returns the kind chosen as well as the queue, because `/status` has to report
+ * which one is actually in use. The previous version hardcoded `queue: "Redis"` in
+ * its status payload, and its fallback was unreachable anyway: it wrapped
+ * `new RedisJobQueue()` in a try/catch, but that constructor did no I/O, so the
+ * catch could never fire. The service always claimed Redis and, without one, threw
+ * on every enqueue.
+ */
+export function createQueue(env: NodeJS.ProcessEnv = process.env): {
+  queue: JobQueue;
+  kind: "redis" | "in-memory";
+} {
+  const url = env.REDIS_URL?.trim();
+  if (url) return { queue: new RedisJobQueue(url), kind: "redis" };
+  console.warn(
+    "[queue] REDIS_URL is not set — using an in-process queue. Enqueued work does not " +
+      "survive a restart; pending rows are recovered by the stalled-job sweep instead.",
+  );
+  return { queue: new InMemoryJobQueue(), kind: "in-memory" };
 }

@@ -119,9 +119,27 @@ services:
       - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
       - REDIS_URL=redis://redis:6379
       - GROQ_API_KEY=${GROQ_API_KEY}
-      - RESEND_API_KEY=${RESEND_API_KEY}
-      - TICKET_WEBHOOK_URL=${TICKET_WEBHOOK_URL}
-      - EMAIL_RECIPIENT=${EMAIL_RECIPIENT}
+      - RESEND_API_KEY=${RESEND_API_KEY:-}
+      - TICKET_WEBHOOK_URL=${TICKET_WEBHOOK_URL:-}
+      # Auto-replies go to this single verified mailbox, never to the address the
+      # model extracted from the document — otherwise anyone could submit
+      # "From: victim@example.com" and have the service mail a stranger.
+      - EMAIL_RECIPIENT=${EMAIL_RECIPIENT:-}
+      - EMAIL_FROM=${EMAIL_FROM:-}
+      # Without this the service generates an ephemeral signing key at startup:
+      # tokens stay verified but do not survive a restart, and replicas reject
+      # each other's.
+      - JWT_SECRET=${JWT_SECRET}
+      - GROQ_MODEL=${GROQ_MODEL:-}
+      # Second injection layer (Llama Prompt Guard 2); see the copilot's block.
+      - PROMPT_GUARD_ENABLED=${PROMPT_GUARD_ENABLED:-}
+      - PROMPT_GUARD_THRESHOLD=${PROMPT_GUARD_THRESHOLD:-}
+      # The image sets NODE_ENV=production, which disables the demo token issuer
+      # because it mints a token for any identity you ask for. This compose file
+      # describes a local demo stack, and the documented curl walkthrough plus the
+      # smoke script both need to mint tokens — so it is re-enabled here,
+      # explicitly. Do not carry this line into a real deployment.
+      - ENABLE_DEMO_TOKEN_ENDPOINT=true
       - PORT=4001
     depends_on:
       postgres:

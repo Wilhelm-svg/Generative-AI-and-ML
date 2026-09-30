@@ -1,179 +1,357 @@
-import type { InvoiceData, EmailData, TicketData, StructuredOutput } from "./types.js";
-import { groqExtractWithUsage } from "./groq.js";
-import { sendAutoReply } from "./email.js";
-import { logRequest } from "../../shared/observability.js";
+/**
+ * The three extraction pipelines.
+ *
+ * TWO DECISIONS WORTH READING BEFORE THE CODE
+ *
+ * 1. There is no silent fallback any more. The previous version wrapped each
+ *    model call in `try { … } catch (e) { console.error(…) }` and then returned a
+ *    regex guess, and the job was stored as `completed`. So a provider outage, an
+ *    expired key, or the retired model this service was pinned to would all
+ *    produce an invoice record with a plausible-looking wrong total and a
+ *    `confidence` of 0.6, indistinguishable at the API from a real extraction.
+ *    For a service whose output feeds an accounts-payable process, that is the
+ *    worst available behaviour: it converts a loud failure into a quiet one. A
+ *    failed extraction now fails the job, which is what makes the retry logic and
+ *    the `failed` status mean anything.
+ *
+ * 2. The prompts are short. The invoice prompt used to be forty lines of capitals,
+ *    emoji and worked examples begging the model not to drop leading digits from
+ *    `$1,299.99`. The checking moved to `verification.ts`, where it is done
+ *    against the source text in code. Prompt engineering cannot verify arithmetic;
+ *    reading the document can.
+ */
+
+import { computeCost, logRequest } from "../../shared/observability.js";
+import type { ExtractFn } from "./groq.js";
+import { sendAutoReply, type EmailSender } from "./email.js";
+import { verifyInvoice } from "./verification.js";
+import type {
+  EmailData,
+  InvoiceData,
+  PipelineType,
+  StructuredOutput,
+  TicketData,
+} from "./types.js";
+
+const PROJECT = "ai-automation-system";
 
 export interface ExtractorInput {
   input_text?: string;
   input_json?: unknown;
 }
 
-const GROQ_API_KEY = process.env.GROQ_API_KEY ?? "";
+export interface PipelineDeps {
+  extract: ExtractFn;
+  /** Injected so the email path can be exercised without a provider. */
+  sendEmail?: EmailSender;
+  /** Injected so ticket routing can be asserted without a live webhook. */
+  routeTicket?: (payload: Record<string, unknown>) => Promise<void>;
+}
 
-// ---------------------------------------------------------------------------
-// InvoiceExtractor — real LLM extraction
-// ---------------------------------------------------------------------------
+/** Text handed to the model, whichever field the caller supplied. */
+function inputText(input: ExtractorInput): string {
+  if (typeof input.input_text === "string" && input.input_text.trim().length > 0) {
+    return input.input_text;
+  }
+  return JSON.stringify(input.input_json ?? "");
+}
 
-const INVOICE_SYSTEM = `You are a precise invoice data extractor. Extract ALL information EXACTLY as shown.
+/** Clamp a model-reported confidence into range, defaulting when absent. */
+function confidenceOf(raw: Record<string, unknown>, fallback = 0.85): number {
+  const value = raw.confidence;
+  if (typeof value !== "number" || Number.isNaN(value)) return fallback;
+  return Math.min(1, Math.max(0, value));
+}
 
-CRITICAL NUMBER EXTRACTION RULES - FOLLOW EXACTLY:
+/**
+ * Record usage for one extraction.
+ *
+ * `latencyMs` is measured rather than passed as 0, which is what the previous
+ * version logged for every call — making the latency column in `request_logs`
+ * uniformly zero and the p95 meaningless. The failure is reported rather than
+ * swallowed with `.catch(() => {})`: telemetry that silently stops writing looks
+ * exactly like a service with no traffic.
+ */
+function recordUsage(
+  endpoint: string,
+  usage: { tokensIn: number; tokensOut: number; model: string },
+  latencyMs: number,
+  userId: string,
+  requestId: string | undefined,
+  status: "success" | "error",
+): void {
+  void logRequest({
+    project: PROJECT,
+    endpoint,
+    userId,
+    ...(requestId === undefined ? {} : { requestId }),
+    latencyMs,
+    tokensIn: usage.tokensIn,
+    tokensOut: usage.tokensOut,
+    model: usage.model,
+    status,
+  }).catch((error: unknown) => {
+    console.error(`[observability] ${endpoint} usage not recorded:`, (error as Error).message);
+  });
+}
 
-WRONG EXAMPLES (DO NOT DO THIS):
-❌ "$99.99" → 0.99 (WRONG - missing the 99 before decimal)
-❌ "$45.50" → 5.50 (WRONG - missing the 45 before decimal)
-❌ "$24.99" → 0.99 (WRONG - missing the 24 before decimal)
-❌ "$1,299.99" → 299.99 (WRONG - missing the 1 before comma)
+function usageBlock(usage: {
+  tokensIn: number;
+  tokensOut: number;
+  model: string;
+}): StructuredOutput["usage"] {
+  return {
+    ...usage,
+    costUsd: computeCost(usage.model, usage.tokensIn, usage.tokensOut),
+  };
+}
 
-CORRECT EXAMPLES (DO THIS):
-✓ "$99.99" → 99.99 (keep ALL digits: 99.99)
-✓ "$45.50" → 45.50 (keep ALL digits: 45.50)
-✓ "$24.99" → 24.99 (keep ALL digits: 24.99)
-✓ "$1,299.99" → 1299.99 (keep ALL digits: 1299.99)
-✓ "$1,595.46" → 1595.46 (keep ALL digits: 1595.46)
+export interface PipelineContext {
+  userId: string;
+  requestId?: string;
+}
 
-EXTRACTION PROCESS:
-1. Find amount: "$99.99"
-2. Remove $ and commas: "99.99"
-3. Convert to number: 99.99
-4. VERIFY: Count digits in source (2 digits before decimal) = Count digits in result (2 digits before decimal) ✓
+// ── Invoice extraction ────────────────────────────────────────────────────
 
-FOR LINE ITEMS - EXTRACT EACH AMOUNT COMPLETELY:
-Example: "Dell Laptop XPS 15: $1,299.99" → {"description": "Dell Laptop XPS 15", "amount": 1299.99}
-Example: "Microsoft Office 365: $99.99" → {"description": "Microsoft Office 365", "amount": 99.99}
-Example: "USB-C Hub: $45.50" → {"description": "USB-C Hub", "amount": 45.50}
-Example: "Wireless Mouse: $24.99" → {"description": "Wireless Mouse", "amount": 24.99}
+const INVOICE_PROMPT = `Extract invoice fields from the document. Copy every numeric
+amount exactly as written, including all digits before a thousands separator.
 
 Respond with JSON only:
-{"vendor":"string","invoice_number":"string","amount":number,"currency":"USD|EUR|GBP","date":"YYYY-MM-DD","line_items":[{"description":"string","amount":number}],"confidence":0.0-1.0}
+{"vendor":string,"invoice_number":string,"amount":number,"currency":"USD"|"EUR"|"GBP",
+ "date":"YYYY-MM-DD","line_items":[{"description":string,"amount":number}],
+ "confidence":number}`;
 
-FINAL VERIFICATION: Before responding, check EVERY amount has the SAME number of digits as the source.`;
+export async function extractInvoice(
+  input: ExtractorInput,
+  deps: PipelineDeps,
+  context: PipelineContext,
+): Promise<StructuredOutput> {
+  const text = inputText(input);
+  const startedAt = Date.now();
 
+  const result = await deps.extract(INVOICE_PROMPT, text);
+  recordUsage(
+    "invoice_extraction",
+    result,
+    Date.now() - startedAt,
+    context.userId,
+    context.requestId,
+    "success",
+  );
 
-export class InvoiceExtractor {
-  async extract(input: ExtractorInput): Promise<StructuredOutput> {
-    const text = input.input_text ?? JSON.stringify(input.input_json ?? "");
+  const raw = result.data;
+  const data: InvoiceData = {
+    vendor: typeof raw.vendor === "string" ? raw.vendor : "",
+    ...(typeof raw.invoice_number === "string" ? { invoice_number: raw.invoice_number } : {}),
+    amount: typeof raw.amount === "number" ? raw.amount : Number.NaN,
+    currency: typeof raw.currency === "string" ? raw.currency : "USD",
+    date: typeof raw.date === "string" ? raw.date : "",
+    line_items: Array.isArray(raw.line_items)
+      ? raw.line_items.flatMap((item) => {
+          if (item === null || typeof item !== "object") return [];
+          const entry = item as { description?: unknown; amount?: unknown };
+          return typeof entry.amount === "number"
+            ? [
+                {
+                  description: typeof entry.description === "string" ? entry.description : "",
+                  amount: entry.amount,
+                },
+              ]
+            : [];
+        })
+      : [],
+  };
 
-    if (GROQ_API_KEY) {
-      try {
-        const result = await groqExtractWithUsage(INVOICE_SYSTEM, text, GROQ_API_KEY);
-        const raw = result.data as InvoiceData & { confidence?: number };
-        const confidence = Math.min(1, Math.max(0, raw.confidence ?? 0.85));
-        const { confidence: _, ...data } = raw;
-        logRequest({ project: "ai-automation-system", endpoint: "/extract/invoice", latencyMs: 0, tokensIn: result.tokensIn, tokensOut: result.tokensOut, model: result.model, status: "success" }).catch(() => {});
-        return { pipeline_type: "invoice_extraction", confidence, data: data as InvoiceData };
-      } catch (e) {
-        console.error("Groq invoice extraction failed, falling back:", e);
-      }
-    }
-
-    // Fallback regex
-    return this.regexExtract(text);
+  // A non-numeric total is not a low-confidence extraction, it is an unusable
+  // one: every downstream consumer of this pipeline reads `amount`.
+  if (!Number.isFinite(data.amount)) {
+    throw new Error("Extraction returned no numeric invoice total");
   }
 
-  private regexExtract(text: string): StructuredOutput {
-    const vendor = text.match(/vendor[:\s]+([A-Za-z0-9 &.,'-]+)/i)?.[1]?.trim() ?? "Unknown";
-    const amount = parseFloat(text.match(/(?:total|amount)[:\s$€£]*([0-9]+(?:\.[0-9]{1,2})?)/i)?.[1] ?? "0");
-    const currency = /€/.test(text) ? "EUR" : /£/.test(text) ? "GBP" : "USD";
-    const date = text.match(/\b(\d{4}-\d{2}-\d{2})\b/)?.[1] ?? new Date().toISOString().slice(0, 10);
-    const data: InvoiceData = { vendor, amount, currency, date, line_items: [] };
-    return { pipeline_type: "invoice_extraction", confidence: amount > 0 ? 0.6 : 0.3, data };
+  return {
+    pipeline_type: "invoice_extraction",
+    confidence: confidenceOf(raw),
+    data,
+    verification: verifyInvoice(data, text),
+    usage: usageBlock(result),
+  };
+}
+
+// ── Email classification ──────────────────────────────────────────────────
+
+const EMAIL_PROMPT = `Classify the email. Respond with JSON only:
+{"category":"inquiry"|"complaint"|"support"|"spam"|"other",
+ "intent":"question"|"request"|"feedback"|"report"|"unknown",
+ "urgency":"low"|"medium"|"high","sender":string,"summary":string,"confidence":number}
+
+urgency is high for explicit time pressure ("urgent", "ASAP", "immediately",
+"critical", "blocking"), medium for "soon" or "important", low otherwise.
+sender is the email address the message came from, or "unknown".
+summary is at most 100 characters.`;
+
+/** RFC-shaped enough to reject anything that is not an address. */
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export async function classifyEmail(
+  input: ExtractorInput,
+  deps: PipelineDeps,
+  context: PipelineContext,
+): Promise<StructuredOutput> {
+  const text = inputText(input);
+  const startedAt = Date.now();
+
+  const result = await deps.extract(EMAIL_PROMPT, text);
+  recordUsage(
+    "email_classification",
+    result,
+    Date.now() - startedAt,
+    context.userId,
+    context.requestId,
+    "success",
+  );
+
+  const raw = result.data;
+  const data: EmailData = {
+    category: typeof raw.category === "string" ? raw.category : "other",
+    intent: typeof raw.intent === "string" ? raw.intent : "unknown",
+    ...(typeof raw.urgency === "string" ? { urgency: raw.urgency } : {}),
+    sender: typeof raw.sender === "string" ? raw.sender : "unknown",
+    summary: typeof raw.summary === "string" ? raw.summary.slice(0, 100) : "",
+  };
+
+  /**
+   * The auto-reply address is validated before use, and the send is awaited.
+   *
+   * `sender` is a value a language model read out of caller-supplied text, which
+   * makes it attacker-influenced: the input decides who this service emails. The
+   * address must therefore parse as an address before it is used anywhere, and
+   * `email.ts` sends to a single operator-configured mailbox rather than to the
+   * extracted address — the combination is what stops this pipeline being an open
+   * relay driven by document content.
+   *
+   * The send is awaited so a provider failure is visible in the job result.
+   * Previously it was fire-and-forget behind a `.catch` that logged, so the job
+   * reported success whether or not the reply was ever sent.
+   */
+  const send = deps.sendEmail ?? sendAutoReply;
+  if (EMAIL_PATTERN.test(data.sender)) {
+    const outcome = await send({
+      replyTo: data.sender,
+      category: data.category,
+      summary: data.summary,
+    });
+    if (!outcome.sent) {
+      console.warn(`[email] auto-reply not sent: ${outcome.error ?? "unknown error"}`);
+    }
+  }
+
+  return {
+    pipeline_type: "email_classification",
+    confidence: confidenceOf(raw),
+    data,
+    usage: usageBlock(result),
+  };
+}
+
+// ── Support ticket categorisation ─────────────────────────────────────────
+
+const TICKET_PROMPT = `Categorise the support ticket. Respond with JSON only:
+{"category":"billing"|"technical"|"account"|"feature_request"|"general",
+ "priority":"low"|"medium"|"high"|"critical",
+ "routing":"billing-team"|"engineering-team"|"account-support"|"product-team"|"general-support",
+ "summary":string,"confidence":number}
+
+summary is at most 100 characters.`;
+
+const PRIORITIES = new Set<TicketData["priority"]>(["low", "medium", "high", "critical"]);
+
+export async function categorizeTicket(
+  input: ExtractorInput,
+  deps: PipelineDeps,
+  context: PipelineContext,
+): Promise<StructuredOutput> {
+  const text = inputText(input);
+  const startedAt = Date.now();
+
+  const result = await deps.extract(TICKET_PROMPT, text);
+  recordUsage(
+    "support_ticket_categorization",
+    result,
+    Date.now() - startedAt,
+    context.userId,
+    context.requestId,
+    "success",
+  );
+
+  const raw = result.data;
+  const priority = raw.priority;
+  const data: TicketData = {
+    category: typeof raw.category === "string" ? raw.category : "general",
+    priority:
+      typeof priority === "string" && PRIORITIES.has(priority as TicketData["priority"])
+        ? (priority as TicketData["priority"])
+        : "medium",
+    routing: typeof raw.routing === "string" ? raw.routing : "general-support",
+    summary: typeof raw.summary === "string" ? raw.summary.slice(0, 100) : "",
+  };
+
+  // Routing is awaited rather than fired and forgotten, so "the ticket was routed"
+  // is something the job result can actually claim. A webhook failure is logged
+  // and does not fail the job: the categorisation is still valid and useful, and
+  // the operator's webhook being down is not the caller's problem.
+  const route = deps.routeTicket ?? postRoutingWebhook;
+  try {
+    await route({ ...data, routed_at: new Date().toISOString() });
+  } catch (error) {
+    console.warn(`[ticket] routing webhook failed: ${(error as Error).message}`);
+  }
+
+  return {
+    pipeline_type: "support_ticket_categorization",
+    confidence: confidenceOf(raw),
+    data,
+    usage: usageBlock(result),
+  };
+}
+
+/**
+ * Default routing transport.
+ *
+ * The original text is deliberately *not* forwarded. The previous version posted
+ * `original_text` — the raw, untrusted document — to the configured webhook, which
+ * sends caller content to a third-party system that never asked for it and may log
+ * it indefinitely. The categorisation is what the routing target needs.
+ */
+async function postRoutingWebhook(payload: Record<string, unknown>): Promise<void> {
+  const url = process.env.TICKET_WEBHOOK_URL?.trim();
+  if (!url) return;
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    // Without a timeout a hung webhook holds a worker for as long as the socket
+    // stays open, and the worker is the only thing draining the queue.
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) {
+    throw new Error(`webhook returned ${response.status}`);
   }
 }
 
-// ---------------------------------------------------------------------------
-// EmailClassifier — real LLM classification
-// ---------------------------------------------------------------------------
-
-const EMAIL_SYSTEM = `Classify this email. Respond with JSON only:
-{"category":"inquiry|complaint|support|spam|other","intent":"question|request|feedback|report|unknown","urgency":"low|medium|high","sender":"email or unknown","summary":"max 100 chars","confidence":0.0-1.0}
-
-URGENCY DETECTION:
-- high: Contains words like "urgent", "ASAP", "immediately", "critical", "emergency", "blocking"
-- medium: Contains words like "soon", "important", "need help"
-- low: Normal requests without urgency indicators`;
-
-
-export class EmailClassifier {
-  async classify(input: ExtractorInput): Promise<StructuredOutput> {
-    const text = input.input_text ?? JSON.stringify(input.input_json ?? "");
-
-    if (GROQ_API_KEY) {
-      try {
-        const result = await groqExtractWithUsage(EMAIL_SYSTEM, text, GROQ_API_KEY);
-        const raw = result.data as EmailData & { confidence?: number };
-        const confidence = Math.min(1, Math.max(0, raw.confidence ?? 0.85));
-        const { confidence: _, ...data } = raw;
-        logRequest({ project: "ai-automation-system", endpoint: "/extract/email", latencyMs: 0, tokensIn: result.tokensIn, tokensOut: result.tokensOut, model: result.model, status: "success" }).catch(() => {});
-
-        // Send real auto-reply if sender email is present
-        if (data.sender && data.sender.includes("@") && !data.sender.startsWith("unknown")) {
-          const emailResult = await sendAutoReply(data.sender, data.category, data.summary).catch(e => {
-            console.error("Auto-reply failed:", e);
-            return { sent: false, error: String(e) };
-          });
-          if (!emailResult.sent) {
-            console.warn(`[email] Auto-reply not sent to ${data.sender}: ${"error" in emailResult ? emailResult.error : "unknown error"}`);
-          } else {
-            console.log(`[email] Auto-reply sent to ${data.sender}${("id" in emailResult && emailResult.id) ? ` (id: ${emailResult.id})` : ""}`);
-          }
-        }
-
-        return { pipeline_type: "email_classification", confidence, data: data as EmailData };
-      } catch (e) {
-        console.error("Groq email classification failed, falling back:", e);
-      }
-    }
-
-    // Fallback
-    const category = /complaint|refund/i.test(text) ? "complaint" : /support|help/i.test(text) ? "support" : "other";
-    const data: EmailData = { category, intent: "unknown", sender: "unknown@example.com", summary: text.slice(0, 100) };
-    return { pipeline_type: "email_classification", confidence: 0.5, data };
-  }
-}
-
-// ---------------------------------------------------------------------------
-// TicketCategorizer — real LLM categorization
-// ---------------------------------------------------------------------------
-
-const TICKET_SYSTEM = `Categorize this support ticket. Respond with JSON only:
-{"category":"billing|technical|account|feature_request|general","priority":"low|medium|high|critical","routing":"billing-team|engineering-team|account-support|product-team|general-support","summary":"max 100 chars","confidence":0.0-1.0}`;
-
-export class TicketCategorizer {
-  async categorize(input: ExtractorInput): Promise<StructuredOutput> {
-    const text = input.input_text ?? JSON.stringify(input.input_json ?? "");
-
-    if (GROQ_API_KEY) {
-      try {
-        const result = await groqExtractWithUsage(TICKET_SYSTEM, text, GROQ_API_KEY);
-        const raw = result.data as TicketData & { confidence?: number };
-        const confidence = Math.min(1, Math.max(0, raw.confidence ?? 0.85));
-        const { confidence: _, ...data } = raw;
-        logRequest({ project: "ai-automation-system", endpoint: "/extract/ticket", latencyMs: 0, tokensIn: result.tokensIn, tokensOut: result.tokensOut, model: result.model, status: "success" }).catch(() => {});
-
-        // Fire routing webhook if configured, log warning if not
-        const webhookUrl = process.env.TICKET_WEBHOOK_URL;
-        if (webhookUrl) {
-          fetch(webhookUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...data, original_text: text.slice(0, 200), routed_at: new Date().toISOString() }),
-          })
-            .then(r => { if (!r.ok) console.warn(`[ticket] Webhook returned ${r.status}`); else console.log(`[ticket] Routed to ${data.routing} via webhook`); })
-            .catch(e => console.error("Ticket routing webhook failed:", e));
-        } else {
-          console.log(`[ticket] Categorized as ${data.category}/${data.priority} → ${data.routing} (set TICKET_WEBHOOK_URL to enable routing)`);
-        }
-
-        return { pipeline_type: "support_ticket_categorization", confidence, data: data as TicketData };
-      } catch (e) {
-        console.error("Groq ticket categorization failed, falling back:", e);
-      }
-    }
-
-    // Fallback
-    const category = /billing|payment/i.test(text) ? "billing" : /bug|error/i.test(text) ? "technical" : "general";
-    const priority: TicketData["priority"] = /urgent|critical/i.test(text) ? "critical" : "medium";
-    const data: TicketData = { category, priority, routing: "general-support", summary: text.slice(0, 100) };
-    return { pipeline_type: "support_ticket_categorization", confidence: 0.5, data };
+/** Dispatch by pipeline type. Exhaustive, so a new pipeline is a compile error. */
+export function runPipeline(
+  pipeline: PipelineType,
+  input: ExtractorInput,
+  deps: PipelineDeps,
+  context: PipelineContext,
+): Promise<StructuredOutput> {
+  switch (pipeline) {
+    case "invoice_extraction":
+      return extractInvoice(input, deps, context);
+    case "email_classification":
+      return classifyEmail(input, deps, context);
+    case "support_ticket_categorization":
+      return categorizeTicket(input, deps, context);
   }
 }

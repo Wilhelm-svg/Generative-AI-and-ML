@@ -232,9 +232,21 @@ CREATE TABLE IF NOT EXISTS jobs (
   completed_at TIMESTAMPTZ
 );
 
+-- Owner of the job. Added after the fact, so it is an idempotent ALTER rather
+-- than a column in the CREATE above: this file is applied to existing databases
+-- and CI asserts it can run twice. Without an owner, `GET /jobs` returned every
+-- job in the table to any caller — every invoice and email body belonging to
+-- everyone — and `GET /jobs/{id}` had no ownership check at all.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT 'unknown';
+
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_pipeline ON jobs(pipeline, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_job_id ON jobs(job_id);
+-- Serves the per-caller listing, which is the only way a tenant reads its jobs.
+CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at DESC);
+-- Serves the worker's claim and the stalled-job sweep, both of which filter on
+-- status and order by age.
+CREATE INDEX IF NOT EXISTS idx_jobs_status_started ON jobs(status, started_at);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- PROJECT 4: MULTIMODAL INTELLIGENCE APP

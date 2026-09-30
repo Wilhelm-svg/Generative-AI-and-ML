@@ -1,0 +1,21 @@
+{
+  "//": "Type-checks the test suite, which the build config excludes. Without this, type errors in tests go unnoticed.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false
+  },
+  "include": [
+    "src/**/*.ts",
+    "tests/**/*.ts",
+    "vitest.config.ts",
+    "vitest.integration.config.ts",
+    "../shared/auth.ts",
+    "../shared/db.ts",
+    "../shared/llmops.ts",
+    "../shared/observability.ts",
+    "../shared/security.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

@@ -1,115 +1,217 @@
-import { InvoiceExtractor, EmailClassifier, TicketCategorizer } from "./extractors.js";
-import type { RedisJobQueue, InMemoryFallbackQueue } from "./redisQueue.js";
-import type { PgJobStore } from "./pgJobStore.js";
-import type { InMemoryJobStore } from "./jobStore.js";
+/**
+ * The worker loop.
+ *
+ * Pulls a job id off the queue, claims the row atomically, runs the pipeline and
+ * records the outcome. Four things the previous implementation got wrong are fixed
+ * here, and each one is worth naming because they are all invisible until load or
+ * a failure exposes them.
+ *
+ * 1. The timeout leaked a timer per job. `Promise.race([work, timeout])` never
+ *    cleared the losing side, so every completed job left a live 30-second
+ *    `setTimeout` behind. At any real throughput that is thousands of pending
+ *    timers, and the pipeline it was racing kept running after the race resolved —
+ *    still holding its HTTP connection and still going to charge for its tokens.
+ *
+ * 2. Queue selection was duck-typed: `if ("blPop" in queue || typeof queue.dequeue
+ *    === "function")`. Both queue classes had `dequeue`, so the Redis branch always
+ *    won and the in-memory queue was driven through the wrong code path, polling
+ *    every 500ms instead of blocking.
+ *
+ * 3. A failed job was terminal. There was no retry and no attempt counter, so a
+ *    transient provider 503 permanently destroyed work that would have succeeded.
+ *
+ * 4. `stop()` set a flag and returned. Shutdown did not wait for the job in
+ *    flight, so a deploy abandoned a job mid-pipeline with its row left in
+ *    `processing` and nothing to recover it.
+ */
 
-const TIMEOUT_MS = 30_000;
+import { withObservability } from "../../shared/observability.js";
+import { GroqApiError } from "./groq.js";
+import { MAX_ATTEMPTS, type PgJobStore } from "./pgJobStore.js";
+import { runPipeline, type PipelineDeps } from "./extractors.js";
+import type { JobQueue } from "./redisQueue.js";
 
-type AnyStore = PgJobStore | InMemoryJobStore;
-type AnyQueue = RedisJobQueue | InMemoryFallbackQueue;
+const PROJECT = "ai-automation-system";
+
+export interface ProcessorOptions {
+  /** Ceiling on one job's pipeline run. */
+  jobTimeoutMs?: number;
+  /** How long a blocking queue read waits before looping. */
+  queueWaitSeconds?: number;
+  /** A job stuck in `processing` for longer than this is re-queued. */
+  stalledAfterMs?: number;
+  /** How often the stalled-job sweep runs. */
+  sweepIntervalMs?: number;
+}
+
+const DEFAULTS: Required<ProcessorOptions> = {
+  jobTimeoutMs: 60_000,
+  queueWaitSeconds: 5,
+  stalledAfterMs: 120_000,
+  sweepIntervalMs: 60_000,
+};
+
+/**
+ * Whether a failure is worth another attempt.
+ *
+ * A 401 or a 404 from the provider is a configuration problem — a bad key, or the
+ * retired model this service was pinned to — and will fail identically three times
+ * over. Retrying it wastes the attempt budget and delays the honest `failed`
+ * status that tells an operator to go and look.
+ */
+export function isRetryableFailure(error: unknown): boolean {
+  if (error instanceof GroqApiError) {
+    return error.status === 429 || error.status >= 500;
+  }
+  if (error instanceof Error && error.message === "job timeout") return true;
+  // An unrecognised error is retried once or twice rather than assumed permanent;
+  // `attempts` bounds it either way.
+  return true;
+}
 
 export class Processor {
   private running = false;
-  private invoiceExtractor = new InvoiceExtractor();
-  private emailClassifier = new EmailClassifier();
-  private ticketCategorizer = new TicketCategorizer();
+  /** Resolves when the loop has exited, so shutdown can wait for it. */
+  private loopFinished: Promise<void> = Promise.resolve();
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private readonly options: Required<ProcessorOptions>;
 
-  constructor(private store: AnyStore, private queue: AnyQueue) {}
-
-  start(): void {
-    this.running = true;
-    this.loop().catch(e => console.error("[processor] Loop crashed:", e));
+  constructor(
+    private readonly store: PgJobStore,
+    private readonly queue: JobQueue,
+    private readonly deps: PipelineDeps,
+    options: ProcessorOptions = {},
+  ) {
+    this.options = { ...DEFAULTS, ...options };
+    // A zero or negative wait turns the loop into a busy spin: `take` returns
+    // immediately, `continue` runs, and the worker burns a core allocating
+    // promises until the process dies. A configuration mistake should degrade
+    // throughput, not take the container out, so the wait has a floor.
+    this.options.queueWaitSeconds = Math.max(0.05, this.options.queueWaitSeconds);
   }
 
-  stop(): void {
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.loopFinished = this.loop();
+
+    // Re-queue jobs abandoned by a worker that died, and pending rows whose queue
+    // entry was lost. Without this the durable store is durable in name only: the
+    // row says `processing` forever and nothing looks at it again.
+    this.sweepTimer = setInterval(() => {
+      void this.sweep();
+    }, this.options.sweepIntervalMs);
+    this.sweepTimer.unref();
+  }
+
+  /** Stop accepting work and wait for the job in flight to finish. */
+  async stop(): Promise<void> {
     this.running = false;
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.sweepTimer = null;
+    // Releases a blocking queue read so the loop can notice `running === false`
+    // rather than sitting out its full wait.
+    await this.queue.close().catch(() => undefined);
+    await this.loopFinished;
+  }
+
+  async sweep(): Promise<number> {
+    try {
+      const recovered = await this.store.recoverStalledJobs(this.options.stalledAfterMs);
+      for (const job of recovered) {
+        console.warn(
+          `[processor] recovered stalled job ${job.job_id} (attempt ${job.attempts}/${MAX_ATTEMPTS})`,
+        );
+        await this.queue.enqueue(job.job_id);
+      }
+      return recovered.length;
+    } catch (error) {
+      console.error(`[processor] stalled-job sweep failed: ${(error as Error).message}`);
+      return 0;
+    }
   }
 
   private async loop(): Promise<void> {
     while (this.running) {
       try {
-        // For Redis: blPop returns the item directly; for in-memory: poll via waitForItem then dequeue
-        let job_id: string | null = null;
-
-        if ("blPop" in (this.queue as unknown as Record<string, unknown>) || typeof (this.queue as RedisJobQueue).dequeue === "function") {
-          // Redis queue: use dequeue (lPop) directly with a polling loop
-          job_id = await (this.queue as RedisJobQueue).dequeue() ?? null;
-          if (!job_id) {
-            // Nothing in queue, wait 500ms before polling again
-            await new Promise(r => setTimeout(r, 500));
-            continue;
-          }
-        } else {
-          // In-memory queue
-          const memQueue = this.queue as InMemoryFallbackQueue;
-          await memQueue.waitForItem();
-          job_id = memQueue.dequeue() ?? null;
-        }
-
-        if (job_id) {
-          await this.processJob(job_id);
-        }
-      } catch (e) {
-        console.error("[processor] Error in loop:", e);
-        await new Promise(r => setTimeout(r, 1000));
+        const jobId = await this.queue.take(this.options.queueWaitSeconds);
+        if (jobId === null) continue;
+        await this.processJob(jobId);
+      } catch (error) {
+        // A queue or database outage must not kill the worker; it backs off and
+        // retries, because the alternative is a container that is up but doing
+        // nothing and looks healthy.
+        console.error(`[processor] loop error: ${(error as Error).message}`);
+        await sleep(1_000);
       }
     }
   }
 
-  async processJob(job_id: string): Promise<void> {
-    const job = await (this.store as PgJobStore).getJob(job_id);
+  /**
+   * Claim and run one job.
+   *
+   * Exposed for tests, and safe to call concurrently: the claim is atomic, so a
+   * job already taken by another worker returns undefined here and is skipped
+   * rather than run twice.
+   */
+  async processJob(jobId: string): Promise<void> {
+    const job = await this.store.claimJob(jobId);
     if (!job) return;
 
-    await (this.store as PgJobStore).updateJob(job_id, { status: "processing" });
-
     try {
-      const result = await Promise.race([
-        this.runExtractor(job_id),
-        this.timeout(),
-      ]);
-      await (this.store as PgJobStore).updateJob(job_id, { status: "completed", result });
-    } catch (err: unknown) {
-      const reason = err instanceof Error ? err.message : "Unknown processing error";
-      await (this.store as PgJobStore).updateJob(job_id, { status: "failed", error: reason });
+      const output = await withObservability(
+        {
+          project: PROJECT,
+          endpoint: `worker:${job.pipeline_type}`,
+          userId: job.user_id,
+        },
+        () =>
+          withTimeout(
+            runPipeline(
+              job.pipeline_type,
+              { input_text: job.input_text, input_json: job.input_json },
+              this.deps,
+              { userId: job.user_id },
+            ),
+            this.options.jobTimeoutMs,
+          ),
+      );
+      await this.store.completeJob(jobId, output);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "unknown processing error";
+      const retryable = isRetryableFailure(error) && job.attempts < MAX_ATTEMPTS;
+      await this.store.failJob(jobId, reason, { retryable });
+
+      if (retryable) {
+        console.warn(
+          `[processor] job ${jobId} failed (attempt ${job.attempts}/${MAX_ATTEMPTS}), re-queued: ${reason}`,
+        );
+        await this.queue.enqueue(jobId);
+      } else {
+        console.error(`[processor] job ${jobId} failed permanently: ${reason}`);
+      }
     }
-  }
-
-  private async runExtractor(job_id: string) {
-    const job = await (this.store as PgJobStore).getJob(job_id);
-    if (!job) throw new Error(`Job ${job_id} not found`);
-    const input = { input_text: job.input_text, input_json: job.input_json };
-
-    switch (job.pipeline_type) {
-      case "invoice_extraction":
-        return this.invoiceExtractor.extract(input);
-      case "email_classification":
-        return this.emailClassifier.classify(input);
-      case "support_ticket_categorization":
-        return this.ticketCategorizer.categorize(input);
-      default:
-        throw new Error(`Unsupported pipeline type: ${job.pipeline_type}`);
-    }
-  }
-
-  private timeout(): Promise<never> {
-    return new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("processing timeout")), TIMEOUT_MS)
-    );
   }
 }
 
-// Keep JobQueue export for backward compat with tests
-export class JobQueue {
-  private queue: string[] = [];
-  private listeners: Array<() => void> = [];
-  enqueue(job_id: string): void { this.queue.push(job_id); this.listeners.forEach(fn => fn()); }
-  dequeue(): string | undefined { return this.queue.shift(); }
-  get length(): number { return this.queue.length; }
-  waitForItem(): Promise<void> {
-    if (this.queue.length > 0) return Promise.resolve();
-    return new Promise(resolve => {
-      const listener = () => { this.listeners = this.listeners.filter(l => l !== listener); resolve(); };
-      this.listeners.push(listener);
-    });
+/**
+ * Reject after `ms`, clearing the timer whichever side settles first.
+ *
+ * The clearing is the entire point, and is what the previous `Promise.race` with
+ * an uncleared `setTimeout` omitted.
+ */
+export async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("job timeout")), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
