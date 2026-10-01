@@ -159,14 +159,59 @@ services:
     environment:
       - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
       - GROQ_API_KEY=${GROQ_API_KEY}
+      # Was missing, and its absence was not harmless. Without it `app/auth.py`
+      # generates an ephemeral signing key per process: tokens stay fully signed
+      # and verified, but they do not survive a restart. More subtly, it made
+      # the cross-service replay tests prove the wrong thing — they are there to
+      # show that the `iss` claim is what stops a token being portable, and that
+      # only means something when every service shares one secret. With a
+      # different key here, a rejected Node token proved nothing but a signature
+      # mismatch.
+      - JWT_SECRET=${JWT_SECRET}
+      - GROQ_MODEL=${GROQ_MODEL:-}
+      - EVAL_MODEL=${EVAL_MODEL:-}
+      # Whisper size. `base` is the default and what the README documents.
+      - WHISPER_MODEL=${WHISPER_MODEL:-}
+      # Cost ceilings on /process. A three-hour video is a multi-hundred-megabyte
+      # download, read into memory, transcribed on CPU at roughly real time, then
+      # summarised as a prompt billed per token — from one request.
+      - MAX_VIDEO_DURATION_S=${MAX_VIDEO_DURATION_S:-}
+      - MAX_AUDIO_BYTES=${MAX_AUDIO_BYTES:-}
+      # Egress allowlist for yt-dlp. Empty keeps the YouTube default; this is the
+      # control that stops /process being a request-forgery primitive.
+      - ALLOWED_VIDEO_HOSTS=${ALLOWED_VIDEO_HOSTS:-}
+      # The image sets APP_ENV=production, which disables the demo token issuer
+      # because it mints a token for any identity you ask for — including admin.
+      # This compose file describes a local demo stack, and the documented curl
+      # walkthrough, the evaluation harness and the cross-service contract suite
+      # all need to mint tokens. Without this line every one of them fails at its
+      # first request with a 404 on /token. Do not carry it into a real
+      # deployment. Same reasoning, and same explicit opt-in, as the three
+      # Node services above.
+      - ENABLE_DEMO_TOKEN_ENDPOINT=true
       - PORT=8000
     depends_on:
       postgres:
         condition: service_healthy
     restart: unless-stopped
     volumes:
-      - whisper_models:/root/.cache/whisper
-      - sentence_transformers_models:/root/.cache/torch/sentence_transformers
+      # One volume over the whole model directory, mounted where the process
+      # actually looks.
+      #
+      # This was two volumes at `/root/.cache/whisper` and
+      # `/root/.cache/torch/sentence_transformers`. The container runs as
+      # `appuser`, not root, so nothing ever read or wrote either one: they were
+      # created empty and stayed empty. `/opt/models` is where the Dockerfile
+      # pre-downloads both models, what `SENTENCE_TRANSFORMERS_HOME` points at,
+      # and what `WHISPER_CACHE_DIR` now reaches through
+      # `config.whisper_download_root()`.
+      #
+      # It is one volume rather than two because sentence-transformers writes
+      # directly under `SENTENCE_TRANSFORMERS_HOME` in a directory named after
+      # the model, so there is no fixed `sentence_transformers/` subpath to mount
+      # separately. Docker seeds a fresh named volume from the image contents at
+      # that path, so the build-time downloads survive into it.
+      - model_cache:/opt/models
 
   # Project 5: AI Decision System
   ai-decision-system:
@@ -190,5 +235,7 @@ services:
 volumes:
   postgres_data:
   redis_data:
-  whisper_models:
-  sentence_transformers_models:
+  # Whisper and sentence-transformers weights, both under /opt/models. Replaces
+  # whisper_models and sentence_transformers_models, which were mounted at
+  # /root/.cache paths that the unprivileged container process never touched.
+  model_cache:

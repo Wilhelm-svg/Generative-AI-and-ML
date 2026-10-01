@@ -50,11 +50,15 @@ jobs:
       - run: npm test --workspace=shared
 
   # ── Reviewed services ────────────────────────────────────────────────────
-  # The copilot and the planning agent are held to the full gate: lint, format,
-  # type-check of source *and* tests, build, and enforced coverage thresholds.
-  # They are a separate job from the remaining services so that their status is
-  # legible on its own rather than being averaged with code that has not yet had
-  # the same treatment.
+  # The copilot, the planning agent and the automation system are held to the
+  # full gate: lint, format, type-check of source *and* tests, build, and
+  # enforced coverage thresholds. They are a separate job from the remaining
+  # services so that their status is legible on its own rather than being
+  # averaged with code that has not yet had the same treatment.
+  #
+  # The multimodal service is held to the same shape of gate in `test-python`
+  # below; it is a separate job only because it is Python and needs a different
+  # toolchain, not because it is held to a lower bar.
   #
   # No provider API keys are supplied here. The unit suites are designed to run
   # offline and their vitest configs pin the classifier and search provider to
@@ -108,9 +112,9 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   # ── Remaining services ───────────────────────────────────────────────────
-  # These have not yet been through the review the two services above received,
-  # so they run their own tests without the full gate. They are deliberately a
-  # separate job rather than removed: a failure here should be visible, but it
+  # Project 5 has not yet been through the review the four services above
+  # received, so it runs its own tests without the full gate. It is deliberately
+  # a separate job rather than removed: a failure here should be visible, but it
   # should not make the reviewed services' status unreadable.
   test-node-pending-review:
     name: Test ${{ matrix.project }} (pending review)
@@ -205,20 +209,92 @@ jobs:
         env:
           JWT_SECRET: ci-integration-secret
 
+      # The Python service had the same defect, for the same reason: its only
+      # INSERT named `url` where the schema declares `video_url`, wrote a
+      # `highlights` column that does not exist, and omitted `status`, which is
+      # NOT NULL with a CHECK and no default. Every write failed and every unit
+      # test passed, because they mocked the database.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pythonProject/multimodal-intelligence-app/requirements-ci.txt
+
+      - name: Install multimodal-intelligence-app
+        run: pip install -r requirements-ci.txt
+        working-directory: pythonProject/multimodal-intelligence-app
+
+      - name: Integration tests (multimodal-intelligence-app)
+        run: pytest tests/test_db_integration.py -m integration -q
+        working-directory: pythonProject/multimodal-intelligence-app
+        env:
+          GROQ_API_KEY: ci-not-a-real-key
+          JWT_SECRET: ci-integration-secret
+
 
   # ── Python service ───────────────────────────────────────────────────────
+  # Held to the same shape of gate as the Node services: lint, format, type check,
+  # then tests with an enforced coverage floor.
+  #
+  # What this replaced ran `pip install fastapi uvicorn pytest hypothesis
+  # python-multipart` — five unpinned packages, a different set from both the
+  # Dockerfile and requirements.txt — and then `pytest tests/ -v` with no lint, no
+  # type check and no coverage gate. It also set no environment, while app/main.py
+  # called sys.exit(1) at import when GROQ_API_KEY and DATABASE_URL were unset, so
+  # the suite could not even be collected. This job has never been green.
   test-python:
-    name: Test multimodal-intelligence-app
+    name: Gate multimodal-intelligence-app
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pythonProject/multimodal-intelligence-app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install fastapi uvicorn pytest hypothesis python-multipart
-        working-directory: pythonProject/multimodal-intelligence-app
-      - run: python -m pytest tests/ -v
-        working-directory: pythonProject/multimodal-intelligence-app
+          cache: pip
+          cache-dependency-path: pythonProject/multimodal-intelligence-app/requirements-ci.txt
+
+      # requirements-ci.txt, not requirements.txt: it omits torch, whisper and
+      # sentence-transformers (~2GB) which this gate does not need. mypy has
+      # ignore_missing_imports overrides for all three and the tests stub them.
+      # Those paths are exercised by the smoke run against the built image.
+      - name: Install
+        run: pip install -r requirements-ci.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Format check
+        run: black --check .
+
+      # Source, tests and the evaluation harness, matching the Node services'
+      # "source and tests" step and this service's own gate.sh. The tests were
+      # not type-checked before, and two of them were calling helpers with
+      # arguments that did not typecheck; the harness is included because it
+      # imports the service's own modules and decides whether a release ships.
+      - name: Type check (source)
+        run: mypy app
+
+      - name: Type check (tests)
+        run: mypy tests
+
+      - name: Type check (evaluation harness)
+        run: mypy scripts
+
+      - name: Test
+        run: pytest -q --cov=app --cov-report=term-missing
+
+      # The coverage floor, enforced separately and deliberately.
+      #
+      # pytest-cov prints "FAIL Required test coverage of 85.0% not reached" and
+      # then exits 0, so the step above reported success at 84.76%. The floor in
+      # pyproject.toml was a comment. `coverage report` reads the same
+      # `fail_under` — the threshold still lives in one place — and its CLI
+      # contract is to exit non-zero below it.
+      - name: Coverage floor
+        run: coverage report
 
   # ── Database schema ──────────────────────────────────────────────────────
   schema:
@@ -281,6 +357,11 @@ jobs:
           - enterprise-ai-copilot
           - ai-planning-agent
           - ai-automation-system
+          # Added with the Project 4 work. This image had never been built at all
+          # — it COPYed a static/ directory that does not exist — so it had never
+          # been scanned either, and it is the one image that installs a large
+          # third-party Python dependency tree.
+          - multimodal-intelligence-app
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -301,9 +382,9 @@ jobs:
   # cannot run on every push. They are the measurements the READMEs quote, and
   # this job is how those numbers are reproduced on demand.
   #
-  # The job builds up to all three reviewed services running at once, then
+  # The job builds up to all four reviewed services running at once, then
   # finishes with the cross-service contract suite — the only test that can
-  # assert the three agree with each other rather than each being internally
+  # assert the four agree with each other rather than each being internally
   # consistent.
   evaluate:
     name: Evaluation harnesses and contracts
@@ -396,8 +477,67 @@ jobs:
         env:
           BASE_URL: http://localhost:4001
 
+      # ── Project 4 ────────────────────────────────────────────────────────
+      # Run from its image rather than from source, because the service imports
+      # whisper and torch at module load — roughly 2GB of wheels that the runner
+      # would otherwise install just to start a process. The image already has
+      # them, and `--network host` lets it reach the Postgres service container
+      # on localhost.
+      #
+      # The harness itself runs on the runner against requirements-ci.txt, which
+      # is deliberately possible: it imports only db, config, llm, security and
+      # summarizer, none of which pull in whisper or sentence-transformers. The
+      # alternative — copying scripts/ and the fixtures into the image — would
+      # put test assets in a production image, which is exactly what removing
+      # pytest from that image was about.
+      - name: Build the multimodal image
+        run: docker build -f multimodal-intelligence-app/Dockerfile -t multimodal-intelligence-app:eval .
+
+      - name: Start the multimodal service
+        run: |
+          docker run -d --name multimodal --network host \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e GROQ_API_KEY="$GROQ_API_KEY" \
+            -e JWT_SECRET="$JWT_SECRET" \
+            -e ENABLE_DEMO_TOKEN_ENDPOINT=true \
+            multimodal-intelligence-app:eval
+          npx --yes wait-on -t 180000 http://localhost:8000/health
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pythonProject/multimodal-intelligence-app/requirements-ci.txt
+
+      - name: Install the harness dependencies
+        run: pip install -r requirements-ci.txt
+        working-directory: pythonProject/multimodal-intelligence-app
+
+      # Enforces its own gates: answer accuracy, correct refusal rate on
+      # unanswerable questions, judged groundedness, summary-contract compliance,
+      # injection resilience and 100% of the guardrail cases refused.
+      - name: Answer-quality evaluation
+        run: python scripts/evaluate.py
+        working-directory: pythonProject/multimodal-intelligence-app
+        env:
+          BASE_URL: http://localhost:8000
+
+      # Whatever the harness measured, win or lose. The report names the specific
+      # questions that missed, which is the part worth keeping off the console.
+      - name: Upload the evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: multimodal-eval-report
+          path: /tmp/multimodal-eval-report.md
+          if-no-files-found: warn
+
+      - name: Multimodal service logs
+        if: failure()
+        run: docker logs multimodal
+
       # ── Cross-service contracts ──────────────────────────────────────────
-      # This runs here rather than in its own job because it needs all three
+      # This runs here rather than in its own job because it needs all four
       # services live at once, and they are already running by this point.
       # Standing up a second copy of the stack to assert the same thing would
       # double the cost of a manual run for nothing.
@@ -406,9 +546,15 @@ jobs:
       # two of its assertions submit a real document and wait for a real model to
       # answer, which is exactly the part worth asserting and exactly the part
       # that cannot run on every push without a key and a bill.
+      #
+      # Note that every service here shares one JWT_SECRET, set at job level.
+      # That is not incidental: the replay assertions exist to show the `iss`
+      # claim is what makes a token non-portable, and they only mean that when
+      # the signature would otherwise verify everywhere.
       - name: Cross-service contract tests
         run: npm test --workspace=tests
         env:
           COPILOT_URL: http://localhost:4002
           AGENT_URL: http://localhost:4003
           AUTOMATION_URL: http://localhost:4001
+          MULTIMODAL_URL: http://localhost:8000

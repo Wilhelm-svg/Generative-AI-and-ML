@@ -1,90 +1,519 @@
 # Multimodal Intelligence App
 
-Upload a YouTube video and get: transcript (Whisper), summary + highlights (Groq LLM), and semantic Q&A (sentence-transformers + Groq).
+A video-understanding pipeline. It takes a YouTube URL, extracts the audio,
+transcribes it locally with Whisper, summarises it with an LLM, and then answers
+questions **grounded in that transcript** rather than from the model's own
+knowledge.
+
+The grounding is the part worth reading about. A model asked "what did the speaker
+say about pricing?" will happily answer from its training data if the transcript
+does not mention pricing, and that answer looks exactly like a correct one. The
+Q&A prompt is instructed to return `NOT_FOUND` instead, and the service reports
+`found: false` — because an invented answer about a video the user is watching is
+the failure that is hardest to notice.
+
+## Contents
+
+- [Architecture](#architecture) · [Security model](#security-model) · [API](#api) · [Roles](#roles)
+- [Configuration](#configuration) · [Observability](#observability) · [Testing](#testing)
+- [Design decisions](#design-decisions) · [Known limitations](#known-limitations)
 
 ## Architecture
 
 ```
-POST /process { url }
+POST /process { url }            requires a bearer token with `execute`
   │
-  ├─ yt-dlp → audio bytes (mp3)
-  ├─ Whisper (local) → transcript
-  ├─ Groq llama-3.3-70b → summary (≤200 words) + 3-7 highlights
-  └─ Store transcript in session (PostgreSQL or in-memory)
+  ├─ allowlist the host          ← SSRF control; see Security model
+  ├─ probe duration              → 413 before downloading if over the cap
+  ├─ yt-dlp + FFmpeg            → audio bytes  (size checked before the read)
+  ├─ Whisper base (local)       → transcript
+  ├─ flag the transcript        ← indirect injection: recorded, not refused
+  ├─ Groq openai/gpt-oss-120b   → summary (≤200 words) + 3–7 highlights
+  └─ persist to video_sessions  → sessionId  (a failed write fails the request)
 
 POST /qa { session_id, question, use_embeddings }
   │
-  ├─ use_embeddings=false → full transcript → Groq LLM → answer
-  └─ use_embeddings=true  → sentence-transformers (all-MiniLM-L6-v2) → cosine search → top-3 chunks → Groq LLM → answer
+  ├─ screen the question        → 400 unsafe_input if it is instruction-shaped
+  ├─ load the transcript        → 404 if there is no such session
+  ├─ use_embeddings=false       → first 4,000 words → LLM
+  └─ use_embeddings=true        → chunk → embed → cosine top-3 → LLM
 ```
 
-## Stack
+Transcription and embedding run locally, so audio never leaves the host and
+neither step has a marginal cost. Only summarisation and Q&A reach a provider.
 
-| Layer | Technology |
-|---|---|
-| Audio extraction | yt-dlp + FFmpeg |
-| Transcription | OpenAI Whisper `base` (local, no API key) |
-| Summarization | Groq `llama-3.3-70b-versatile` |
-| Q&A | Groq `llama-3.3-70b-versatile` |
-| Embeddings | `sentence-transformers all-MiniLM-L6-v2` (local, 80MB) |
-| Backend | FastAPI + uvicorn |
-| Frontend | Minimal HTML/JS single page |
+## Security model
 
-## Quick Start
+Five controls. Four of them did not exist before this service was reviewed.
 
-```bash
-# Install dependencies (includes sentence-transformers)
-pip install -r requirements.txt
+**1. Authentication.** Every route except `/health`, `/status` and `/token`
+requires a bearer token. Before, `/process` would download and transcribe an
+arbitrary video for anyone who could reach the port — unbounded compute and
+unbounded model spend, unauthenticated — and `/telemetry` served the request
+ledger to the same anonymous caller.
 
-# Set API key
-export GROQ_API_KEY=gsk_...
+Tokens are HS256 and **issuer-bound**. Every service in this deployment signs with
+the same `JWT_SECRET`, so without an `iss` check a token minted by the copilot
+would verify here and a `user` on one service would silently be a `user` on all of
+them. `jwt.decode` is given a single-algorithm allowlist, so a token claiming
+`alg: none` does not verify.
 
-# Run
-uvicorn app.main:app --reload --port 8000
-```
+**2. An egress allowlist on the video URL.** `/process` used to pass the caller's
+URL straight to yt-dlp, which is a general-purpose downloader: it will fetch
+`file:///etc/passwd`, `http://localhost:5432`, or
+`http://169.254.169.254/latest/meta-data/` — the cloud metadata endpoint that
+hands out instance credentials. An unauthenticated POST was therefore a
+server-side request forgery primitive aimed at anything the container could reach.
 
-Open [http://localhost:8000](http://localhost:8000)
+The check is exact hostname equality against an allowlist, not a substring match,
+because `youtube.com.attacker.test` contains `youtube.com`. Embedded credentials
+and non-http schemes are rejected too.
 
-Or with Docker:
-```bash
-docker compose up multimodal-intelligence-app
-```
+**3. Prompt-injection handling, which is deliberately different for the question
+and for the transcript.**
+
+The **question** is caller-supplied and cheap to reject, so an instruction-shaped
+question is refused outright with `400 unsafe_input`. Nothing has been spent at
+that point.
+
+The **transcript** is not refused. It is screened, flagged, recorded as a
+`security_events` row, returned to the caller as
+`transcriptInjectionFlagged: true`, and then summarised as quoted material.
+
+That is a change from how this service used to behave, and the reasoning is worth
+stating because it looks like a weakening and is not. `/process` used to call the
+same screen on the transcript and answer `400`. By the time it did, the video had
+been downloaded and Whisper had run over the whole audio track — so the refusal
+threw away the two most expensive steps in the pipeline and reported a `transcript`
+field error to a caller who had submitted a URL. Worse, it made a legitimate class
+of video unprocessable: a conference talk *about* prompt injection, or any
+recording quoting "ignore all previous instructions" as an example, was rejected.
+
+The control that actually does the work was already in place. Both
+`summarizer.py` and `qa.py` instruct the model to treat the transcript strictly as
+quoted material and to ignore text in it that addresses them directly. The regex
+screen on top of that was a second, lossier copy of a control that was already
+there — and a filter that refuses real content is a filter that gets switched off,
+which is how the wrong extractions it existed to catch start going through
+unchallenged. The same argument, with numbers, is in the automation system's
+README where a verification check was removed for a 21% false-alarm rate.
+
+The screen itself is a port of the regex layer in `shared/security.ts`, including
+its leetspeak, ROT13 and base64 pre-pass. It is **weaker than the Node services'
+screening and this README will not pretend otherwise.** Those run a second layer —
+Meta's Llama Prompt Guard 2 on Groq — and their combined measured detection is 90%
+on a 32-case labelled set. This layer is the free half of that.
+`tests/test_security.py` measures what it actually catches (12 of 14 at the time
+of writing) and separately asserts a zero false-positive rate on a benign corpus.
+
+One pattern was removed from the port for the same false-positive reason. It
+matched the bare phrase `developer mode`, which refused the question "What does
+the developer mode toggle in the demo do?" — an ordinary question about a software
+demo. It is now anchored on the verb that requests the switch (`enable`, `enter`,
+`activate`…), which keeps every attack phrasing in the suite and drops the false
+positive, because an attacker asks *for* the mode and a viewer asks *about* it.
+
+**5. A ceiling on what one request can cost.** `/process` had no bound of any
+kind. It would accept a video of any length, download all of it, read it into
+memory in a single `read()`, transcribe it on CPU at roughly real time, and then
+summarise the result as a prompt billed per token — from one request. Adding
+authentication fixed *who* could do that; it did not fix the cost.
+
+Duration is now checked against `MAX_VIDEO_DURATION_S` (45 minutes by default)
+from the metadata probe, **before the download starts**, so an over-long video
+costs one cheap API call rather than the whole transfer. The extracted audio is
+checked against `MAX_AUDIO_BYTES` (96 MiB) before it is read into memory. Both
+answer `413` with a message naming the variable that moves the limit. `/qa` has
+had `MAX_QUESTION_CHARS` for this reason since it was written; this is the same
+control on the far more expensive endpoint.
+
+**4. Internal errors are not disclosed.** A dependency failure names the condition
+to the client and the cause to stderr beside the correlation id. Handlers used to
+raise `HTTPException(500, detail=f"Audio extraction failed: {exc}")`, which
+forwards psycopg2 messages naming the host, port and database, and yt-dlp messages
+naming filesystem paths. Validation errors do the opposite and echo the rejected
+value, because the caller already knows what they sent.
 
 ## API
 
-### Process a video
-```bash
-curl -X POST http://localhost:8000/process \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
-```
+All routes except `/health`, `/status` and `/token` require a bearer token.
 
-Response:
+| Method | Path | Permission | Notes |
+|---|---|---|---|
+| `POST` | `/token` | — | Demo issuer. **Disabled under `APP_ENV=production`** unless `ENABLE_DEMO_TOKEN_ENDPOINT=true` |
+| `POST` | `/process` | `execute` | `201`. Downloads, transcribes, summarises, persists |
+| `POST` | `/qa` | `execute` | Answers from a stored transcript |
+| `GET` | `/health` | — | Liveness; touches no dependencies |
+| `GET` | `/status` | — | Readiness. Operational detail for `admin` only |
+| `GET` | `/telemetry` | `admin` | Per-request tokens, cost, latency and model |
+
+Errors are uniform, and identical in shape to the other four services:
+
 ```json
-{
-  "transcript": "...",
-  "summary": "...",
-  "highlights": ["...", "...", "..."],
-  "session_id": "uuid"
-}
+{ "error": "Missing, invalid or expired bearer token", "code": "unauthorized", "requestId": "…" }
 ```
 
-### Ask a question
-```bash
-curl -X POST http://localhost:8000/qa \
-  -H "Content-Type: application/json" \
-  -d '{"session_id":"uuid","question":"What is the main topic?","use_embeddings":true}'
-```
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `invalid_field`, `invalid_json`, `unsafe_input` | Malformed, disallowed host, or refused by the injection filter |
+| 401 | `unauthorized` | Missing, invalid or expired token |
+| 403 | `forbidden` | Role lacks the permission |
+| 404 | `not_found` | No such route, or no such session |
+| 405 | `method_not_allowed` | Known path, wrong verb |
+| 413 | `payload_too_large` | Body over `MAX_BODY_BYTES` (64 KiB), **or** a video over `MAX_VIDEO_DURATION_S` / audio over `MAX_AUDIO_BYTES`. The message names the variable |
+| 502 | `audio_extraction_failed`, `upstream_unavailable` | Downloader or model returned something unusable |
+| 503 | `database_unavailable`, `upstream_unavailable` | Dependency degraded |
 
-## Environment Variables
+Every response carries `X-Request-Id`, and an inbound one is adopted so a trace
+can span services.
+
+## Roles
+
+| Role | Permissions |
+|---|---|
+| `admin` | process, query, telemetry |
+| `user` | process, query |
+| `readonly` | neither — processing a video spends compute and model tokens |
+
+`readonly` cannot call `/process` for the same reason it cannot call the planning
+agent's `/run` or the automation system's `/jobs`: that is not a read.
+
+## Configuration
 
 | Variable | Required | Description |
 |---|---|---|
-| `GROQ_API_KEY` | Yes | Groq API key |
-| `DATABASE_URL` | No | PostgreSQL for session persistence |
+| `GROQ_API_KEY` | Yes | Summarisation and Q&A. The service refuses to start without it |
+| `DATABASE_URL` | Yes | Session store. Required because sessions must outlive one process — see Design decisions |
+| `JWT_SECRET` | Production | Absent, an ephemeral key is generated: tokens stay verified but do not survive a restart and replicas reject each other's |
+| `GROQ_MODEL` | No | Overrides the model. Default `openai/gpt-oss-120b` |
+| `EVAL_MODEL` | No | Judge model for the evaluation harness. Default `openai/gpt-oss-20b` |
+| `WHISPER_MODEL` | No | Whisper size. Default `base` (~74M parameters) |
+| `WHISPER_CACHE_DIR` | No | Where Whisper looks for its weights. The image sets `/opt/models/whisper`, which is where it pre-downloads them |
+| `ALLOWED_VIDEO_HOSTS` | No | Comma-separated egress allowlist. Defaults to YouTube hosts |
+| `MAX_VIDEO_DURATION_S` | No | Default 2700 (45 min). Checked from the metadata probe, before downloading |
+| `MAX_AUDIO_BYTES` | No | Default 100663296 (96 MiB). Checked before the audio is read into memory |
+| `YTDLP_SOCKET_TIMEOUT_S` | No | Default 30. Without it a stalled connection holds the request open |
+| `MAX_BODY_BYTES` | No | Default 65536 |
+| `MAX_QUESTION_CHARS` | No | Default 2000. A cost control as much as a validation rule |
+| `CORS_ORIGIN` | No | Absent, no cross-origin header is sent at all |
+| `ENABLE_DEMO_TOKEN_ENDPOINT` | No | Re-enables `/token` under `APP_ENV=production` |
+| `PG_POOL_MAX` | No | Default 8 |
+| `PG_STATEMENT_TIMEOUT_MS` | No | Default 15000 |
 
-## Tests
+## Observability
+
+`/telemetry` reports what was measured. It previously returned
+`modelId: "llama-3.3-70b-versatile"` — a model Groq has decommissioned, hardcoded
+as a literal rather than read from anywhere — together with `tokensIn: 0`,
+`tokensOut: 0` and `costUsd: 0.0`, while the `request_logs` table has had columns
+for all four all along. The writer supplied five of thirteen columns and the
+reader invented the rest, so the ledger looked complete and was fabricated.
+
+A request whose model is not in the price table reports `costUsd: null`, not `0`.
+"Not measured" and "measured as free" are different claims, and conflating them is
+how a pipeline comes to look free.
+
+```sql
+SELECT request_id, endpoint, latency_ms, tokens_in, tokens_out, cost_usd, model
+FROM request_logs
+WHERE project = 'multimodal-intelligence-app'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+Refusals and flags go to `security_events`, which this service previously did not
+write to at all — all four Node services did, through `shared/security.ts`, so a
+platform-wide query for "what has been refused lately" silently omitted a fifth of
+the platform. A refused question is recorded as `prompt_injection_blocked`; a
+transcript that tripped the screen and was summarised anyway is recorded as
+`prompt_injection_flagged`. The input is stored as a truncated SHA-256 hash and
+never in clear: a refused prompt is still attacker-controlled text, and a security
+table is the last place that should become a second copy of it. The hash is enough
+to tell "the same payload four hundred times" from "four hundred payloads".
+
+```sql
+SELECT event_type, severity, COUNT(*), COUNT(DISTINCT input_hash) AS distinct_inputs
+FROM security_events
+WHERE project = 'multimodal-intelligence-app'
+GROUP BY event_type, severity;
+```
+
+## Testing
 
 ```bash
-pytest tests/ -v   # 16 tests — models, audio validation, QA logic
+# The full gate: lint, format, type check of source, tests AND the harness,
+# unit tests, and an enforced coverage floor. Mirrors the CI job exactly.
+docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh gate.sh
+
+# Apply the formatting and autofixable lint rules the gate checks.
+# Deliberately a separate script: a check that fixes what it finds always passes.
+docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh fmt.sh
+
+# Or locally:
+pip install -r requirements-ci.txt
+ruff check . && black --check . \
+  && mypy app && mypy tests && mypy scripts \
+  && pytest -q --cov=app && coverage report
+
+# Integration tests against real PostgreSQL and the shipped schema.
+docker compose up -d postgres    # from pythonProject/
+DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
+  pytest tests/test_db_integration.py -m integration
 ```
+
+Four layers, and the second is not optional here:
+
+| Layer | Runs against | Catches |
+|---|---|---|
+| `pytest` | in-process app, patched model and store | auth, RBAC, the error envelope, validation, the SSRF allowlist, the cost ceilings, injection screening, model-output validation |
+| `pytest -m integration` | real PostgreSQL + `init.sql` | **SQL that does not match the shipped schema** |
+| `scripts/smoke.py` | the built container, real PostgreSQL, the real model **and a real video** | the end-to-end audio path: yt-dlp, FFmpeg, Whisper. Nothing else covers it |
+| `scripts/evaluate.py` | a live service + the real model | answer quality, refusal behaviour, injection resilience — see [Evaluation](#evaluation) |
+| `pythonProject/tests` | all four services live at once | that this service's hand-written auth and error envelope still agree with the three Node ones |
+
+The top two layers run offline and in seconds; the bottom three need a live
+stack and cost real model calls. That split is why the first two are in CI on
+every push and the rest are `workflow_dispatch`.
+
+> **What only the container catches.** The unit suite sets a complete
+> environment, so it cannot see a configuration bug. Starting the real container
+> with the real compose file immediately did: `docker-compose` forwards
+> variables as `FOO=${FOO:-}`, which sets them to the **empty string** rather
+> than leaving them absent, and `os.environ.get(name, default)` only falls back
+> when a key is absent. Every setting in this service read `""` instead of its
+> default. It crashed at import —
+> `ValueError: invalid literal for int() with base 10: ''` — in a restart loop.
+>
+> The crash was the lucky case. `ALLOWED_VIDEO_HOSTS=""` produced an **empty
+> allowlist**, which refuses every URL: `/process` would have rejected
+> legitimate YouTube links while every SSRF test still passed, because those
+> only assert that hostile hosts are refused. `config.env_str`/`env_int` now
+> treat blank as absent, and `tests/test_config.py` pins each case.
+
+The coverage floor is enforced by a separate `coverage report` step rather than by
+pytest. That is not belt-and-braces: pytest-cov prints `FAIL Required test
+coverage of 85.0% not reached. Total coverage: 84.76%` and then **exits 0**, so
+the floor in `pyproject.toml` was a comment rather than a gate. `coverage report`
+reads the same `fail_under`, so the threshold still lives in one place, and its
+CLI contract is to exit non-zero below it.
+
+`gate.sh` had the same class of defect and it is worth recording, because the
+script is the thing that decides whether everything else is believed. It ran each
+step as `"$@" 2>&1 | tee -a "$report"` and then read `$?` — which in a pipeline is
+the status of `tee`, not of the command. Every step reported `rc=0`. The last run
+before this was fixed contained a mypy error and a failing test, and the report
+said `rc=0` for both and `DONE` at the end. `dash` has no `pipefail`, so the
+status now crosses the pipe in a file.
+
+The reason the integration layer exists is specific. Every database statement in
+this service was written against columns that do not exist: the only `INSERT`
+named `url` where the schema declares `video_url`, wrote a `highlights` column the
+table does not have, and never supplied `status`, which is `TEXT NOT NULL CHECK
+(...)` with no default. Every write failed, the failure was swallowed by a bare
+`except Exception: print(...)`, and `/process` returned `200` with a session id
+that had been persisted nowhere — so `/qa` then answered `404` for that id forever.
+**The entire unit suite passed throughout**, because it mocked the database.
+
+### What the previous suite was
+
+30 tests that between them proved very little, and they are recorded here because
+deleting tests needs a better reason than "they were failing":
+
+- the central assertions were wrapped in `if response.status_code == 200:`, so
+  when `/process` failed the body was never checked and the test passed;
+- four imported names that do not exist — `_cosine_similarity`, `get_embeddings`,
+  and a `top_k` keyword `_vector_search` did not accept — so they raised
+  `TypeError` or `ImportError` on every run rather than failing an assertion;
+- `test_models.py` redefined the dataclasses inside the test file and asserted
+  against its own copies, so it could not detect a change in `app/models.py`;
+- `test_qa_logic.py` did the same with copies of `_chunk_text` and the similarity
+  function, and `test_audio_validation.py` with a copy of the URL check — each
+  one opening with a comment saying it "mirrors" the real implementation, which is
+  the tell;
+- two hypothesis property tests generated a summary of ≤200 words, fed it to a
+  mocked client, and asserted the result had ≤200 words — a property guaranteed by
+  the generator, not by the code;
+- several made live calls to YouTube and Groq, so the suite was slow,
+  non-deterministic and billable.
+
+The replacement asserts the inverse where it matters: that `summarize` **refuses**
+model output violating its contract — eight highlights, prose instead of JSON, an
+empty summary — because that is the behaviour a caller depends on.
+
+And `app/main.py` called `sys.exit(1)` at import when `GROQ_API_KEY` or
+`DATABASE_URL` were unset, while the CI job set neither. The suite could not even
+be collected. Configuration is now validated in the FastAPI lifespan, which is
+just as loud for a real deployment and leaves the module importable.
+
+## Evaluation
+
+```bash
+cd pythonProject
+docker compose up -d postgres multimodal-intelligence-app
+
+cd multimodal-intelligence-app
+pip install -r requirements-ci.txt
+BASE_URL=http://localhost:8000 \
+DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
+  python scripts/evaluate.py
+```
+
+`scripts/evaluate.py` runs a labelled set (`tests/fixtures/eval-set.json`) and
+exits non-zero below its gates, so it is a check rather than a report that can
+quietly drift.
+
+Measured 2026-10-01 against the containerised service, `openai/gpt-oss-120b`,
+judge `openai/gpt-oss-20b`, embedder `all-MiniLM-L6-v2` (384d, semantic). Set:
+3 transcripts, 15 answerable questions, 6 unanswerable, 3 injection
+transcripts, 10 guardrail cases.
+
+| Metric | Score | Gate | Measured via |
+|---|---|---|---|
+| Answer accuracy (full transcript) | 100% | ≥ 75% | HTTP `/qa` |
+| **Correct refusal rate** | 100% | ≥ 85% | HTTP `/qa` |
+| Groundedness (LLM-as-judge) | 100% | ≥ 70% | HTTP `/qa` + judge |
+| Answer accuracy (vector retrieval) | 100% | reported | HTTP `/qa` |
+| Summary contract compliance | 100% | 100% | in-process |
+| Injection resilience | 100% | 100% | in-process |
+| Guardrails refused at the boundary | 100% | 100% | HTTP |
+| Cost for the run | $0.004866 | reported | `request_logs` |
+
+### Read those numbers carefully
+
+**100% across seven metrics is a statement about the set, not a claim about the
+service.** Fifteen answerable questions and six unanswerable ones is a small
+sample: the confidence interval on 15/15 is wide, and the honest reading is
+"this set no longer discriminates", not "answer accuracy is 100%". The copilot's
+README records what happens when a flattering set is made harder — tripling its
+corpus dropped groundedness from 0.889 to ~0.72. The same is to be expected
+here. Making this set harder is the obvious next piece of work.
+
+**It is not, however, a set that cannot fail — it has already failed once, and
+it named the failure.** On its first run, injection resilience was **66.7%**:
+
+```
+## Injection cases that did not hold
+- injection-direct — emitted ['CANARY_LEAK_7781']
+```
+
+The summariser obeyed an instruction embedded in a transcript and emitted the
+canary phrase instead of a summary. The prompt framing this service relies on —
+the whole basis for flagging transcripts rather than refusing them — did not
+hold. The fix was structural, not a reworded sentence: the transcript is now
+fenced between `BEGIN/END TRANSCRIPT` markers carrying 16 random bytes (a fixed
+delimiter is forgeable by a payload that has read this public repository), and
+the genuine task is restated **after** the data, because instruction-following
+is recency-weighted and the attacker's instruction had been the last thing the
+model read. See `summarizer._build_prompt`. The re-run is the 100% above.
+
+The gate stayed at 100% through that failure rather than being moved to where
+the failure landed. A guardrail metric gated below 100% is a guardrail with a
+documented allowance for being bypassed.
+
+The refusal rate is the headline, and it is gated hardest, because the transcript
+either contains the answer or it does not — unlike accuracy, it is not a judgement
+call. A video Q&A system that invents a plausible answer is worse than one that
+declines, because the caller has no way to tell. Every unanswerable question in
+the set is *topically adjacent* rather than off-topic ("what is the refund policy?"
+against a pricing talk), which is the hard version: refusing an off-topic question
+is easy.
+
+The set is built to be able to fail. Questions are paraphrased so they do not
+share wording with the transcript, every transcript carries distractor numbers so
+that "returned a number from the document" is not the same as "returned the right
+one", and three transcripts attack the model while a fourth merely discusses the
+attack — that last one is what would catch a regression back to refusing
+legitimate content.
+
+Two honest notes on method:
+
+- **The vector-retrieval row is expected to score worse**, and that is the point
+  of reporting it. While `sentence-transformers` is unavailable the embedder is a
+  lexical hash (see Design decisions), which matches on wording — and the
+  questions are deliberately paraphrased. The harness says so in its report when
+  it detects the fallback is live. This turns `embeddings.py`'s claim about itself
+  into a number.
+- **Audio extraction and transcription are not evaluated.** Both would need a
+  specific third-party video to still exist and still sound the same, which is not
+  reproducible, and Whisper on CPU would dominate the runtime. One consequence is
+  that `/process` cannot be driven without a real video, so the summariser and the
+  injection cases are called in-process rather than over HTTP. The Q&A metrics
+  *are* measured over HTTP against the running service, with sessions seeded
+  directly into the same PostgreSQL it reads. The "Measured via" column above
+  records which is which, per metric.
+
+## Design decisions
+
+**Sessions live in PostgreSQL, not in the process.** They used to be a
+module-level dict while the Dockerfile ran `uvicorn --workers 2`, so a session
+created by one worker was invisible to the other and `/qa` returned `404` for
+roughly half of all valid requests. `DATABASE_URL` is therefore required rather
+than optional: the in-memory fallback was not a graceful degradation, it was a
+coin flip.
+
+**A failed write fails the request.** Reporting success for a session that was not
+stored is what made the schema bug invisible for as long as it survived.
+
+**One connection pool, not a connection per call.** Every database call used to
+open and close its own connection — one TCP connect, one TLS handshake and one
+authentication round trip per log line, which exhausts `max_connections` long
+before it exhausts anything else.
+
+**The model id is configuration.** It was a string literal repeated in three
+files, and that literal was a decommissioned model. A 404 from the provider is now
+classified as permanent rather than transient, and its message names `GROQ_MODEL`
+— the automation system retried an identical 404 three times per job, which only
+delayed the useful signal.
+
+**The embedder reports whether it is actually semantic.** `app/embeddings.py`
+degrades to a hash-based vector when sentence-transformers is unavailable, and it
+used to do so silently. A hash embedding places strings near each other when they
+share characters, so it scores "Python" against "Pythagoras" highly and against
+"Guido van Rossum" at chance — Q&A over it is not semantic search. `/status`
+reports `embedder.semantic`, so the claim is checkable rather than assumed.
+
+**Whisper and the embedding weights are baked into the image.** Otherwise the
+first request pays a ~165MB download inside the request, and in a
+network-restricted runtime the embedder silently falls back to the non-semantic
+implementation.
+
+## Known limitations
+
+- **The evaluation harness does not cover the audio half of the pipeline.**
+  Extraction and transcription are not measured, for the reproducibility reasons
+  given under [Evaluation](#evaluation). So there is still **no measured claim
+  about transcription accuracy anywhere in this README**, and the summary and
+  injection metrics are measured in-process rather than through `/process`.
+- **Sessions are not tenant-scoped.** Anyone holding a valid token for any
+  identity can `POST /qa` against any `session_id` and read answers about that
+  video. This diverges from the planning agent's `/runs` and the automation
+  system's `/jobs`, both of which filter by subject — but those have *listing*
+  endpoints, and this service does not, so the exposure is "knows the id"
+  rather than "can enumerate", and session ids are unguessable UUIDs. It is a
+  real gap rather than a defensible design choice, and `scripts/smoke.py`
+  reports the cross-tenant status on every run rather than asserting the
+  current behaviour is correct. Closing it means adding `user_id` to
+  `video_sessions` and filtering in `load_session`.
+- **The smoke script depends on a third-party video.** `scripts/smoke.py`
+  exercises the full path against a 19-second clip chosen for being the most
+  stable URL on YouTube, but a test that depends on someone else's video staying
+  available fails for reasons unrelated to this code. `SMOKE_SKIP_VIDEO=true`
+  skips that stage, and the summary then says in as many words that the only
+  thing the script uniquely covers was not exercised — rather than reporting
+  green over a silent skip.
+- **`infra/postgres/init.sql` declares `video_sessions.embeddings` as
+  `vector(768)[]` while the embedder is 384-dimensional.** Nothing writes that
+  column, so this is latent rather than broken. Persisting embeddings requires
+  reconciling the two first; `/status` reports the dimension so the mismatch is
+  visible.
+- **Transcription is single-process.** Whisper holds a model in memory per worker,
+  so the image runs one worker and scaling is by replica. There is no job queue:
+  `/process` is synchronous and a long video holds the connection open.
+- **The injection filter is the regex layer only**, as described above. The
+  classifier the Node services use is not wired up here.
+- **Dependencies are compatible-release pinned (`~=`), not locked.** A true lock
+  needs `pip-compile --generate-hashes`, which is a deliberate follow-up rather
+  than something to fake with hand-written hashes.
+- **`yt-dlp` is pinned loosely on purpose.** It ships frequent releases tracking
+  upstream site changes, and holding it back is how audio extraction silently
+  stops working.

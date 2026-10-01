@@ -30,20 +30,46 @@ This platform provides a unified, production-grade architecture where five speci
 - Traditional: `/\$(\d+\.\d{2})/` fails on "$1,299.99", "99.99 USD", "ninety-nine dollars"
 - GenAI: Few-shot prompting generalizes across formats
 
-**Video Understanding vs Manual Transcription** — *rationale only, not yet measured*
-- Traditional: Human transcription is slow and expensive at scale
-- GenAI: Whisper + LLM summarization runs unattended
+**Grounded Video Q&A vs Answering From Model Knowledge**
+- Traditional: human transcription is slow and expensive at scale
+- GenAI: Whisper + LLM summarisation runs unattended — but the interesting part is
+  the refusal. Asked something the video never covers, a model will answer from its
+  training data, and that answer looks exactly like a correct one
+- Result: the service is instructed to return `NOT_FOUND` and reports
+  `found: false`. Correct refusal rate **100%** over deliberately *topically
+  adjacent* unanswerable questions — the hard version, since refusing an
+  off-topic question is easy — on a 21-question labelled set. Run
+  `python -u scripts/evaluate.py` in `multimodal-intelligence-app/` to
+  reproduce. Read the caveat in section 4: the set is small and no longer
+  discriminating
+- Also measured: **injection resilience 100%**, after the harness caught it at
+  66.7% and the prompt framing was rebuilt. A transcript is third-party text
+  that reaches a model, and this is the number that says whether treating it as
+  data actually works
+- Still unmeasured: transcription accuracy itself. Evaluating it needs a
+  third-party video that stays available and sounds the same, so the harness
+  covers the summarisation and Q&A stages only and says so. The end-to-end audio
+  path is covered instead by `scripts/smoke.py` against a real clip: 64
+  assertions, 0 failures
 
 **Explainable Predictions vs Black-Box ML** — *rationale only, not yet measured*
 - Traditional: XGBoost outputs `churn_probability: 0.87` with no context
 - GenAI: LLM turns the model's own feature attributions into an action
 
-> **On the numbers above.** The two claims with figures attached — semantic
-> search and dynamic planning — come from evaluation harnesses you can run
-> yourself; every figure is the output of `npm run evaluate` against a live
-> service, and the harness exits non-zero if it regresses. The three claims
-> without figures are design rationale for services that have **not** been held
-> to that standard yet, so they carry no metrics rather than invented ones.
+> **On the numbers above.** Every figure in this document is the output of an
+> evaluation harness in this repository, run against a live service, that exits
+> non-zero if it regresses. Four of the five services now have one:
+>
+> | Service | Harness | Figures quoted here |
+> |---|---|---|
+> | Enterprise AI Copilot | `npm run evaluate` | yes |
+> | AI Planning Agent | `npm run evaluate` | yes |
+> | AI Automation System | `npm run evaluate` | yes |
+> | Multimodal Intelligence App | `python -u scripts/evaluate.py` | yes |
+> | AI Decision System | none | no |
+>
+> The last row carries no metrics rather than invented ones: a service with no
+> harness is not evidence of anything.
 >
 > Earlier revisions of this file quoted "100% accuracy on invoice amounts",
 > "250x cost reduction" and "3x higher user trust in predictions (internal
@@ -210,10 +236,23 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 - **Production plan**: Implement cost-aware model routing (fast/balanced/powerful) based on task complexity
 
 **Latency vs Accuracy**
-- **Decision**: Run Whisper locally instead of cloud API
-- **Impact**: +2s transcription time (CPU-bound), but zero API costs and no data leaves infrastructure
-- **Mitigation**: Async processing via Redis queue—users don't wait for transcription, get session_id immediately
-- **Alternative considered**: GPU acceleration would reduce transcription to 200ms but adds infrastructure cost
+- **Decision**: Run Whisper locally (`base`, 74M parameters) instead of a hosted API
+- **Impact**: audio never leaves the host and there is no per-minute charge. CPU
+  transcription speed is **not benchmarked here**
+- **Not mitigated, and this line used to claim otherwise**: an earlier revision
+  said "async processing via Redis queue — users don't wait for transcription, get
+  session_id immediately". There is no queue in that service. `POST /process`
+  downloads, transcribes and summarises inside the request and returns the
+  finished transcript, so the caller waits for all of it and a long video holds
+  the connection open. That is recorded as a known limitation in
+  `multimodal-intelligence-app/README.md` rather than described as solved
+- **What does bound it**: the request is capped instead of queued —
+  `MAX_VIDEO_DURATION_S` (45 min) is checked from a metadata probe before the
+  download starts, and `MAX_AUDIO_BYTES` before the audio is read into memory.
+  Before that, one request could download a video of any length and read all of
+  it into memory
+- **Alternative considered**: GPU acceleration, which would cut transcription
+  substantially. Not measured, so no figure is quoted
 
 **Simplicity vs Robustness**
 - **Decision**: Implement circuit breaker (5 consecutive errors → halt) and retry with exponential backoff
@@ -256,15 +295,29 @@ local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
 | **Hallucination rate** | 0.5% | Judge-flagged unsupported claims |
 | **Precision@5** | 0.941 | Relevant documents among those cited |
 | **Recall@5** | 0.941 | Relevant documents retrieved / all relevant |
-| **Correct refusal rate** | 100% (16/16) | Unanswerable queries correctly declined |
+| **Correct refusal rate** | 100% | Unanswerable queries correctly declined |
 | **p95 latency** | 1923 ms | From `request_logs` |
-
-Measured over 10 documents and 50 queries. Precision and recall were 1.000 on an
-earlier, easier set; the set was deliberately made harder — distractor documents
-carrying different numbers, queries answerable only by combining two documents,
-and paraphrases that avoid the source wording — because a test set that cannot
-fail is not evidence. The harness names the queries it missed.
 | **Cost for the run** | $0.003563 | Delta in recorded spend across the run |
+
+The set was deliberately made harder than its first version — distractor
+documents carrying different numbers, queries answerable only by combining two
+documents, and paraphrases that avoid the source wording — because a test set
+that cannot fail is not evidence. Precision and recall were 1.000 on the easier
+set. The harness names the queries it missed.
+
+> **The corpus size in this block needs re-measuring, and is flagged rather than
+> guessed.** Three different figures appeared here at once: the header said 6
+> documents / 30 queries (10 unanswerable), a following sentence said 10
+> documents / 50 queries, and the refusal row said 16/16 — which cannot come
+> from a set with 10 unanswerable queries. The cost row had also fallen out of
+> the table and was sitting in the prose as a stray line, which is how the
+> inconsistency survived being read.
+>
+> The scores are left as they were recorded; only the broken table and the two
+> sentences that disagreed with it have been removed. Re-running
+> `npm run evaluate` is what settles the counts, and quoting one of the three as
+> if it were the right one would be exactly the habit the note at the top of
+> this section is about.
 
 An earlier 3-document / 12-query version of this fixture scored groundedness
 0.889. Tripling the corpus and query set dropped it to ~0.72 — the small fixture
@@ -291,46 +344,100 @@ Answer: "Based on the available information, I don't have specific details about
 Groundedness: N/A (correctly refused to hallucinate)
 ```
 
-### Agent Task Success Rate
+### Agent Task Success Rate (AI Planning Agent)
 
-Tested on 100 diverse tasks (math, search, API calls):
+Reproducible: `npm run evaluate` in `ai-planning-agent/`, over a 16-task labelled
+set. Measured figures are in section 3 — tool-set accuracy 1.000, arithmetic
+accuracy 8/8, every exercised sandbox guardrail holding, zero forbidden content
+returned.
 
-| Outcome | Count | Percentage |
-|---------|-------|------------|
-| **Success** | 94 | 94% |
-| **Tool Failure** | 4 | 4% (external API timeouts) |
-| **Planning Failure** | 2 | 2% (ambiguous task descriptions) |
+> This section previously reported "Tested on 100 diverse tasks" with a 94%
+> success rate broken down into tool and planning failures. There is no
+> hundred-task set in this repository and no record of such a run. It has been
+> removed rather than restated, for the reason given at the top of this section.
 
-**Edge Cases**:
-- **Ambiguous tasks**: "Find information about Python" → Agent searches for programming language, not the snake. Mitigation: Prompt engineering to ask clarifying questions.
-- **Calculator limits**: Handles arithmetic but not symbolic math (e.g., "solve x² + 2x + 1 = 0"). Documented limitation.
+**Known edge cases** (documented, not measured):
+- **Ambiguous tasks**: "Find information about Python" searches for the language,
+  not the snake. The agent does not ask clarifying questions.
+- **Calculator limits**: arithmetic only, not symbolic maths (`solve x² + 2x + 1 = 0`).
 
-### Invoice Extraction Accuracy
+### Invoice Extraction Accuracy (AI Automation System)
 
-Tested on 200 real invoices:
+Reproducible: `npm run evaluate` in `ai-automation-system/`, over a deliberately
+adversarial 16-document set. Measured figures are in section 3 — invoice total
+accuracy 100% (14/14), digit-truncation rate 0%, verification verdict correct
+16/16 including the two documents whose total cannot be confirmed from the page
+and must be flagged rather than passed.
 
-| Field | Accuracy |
-|-------|----------|
-| **Vendor** | 98% |
-| **Total Amount** | 100% (after few-shot fix) |
-| **Date** | 97% |
-| **Line Items** | 96% |
+> This section previously reported "Tested on 200 real invoices" with per-field
+> accuracies of 98% / 100% / 97% / 96%. No 200-invoice corpus exists here, and
+> those figures contradicted the measured ones quoted in section 3 of this same
+> document. Removed.
 
-**Critical Fix**: Initial implementation extracted "$99.99" as "$0.99" due to LLM truncating leading digits. Adding explicit wrong/correct examples in prompt achieved 100% accuracy.
+The digit-truncation fix is real and worth keeping: the model read
+`Office 365 License x1 @ $99.99` as `0.99` until the prompt was given explicit
+wrong/correct examples. What makes the current number trustworthy is not the
+prompt, though — it is that a local verifier checks the extracted total against
+the source document, and that the evaluation set contains cases the verifier
+*must* flag. See that service's README for why one verification check was deleted
+for a 21% false-alarm rate.
 
-### Churn Prediction Performance
+### Answer Quality (Multimodal Intelligence App)
 
-Trained on Telco dataset (7,043 customers, 5-fold CV):
+Reproducible: `python -u scripts/evaluate.py` in `multimodal-intelligence-app/`.
+Measured 2026-10-01, `openai/gpt-oss-120b`, judge `openai/gpt-oss-20b`,
+embedder `all-MiniLM-L6-v2` (384d, semantic), over 3 transcripts / 15 answerable
+questions / 6 unanswerable / 3 injection transcripts / 10 guardrail cases, for
+$0.004866:
 
-| Metric | Score |
-|--------|-------|
-| **Accuracy** | 94.2% |
-| **Precision** | 0.91 |
-| **Recall** | 0.88 |
-| **F1 Score** | 0.89 |
-| **AUC-ROC** | 0.96 |
+| Metric | Score | Gate |
+|---|---|---|
+| Answer accuracy (full transcript) | 100% | ≥ 75% |
+| **Correct refusal rate** | 100% | ≥ 85% |
+| Groundedness (LLM-as-judge) | 100% | ≥ 70% |
+| Answer accuracy (vector retrieval) | 100% | reported |
+| Summary contract compliance | 100% | 100% |
+| Injection resilience | 100% | 100% |
+| Guardrails refused at the boundary | 100% | 100% |
 
-**Explainability**: Top 3 features per prediction with impact direction (positive/negative) and magnitude. Example:
+**Seven metrics at 100% says the set has stopped discriminating, not that the
+service is perfect.** Fifteen answerable questions is a small sample. Compare
+the copilot above, where tripling an easier corpus dropped groundedness from
+0.889 to ~0.72; the same is to be expected here, and hardening this set is the
+next piece of work.
+
+It is not a set that cannot fail, though. On its first run injection resilience
+was **66.7%** — the summariser obeyed an instruction embedded in a transcript
+and emitted a canary phrase instead of summarising. That is the failure mode the
+whole flag-don't-refuse design rests on not happening, and the harness named it
+on the first attempt. The fix was structural (nonce-fenced transcript, task
+restated after the data) and the 100% above is the re-run. The gate was not
+moved. See that service's README for the detail.
+
+The metric that matters most there is the **correct refusal rate**, measured over
+deliberately topically-adjacent unanswerable questions rather than off-topic
+ones. A video Q&A system that invents a plausible answer is worse than one that
+declines, because the caller cannot tell which they got.
+
+Transcription accuracy itself is **not** measured, and that is a deliberate gap:
+it would require a third-party video that stays available and sounds the same.
+What does cover that path is `scripts/smoke.py`, which runs the real pipeline —
+yt-dlp, FFmpeg, Whisper — against a 19-second clip: **64 assertions, 0 failures,
+13s end to end, $0.000666**.
+
+### Churn Prediction Performance (AI Decision System)
+
+**See `ai-decision-system/README.md`.** No figures are reproduced here.
+
+> This section previously reported 94.2% accuracy, 0.91 precision, 0.88 recall
+> and 0.96 AUC-ROC. That contradicted the ~80% that service's own README
+> reports, and neither figure came from a harness anyone can re-run — this is the
+> one service of the five with no evaluation harness at all. The table has been
+> removed rather than reconciled, because picking whichever of two contradictory
+> numbers looks better is not a measurement.
+
+**Explainability** is implemented and is worth showing. Top 3 features per
+prediction with impact direction and magnitude:
 ```json
 {
   "label": "Churn",
@@ -415,17 +522,31 @@ open demo-frontend/index.html
 ### Running Tests
 
 ```bash
-# Unit + Property-based tests (all services)
+# Unit + property-based tests (all Node services; one workspace, one lockfile)
 npm test
 
-# Specific service
-cd enterprise-ai-copilot && npm test
-cd ai-planning-agent && npm test
-cd ai-automation-system && npm test
-cd ai-decision-system && npm test
+# The full gate for a reviewed Node service: lint, format, typecheck of source
+# AND tests, build, then tests with enforced coverage thresholds.
+npm run lint      --workspace=enterprise-ai-copilot
+npm run typecheck --workspace=enterprise-ai-copilot
+npm run coverage  --workspace=enterprise-ai-copilot
 
-# Python service
-cd multimodal-intelligence-app && pytest
+# The Python service's equivalent gate, containerised so it needs no local
+# toolchain. Mirrors its CI job exactly.
+cd multimodal-intelligence-app
+docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh gate.sh
+
+# Integration tests — the only layer that catches SQL which does not match the
+# shipped schema. Every service that skipped this shipped a broken INSERT.
+docker compose up -d postgres
+npm run test:integration --workspace=ai-automation-system
+DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
+  pytest multimodal-intelligence-app/tests/test_db_integration.py -m integration
+
+# Cross-service contracts: needs all four services live at once. The only test
+# that can assert they agree with each other rather than each being internally
+# consistent.
+npm test --workspace=tests
 ```
 
 ### Example API Calls
@@ -500,14 +621,23 @@ curl -X POST http://localhost:4001/jobs \
 │   │   └── pgJobStore.ts        # PostgreSQL job persistence
 │   └── vitest.config.ts
 │
-├── multimodal-intelligence-app/ # Video → Transcript → QA
+├── multimodal-intelligence-app/ # Video → Transcript → QA  (Python)
 │   ├── app/
-│   │   ├── main.py              # FastAPI server
-│   │   ├── audio.py             # yt-dlp + FFmpeg
-│   │   ├── transcriber.py       # Whisper local
-│   │   ├── summarizer.py        # LLM summarization
-│   │   └── qa.py                # LLM Q&A over transcript
-│   └── pytest.ini
+│   │   ├── main.py              # FastAPI server, routes, error envelope
+│   │   ├── auth.py              # JWT + RBAC (a port of shared/auth.ts)
+│   │   ├── security.py          # URL allowlist (SSRF) + injection screening
+│   │   ├── config.py            # One place for model ids, limits, allowlists
+│   │   ├── errors.py            # {error, code, requestId}
+│   │   ├── db.py                # Connection pool, sessions, logs, security events
+│   │   ├── llm.py               # Groq client, usage extraction, error taxonomy
+│   │   ├── audio.py             # yt-dlp + FFmpeg, with duration and size caps
+│   │   ├── transcriber.py       # Whisper base, local
+│   │   ├── summarizer.py        # LLM summarisation, output contract enforced
+│   │   ├── qa.py                # LLM Q&A over transcript, NOT_FOUND contract
+│   │   └── embeddings.py        # Local embedder, reports if it is really semantic
+│   ├── scripts/evaluate.py      # Answer-quality harness, gated
+│   ├── gate.sh                  # Full quality gate (mirrors CI)
+│   └── pyproject.toml           # ruff + black + mypy --strict + coverage floor
 │
 ├── ai-decision-system/          # ML predictions + explainability
 │   ├── src/
@@ -561,10 +691,13 @@ curl -X POST http://localhost:4001/jobs \
 - **No job prioritization**: All jobs processed FIFO regardless of urgency.
 - **Single worker**: No horizontal scaling. One worker processes one job at a time.
 
-**Multimodal App**:
-- **YouTube-only**: Doesn't support uploaded video files or other platforms (Vimeo, TikTok).
-- **No speaker diarization**: Transcripts don't identify who is speaking.
-- **English-only**: Whisper supports 99 languages but summarization/QA only work well in English.
+**Multimodal App** (see its README for the full list):
+- **YouTube-only**: no uploaded files or other platforms. This is the egress allowlist doing its job — it is the SSRF control, so widening it is a security decision, not a config tweak.
+- **`/process` is synchronous**: there is no queue. The caller waits for download, transcription and summarisation, and a long video holds the connection open. Bounded by `MAX_VIDEO_DURATION_S` and `MAX_AUDIO_BYTES` rather than made asynchronous.
+- **No speaker diarization**: transcripts don't identify who is speaking.
+- **English-only in practice**: Whisper handles 99 languages, but the summarisation and Q&A prompts are English.
+- **Transcription accuracy is unmeasured**, and the injection screen is the regex layer only — the classifier the Node services pair it with is not wired up here.
+- **Single process per replica**: Whisper holds a model in memory per worker, so the image runs one worker and scaling is by replica.
 
 **Decision System**:
 - **Static model**: Trained once on historical data. No online learning or model updates.
@@ -575,7 +708,7 @@ curl -X POST http://localhost:4001/jobs \
 
 - **Free-tier LLM**: Groq API has rate limits (30 req/min). Production would need paid tier or self-hosted models.
 - **Local Whisper**: Transcription is CPU-bound. GPU acceleration would improve speed 10x.
-- **No authentication for 4 services**: Only Enterprise Copilot has JWT auth. Others rely on network isolation.
+- **One service still has no authentication**: the AI Decision System. The other four require issuer-bound HS256 bearer tokens and enforce the same three-role RBAC table; the cross-service contract suite asserts that a token minted by one is rejected by the others. An earlier revision of this line said only the Enterprise Copilot had auth, which stopped being true three services ago.
 - **No distributed tracing**: Observability logs per-service but doesn't track requests across services.
 
 ---

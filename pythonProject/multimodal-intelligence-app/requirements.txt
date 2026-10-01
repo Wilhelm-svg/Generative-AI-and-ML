@@ -1,15 +1,51 @@
-fastapi
-uvicorn
-yt-dlp
-openai
-hypothesis
-pytest
-python-multipart
-sentence-transformers
-psycopg2-binary
-httpx
-# CPU-only torch (saves ~1.8GB vs GPU build — Whisper works fine on CPU)
+# Runtime dependencies.
+#
+# Compatible-release pins (`~=`), not floating versions. Before this file was
+# pinned, both CI and the Dockerfile installed bare package names — CI listed five
+# of them inline and the image ignored this file entirely and `pip install`ed its
+# own ad-hoc list. Three different dependency sets for one service, none
+# reproducible, and a transitive break upstream would have appeared as a mystery
+# failure in a build nobody had changed.
+#
+# `~=X.Y.Z` allows patch upgrades and pins the minor, which is the right trade for
+# a service whose image is rebuilt on every push. For a hard lock, run
+# `pip-compile --generate-hashes` over this file; that is a deliberate follow-up
+# rather than something to fake with hand-written hashes here.
+
+fastapi~=0.115.0
+uvicorn[standard]~=0.34.0
+pydantic~=2.10.0
+python-multipart~=0.0.20
+
+# Auth. The Node services share an issuer-bound HS256 implementation in
+# shared/auth.ts; this service is Python, so it needs its own.
+PyJWT~=2.10.0
+
+# Groq is consumed through the OpenAI-compatible client, as in the Node services.
+openai~=1.59.0
+httpx~=0.28.0
+
+# Audio extraction. Pinned loosely on purpose: yt-dlp ships frequent releases
+# tracking upstream site changes, and holding it back is how audio extraction
+# silently stops working.
+yt-dlp>=2024.12.13
+
+# PostgreSQL. `psycopg2.pool` is used rather than a connection per request.
+psycopg2-binary~=2.9.9
+
+# Local transcription and embeddings. CPU-only torch keeps the image ~1.8GB
+# smaller; Whisper runs acceptably on CPU for this workload.
+#
+# openai-whisper is pinned exactly, not with `~=`, because it ships only a source
+# distribution and its setup.py imports `pkg_resources` — which setuptools
+# removed in version 81. Installing it from this file alone fails today, in a
+# clean environment, with `ModuleNotFoundError: No module named 'pkg_resources'`:
+# pip builds the sdist in an isolated environment and puts the latest setuptools
+# in it. The Dockerfile installs this one package in its own layer with build
+# isolation disabled against `setuptools<81`. It stays listed here so this file
+# remains the complete dependency picture, but note that
+# `pip install -r requirements.txt` needs that same workaround outside Docker.
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch
-# Install whisper after torch to avoid pulling GPU deps
-openai-whisper
+torch~=2.5.0
+openai-whisper==20240930
+sentence-transformers~=3.3.0

@@ -26,9 +26,48 @@ CREATE TABLE IF NOT EXISTS request_logs (
   endpoint TEXT NOT NULL,
   user_id TEXT,
   latency_ms INTEGER NOT NULL,
+  -- Zero here is honest: it means the provider reported no usage for this call.
   tokens_in INTEGER NOT NULL DEFAULT 0,
   tokens_out INTEGER NOT NULL DEFAULT 0,
-  cost_usd NUMERIC(10,6) NOT NULL DEFAULT 0,
+  -- NULLABLE, and with no default, deliberately.
+  --
+  -- This column was `NUMERIC(10,6) NOT NULL DEFAULT 0`, which made it
+  -- impossible to express the one thing every README on this platform insists
+  -- on: that "nobody priced this model" and "this call was free" are different
+  -- claims. A request against a model absent from the price table has an
+  -- *unknown* cost, and storing 0 for it is what made the old /telemetry report
+  -- a pipeline as free.
+  --
+  -- The constraint was not theoretical. `multimodal-intelligence-app`
+  -- implements the documented behaviour and its integration suite failed
+  -- against the real schema with:
+  --
+  --   psycopg2.errors.NotNullViolation: null value in column "cost_usd"
+  --   of relation "request_logs" violates not-null constraint
+  --
+  -- which is the useful kind of failure: the code and the schema disagreed, and
+  -- only running one against the other could say so.
+  --
+  -- The DEFAULT goes too. A default of 0 means a writer that omits the column
+  -- silently asserts "free" rather than "unknown", which is the same bug one
+  -- level down. Readers already handle NULL: `SUM` ignores it, and the
+  -- /telemetry mappers report it as null rather than coercing it.
+  --
+  -- NUMERIC(14,10), widened from NUMERIC(10,6).
+  --
+  -- Six decimal places cannot hold a single request at these prices. At
+  -- $0.15/$0.75 per million tokens, a 350-token call costs $0.0000525, which
+  -- 6dp rounds to $0.000053 — and the integration suite caught exactly that:
+  --
+  --   assert row["costUsd"] == pytest.approx(0.0000525)
+  --   Obtained: 5.3e-05   Expected: 5.25e-05
+  --
+  -- The rounding is not the real problem. Anything below $0.0000005 rounds to
+  -- **0**, which puts a genuinely-measured cost back into the one value this
+  -- column must never use for anything but "free" — the same conflation the
+  -- NOT NULL above was removed to prevent. 10dp keeps per-request costs exact
+  -- for every model in the price table.
+  cost_usd NUMERIC(14,10),
   model TEXT,
   status TEXT NOT NULL CHECK (status IN ('success', 'error')),
   error_msg TEXT,
@@ -39,6 +78,21 @@ CREATE TABLE IF NOT EXISTS request_logs (
 -- column is nullable precisely so that this is a non-breaking change: older
 -- rows simply have no correlation id.
 ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_id TEXT;
+
+-- Migration for databases created while cost_usd was NOT NULL DEFAULT 0.
+--
+-- Both statements are no-ops when already applied, which is what keeps this
+-- file safe to re-run — the `schema` CI job applies it twice on purpose to
+-- prove exactly that. Existing rows keep their recorded 0; only new writes can
+-- distinguish unknown from free.
+ALTER TABLE request_logs ALTER COLUMN cost_usd DROP NOT NULL;
+ALTER TABLE request_logs ALTER COLUMN cost_usd DROP DEFAULT;
+
+-- Widening is lossless and re-runnable: existing values are preserved exactly,
+-- and applying it to a column that is already NUMERIC(14,10) is a no-op.
+-- Rows written while the column was 6dp keep their rounded values; only new
+-- writes gain the resolution.
+ALTER TABLE request_logs ALTER COLUMN cost_usd TYPE NUMERIC(14,10);
 
 CREATE INDEX IF NOT EXISTS idx_request_logs_project_created ON request_logs(project, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_user ON request_logs(user_id);

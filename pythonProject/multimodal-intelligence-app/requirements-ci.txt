@@ -1,0 +1,35 @@
+# The subset needed to lint, type-check and unit-test this service.
+#
+# Deliberately excludes torch, openai-whisper and sentence-transformers — roughly
+# 2GB of wheels. They are not needed because:
+#
+#   * mypy has per-module `ignore_missing_imports` overrides for all three (they
+#     ship no type information, so installing them would not improve the check);
+#   * tests/conftest.py stubs `whisper` and `yt_dlp`, and `app/embeddings.py`
+#     falls back when sentence-transformers is absent — which is itself asserted,
+#     via /status reporting `semantic: false`.
+#
+# What genuinely exercises those three is the smoke run against the built image,
+# where they are installed for real. Keeping them out of the unit gate is the
+# difference between a sub-minute check and a ten-minute one, and a slow gate is
+# a gate people skip.
+#
+# Pinned to match requirements.txt. Where a package appears in both, the
+# constraint is identical on purpose: a gate that resolves different versions
+# than production is testing something that will not ship.
+
+fastapi~=0.115.0
+pydantic~=2.10.0
+python-multipart~=0.0.20
+PyJWT~=2.10.0
+openai~=1.59.0
+httpx~=0.28.0
+psycopg2-binary~=2.9.9
+
+pytest~=8.3.0
+pytest-cov~=6.0.0
+hypothesis~=6.122.0
+
+ruff~=0.8.0
+black~=24.10.0
+mypy~=1.14.0

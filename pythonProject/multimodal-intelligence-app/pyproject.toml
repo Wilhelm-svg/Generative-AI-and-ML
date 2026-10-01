@@ -1,0 +1,105 @@
+[project]
+name = "multimodal-intelligence-app"
+version = "1.0.0"
+description = "Video understanding pipeline: yt-dlp audio extraction, local Whisper transcription, Groq summarisation and transcript-grounded Q&A"
+requires-python = ">=3.11"
+
+# ── Ruff: linting ─────────────────────────────────────────────────────────────
+# The Node services in this repository are gated on eslint + prettier + tsc.
+# This service had no linter, no formatter and no type checker at all, so the
+# equivalent gate is ruff + black + mypy.
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["tests/fixtures"]
+
+[tool.ruff.lint]
+select = [
+  "E",    # pycodestyle errors
+  "F",    # pyflakes — catches the undefined names this service's tests imported
+  "I",    # import sorting
+  "B",    # bugbear
+  "UP",   # pyupgrade
+  "ASYNC",
+  "S",    # bandit security rules
+  "T20",  # flake8-print — print() is not observability
+  "RET",
+  "SIM",
+]
+ignore = [
+  # Asserts are the point of a test suite.
+  "S101",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests may use assert, hardcoded throwaway secrets and long lines in fixtures.
+"tests/**" = ["S105", "S106", "S108", "E501"]
+# The evaluation harness is a command-line report, so stdout is its output rather
+# than a lapse. T20 is selected to stop `print()` being used as observability
+# *inside the service*, where a log line belongs; it is not a rule about CLIs.
+# E402 because the harness has to extend sys.path before it can import `app`.
+"scripts/**" = ["T20", "E402"]
+
+# ── Black: formatting ─────────────────────────────────────────────────────────
+[tool.black]
+line-length = 100
+target-version = ["py311"]
+
+# ── Mypy: type checking ───────────────────────────────────────────────────────
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+# Whisper, yt-dlp and sentence-transformers ship no type information. Ignoring
+# missing stubs for those specific packages is narrower than disabling the check
+# globally, which would also hide real errors in first-party code.
+[[tool.mypy.overrides]]
+module = ["whisper.*", "yt_dlp.*", "sentence_transformers.*", "psycopg2.*", "torch.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+# Test bodies patch and stub aggressively; requiring full annotations there buys
+# nothing and discourages writing tests.
+disallow_untyped_defs = false
+
+# ── Pytest + coverage ─────────────────────────────────────────────────────────
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# `--strict-markers` so a typo in a marker fails rather than silently skipping.
+addopts = "--strict-markers --strict-config"
+# Escalate deprecation warnings raised by *this* service's code, but not by its
+# dependencies. A blanket `error::DeprecationWarning` fails collection outright
+# when starlette's TestClient touches a deprecated anyio alias — a third-party
+# warning nobody here can act on, taking the whole suite down with it.
+filterwarnings = [
+  "default",
+  "error::DeprecationWarning:app",
+]
+markers = [
+  "integration: requires a real PostgreSQL instance (deselect with -m 'not integration')",
+  "live: makes real network calls to YouTube or Groq (deselect with -m 'not live')",
+]
+
+[tool.coverage.run]
+source = ["app"]
+branch = true
+omit = [
+  # Loads a ~74M Whisper model and shells out to FFmpeg on import of its
+  # dependency; exercised by the smoke script against the real container.
+  "app/transcriber.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+# Set just under the measured figure, deliberately. A threshold above what the
+# suite achieves fails the build for everyone until somebody lowers it; one far
+# below never fires. The same reasoning is written into the Node services'
+# vitest configs, and one of them had to be corrected for sitting flush against
+# its measurement.
+fail_under = 85
+exclude_lines = [
+  "pragma: no cover",
+  "if TYPE_CHECKING:",
+  "raise NotImplementedError",
+]

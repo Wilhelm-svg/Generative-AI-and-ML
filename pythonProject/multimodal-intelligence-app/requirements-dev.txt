@@ -1,0 +1,13 @@
+# Full local development set: the runtime dependencies plus the test and quality
+# tooling. Kept separate from requirements.txt so the runtime image does not carry
+# a test runner, a linter and a type checker — the previous Dockerfile installed
+# pytest and hypothesis into the production image.
+#
+# For the lint/type/test gate alone, use requirements-ci.txt instead. It omits
+# torch, whisper and sentence-transformers (~2GB) which that gate does not need.
+# This file exists for working on the transcription and embedding paths locally,
+# where those packages are the point.
+-r requirements.txt
+-r requirements-ci.txt
+
+pytest-asyncio~=0.25.0

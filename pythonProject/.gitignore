@@ -30,6 +30,8 @@ build/
 # Testing & Coverage
 # ═══════════════════════════════════════════════════════════════════════════
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .hypothesis/
 .coverage
 .coverage.*
@@ -87,6 +89,19 @@ temp-*.js
 running-engine.js
 *.tmp
 *.temp
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Quality-gate and evaluation output
+# ═══════════════════════════════════════════════════════════════════════════
+# Written by multimodal-intelligence-app/gate.sh and fmt.sh, and by the
+# evaluation harnesses. The scripts are committed; their output is not — it
+# names local paths and goes stale the moment anything changes.
+report.txt
+fmt-report.txt
+gate-done.txt
+fmt-done.txt
+eval-report.md
+*-eval-report.md
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Docker Volumes (Local data)
