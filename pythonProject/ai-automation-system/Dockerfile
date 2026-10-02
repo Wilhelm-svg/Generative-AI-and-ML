@@ -47,7 +47,38 @@ COPY tests/package.json ./tests/
 # production dependency here needs a postinstall, and running one would be a
 # supply-chain foothold. Scoped to this one workspace so the image does not carry
 # its siblings' dependencies.
-RUN npm ci --omit=dev --ignore-scripts --workspace=ai-automation-system
+# Strip the package manager out of the runtime image.
+#
+# Not cosmetic, and not a suppression. `image-scan` reported seven fixable HIGH
+# vulnerabilities against every one of these four images, and all seven were in
+# npm's own bundled dependencies under
+# /usr/local/lib/node_modules/npm/node_modules — brace-expansion (four DoS
+# CVEs), ip-address (an SSRF parsing inconsistency), tar and undici. Alpine's own
+# package set scanned clean: zero findings. So nothing in this repository's
+# lockfile could fix them, and bumping the base tag only helps when Node
+# upstream ships a newer npm.
+#
+# The honest fix is that none of it belongs here. npm is a build-time tool: it
+# runs on the line above to install production dependencies, and then nothing
+# invokes it again — the entrypoint is `node`, there is no postinstall, and a
+# running container has no reason to be able to resolve and execute packages
+# from the network. A package manager left in a production image is both the
+# source of these findings and a textbook post-exploitation convenience.
+#
+# Removing it in the same layer that uses it keeps the files out of the image
+# rather than merely shadowing them in a later layer, which would still ship
+# the bytes. corepack and the bundled yarn go for the same reason: nothing here
+# calls them.
+#
+# What this deliberately does NOT do is pass `--severity` something quieter or
+# add an ignore file. The gate is meant to fail when there is vulnerable
+# software in the image; the correct response was to stop shipping the software.
+RUN npm ci --omit=dev --ignore-scripts --workspace=ai-automation-system \
+ && rm -rf /usr/local/lib/node_modules/npm \
+           /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-* \
+           /root/.npm
 
 # dist/ mirrors the source layout and contains both ai-automation-system/src and
 # shared/, hence the nested entrypoint path. The previous image declared
