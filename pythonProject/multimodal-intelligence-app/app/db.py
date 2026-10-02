@@ -132,10 +132,16 @@ def save_session(
     summary: str,
     highlights: list[str],
     *,
+    user_id: str,
     status: str = "completed",
     flags: dict[str, Any] | None = None,
 ) -> None:
     """Persist a completed session.
+
+    `user_id` is keyword-only and has no default, which is the point: a session
+    written without an owner is readable by nobody except an admin, and the way
+    that happens by accident is an optional parameter somebody forgets. There is
+    no call path here that legitimately does not know who is calling.
 
     Every column named here exists in `infra/postgres/init.sql`, and `status` is
     supplied because it is NOT NULL with no default. `completed_at` is set for a
@@ -150,8 +156,9 @@ def save_session(
         cur.execute(
             """
             INSERT INTO video_sessions
-                (session_id, video_url, transcript, summary, metadata, status, completed_at)
-            VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                (session_id, user_id, video_url, transcript, summary, metadata,
+                 status, completed_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
             ON CONFLICT (session_id) DO UPDATE
                SET transcript   = EXCLUDED.transcript,
                    summary      = EXCLUDED.summary,
@@ -161,6 +168,7 @@ def save_session(
             """,
             (
                 session_id,
+                user_id,
                 video_url,
                 transcript,
                 summary,
@@ -170,13 +178,37 @@ def save_session(
         )
 
 
-def load_session(session_id: str) -> str | None:
-    """The transcript for a session, or None."""
+def load_session(session_id: str, *, user_id: str, unrestricted: bool) -> str | None:
+    """The transcript for a session the caller is allowed to read, or None.
+
+    Both scope arguments are keyword-only and required. The previous signature
+    took `session_id` alone and the query had no ownership predicate, so any
+    authenticated caller could read any session's transcript by id — the full
+    spoken content of somebody else's video. It was not a hypothetical: the smoke
+    script already performed that cross-tenant read and printed the result as an
+    observation rather than failing on it.
+
+    `unrestricted` is for `admin`, matching how the other four services scope
+    reads: admins see everything, everyone else sees only their own rows. It is a
+    separate flag rather than a sentinel `user_id` so that there is no string a
+    caller could be assigned that would widen their scope.
+
+    A session whose `user_id` is NULL — written before the column existed — is
+    returned only in the unrestricted case. Those rows have no owner to compare
+    against, and treating "unknown owner" as "everyone's" is the bug this
+    function exists to close.
+    """
     with connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT transcript FROM video_sessions WHERE session_id = %s",
-            (session_id,),
-        )
+        if unrestricted:
+            cur.execute(
+                "SELECT transcript FROM video_sessions WHERE session_id = %s",
+                (session_id,),
+            )
+        else:
+            cur.execute(
+                "SELECT transcript FROM video_sessions " "WHERE session_id = %s AND user_id = %s",
+                (session_id, user_id),
+            )
         row = cur.fetchone()
         return None if row is None else row[0]
 

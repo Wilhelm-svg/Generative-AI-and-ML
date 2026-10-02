@@ -54,11 +54,34 @@
     "Both musl architectures, because the image is Alpine and may be built on x64",
     "or arm64. A glibc base would need the -gnu variants instead; changing the base",
     "image alone would not have fixed anything, since npm ci would still have had",
-    "nothing to install."
+    "nothing to install.",
+    "",
+    "The -gnu, darwin and win32 variants were added after the first fix shipped,",
+    "because that fix listed the musl pair alone and so solved the Alpine image",
+    "while leaving every glibc machine exactly as broken. CI runs the unit suite",
+    "on ubuntu-latest, which is glibc, so `npm ci` there resolved the wrapper and",
+    "no binary, and the four PDF tests failed with the same 'DOMMatrix is not",
+    "defined' this block was written about. They passed locally throughout, on",
+    "Windows, from the win32 entry npm had recorded incidentally when the lockfile",
+    "was generated — so the suite was green on the author's machine and red in CI",
+    "for the one reason the comment above had already identified.",
+    "",
+    "The set is now declared explicitly for every platform this repository is",
+    "plausibly built on rather than left to whichever machine last ran",
+    "`npm install`: Alpine x64/arm64 for the image, glibc x64/arm64 for CI and",
+    "most Linux developers, both darwins for macOS reviewers, and win32-x64",
+    "deliberately rather than by accident. Unmatched entries are skipped on their",
+    "os/cpu/libc constraints, so declaring all seven costs a Windows or macOS",
+    "install nothing."
   ],
   "optionalDependencies": {
+    "@napi-rs/canvas-darwin-arm64": "0.1.100",
+    "@napi-rs/canvas-darwin-x64": "0.1.100",
+    "@napi-rs/canvas-linux-arm64-gnu": "0.1.100",
     "@napi-rs/canvas-linux-arm64-musl": "0.1.100",
-    "@napi-rs/canvas-linux-x64-musl": "0.1.100"
+    "@napi-rs/canvas-linux-x64-gnu": "0.1.100",
+    "@napi-rs/canvas-linux-x64-musl": "0.1.100",
+    "@napi-rs/canvas-win32-x64-msvc": "0.1.100"
   },
   "devDependencies": {
     "@eslint/js": "^9.15.0",

@@ -295,9 +295,9 @@ class TestCountSessionsByStatus:
 class TestSaveSessionMetadata:
     def test_highlights_go_into_metadata(self, cursor: MagicMock) -> None:
         """There is no highlights column; the data is already JSON-shaped."""
-        db.save_session("s1", "https://youtu.be/x", "t", "sum", ["a", "b", "c"])
+        db.save_session("s1", "https://youtu.be/x", "t", "sum", ["a", "b", "c"], user_id="u1")
 
-        metadata = _params(cursor)[4].adapted
+        metadata = _params(cursor)[5].adapted
         assert metadata["highlights"] == ["a", "b", "c"]
 
     def test_flags_are_merged_alongside_highlights(self, cursor: MagicMock) -> None:
@@ -307,16 +307,51 @@ class TestSaveSessionMetadata:
             "t",
             "sum",
             ["a", "b", "c"],
+            user_id="u1",
             flags={"transcriptInjectionFlagged": True},
         )
 
-        metadata = _params(cursor)[4].adapted
+        metadata = _params(cursor)[5].adapted
         assert metadata["highlights"] == ["a", "b", "c"]
         assert metadata["transcriptInjectionFlagged"] is True
 
     def test_status_is_supplied_because_the_column_has_no_default(self, cursor: MagicMock) -> None:
         """`status` is NOT NULL with a CHECK and no default — the column the
         original INSERT never supplied, which made every write fail."""
-        db.save_session("s1", "https://youtu.be/x", "t", "sum", [])
+        db.save_session("s1", "https://youtu.be/x", "t", "sum", [], user_id="u1")
 
-        assert _params(cursor)[5] == "completed"
+        assert _params(cursor)[6] == "completed"
+
+    def test_the_owner_is_written(self, cursor: MagicMock) -> None:
+        """The column that makes a session belong to somebody.
+
+        Asserted on the parameter rather than trusted from the signature,
+        because the failure this guards against is the INSERT naming the column
+        and binding the wrong positional argument to it — which would attribute
+        every session to a video URL and leave ownership checks comparing a
+        subject against nonsense.
+        """
+        db.save_session("s1", "https://youtu.be/x", "t", "sum", [], user_id="alice")
+
+        assert _params(cursor)[1] == "alice"
+
+
+class TestLoadSessionScope:
+    def test_a_scoped_read_filters_on_the_owner(self, cursor: MagicMock) -> None:
+        cursor.fetchone.return_value = ("a transcript",)
+
+        assert db.load_session("s1", user_id="alice", unrestricted=False) == "a transcript"
+
+        sql = cursor.execute.call_args[0][0]
+        assert "user_id = %s" in sql
+        assert cursor.execute.call_args[0][1] == ("s1", "alice")
+
+    def test_an_unrestricted_read_does_not(self, cursor: MagicMock) -> None:
+        """Admins read across tenants, as they do on the other four services."""
+        cursor.fetchone.return_value = ("a transcript",)
+
+        assert db.load_session("s1", user_id="root", unrestricted=True) == "a transcript"
+
+        sql = cursor.execute.call_args[0][0]
+        assert "user_id" not in sql
+        assert cursor.execute.call_args[0][1] == ("s1",)

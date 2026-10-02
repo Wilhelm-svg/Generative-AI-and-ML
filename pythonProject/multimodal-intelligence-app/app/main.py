@@ -424,6 +424,7 @@ async def process_video(
             transcript,
             result.summary,
             result.highlights,
+            user_id=principal.user_id,
             flags={"transcriptInjectionFlagged": transcript_flagged},
         )
     except Exception as exc:
@@ -467,15 +468,24 @@ async def qa(
     _screen_or_refuse(question, field="question", user_id=principal.user_id)
 
     try:
-        transcript = db.load_session(req.session_id)
+        # Scoped to the caller. Without the scope this read returned any
+        # session's transcript to any authenticated caller, which for this
+        # service means the entire spoken content of somebody else's video.
+        # Admins read across tenants, as they do on the other four services.
+        transcript = db.load_session(
+            req.session_id,
+            user_id=principal.user_id,
+            unrestricted=principal.role == "admin",
+        )
     except Exception as exc:
         raise ApiError(
             503, DATABASE_UNAVAILABLE, "The session store is unavailable", cause=exc
         ) from exc
 
     if transcript is None:
-        # 404 rather than a distinguishable "exists but not yours" — session ids
-        # are unguessable UUIDs and should not be enumerable.
+        # One 404 for both "no such session" and "not yours", deliberately.
+        # Session ids are unguessable UUIDs and a distinguishable 403 would turn
+        # this endpoint into an oracle for which ids exist.
         raise ApiError(404, NOT_FOUND, f"No session '{req.session_id}'")
 
     try:

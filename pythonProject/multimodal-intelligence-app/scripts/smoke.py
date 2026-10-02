@@ -429,20 +429,34 @@ else:
         )
 
         print("\ntenancy", flush=True)
-        # Reported, not asserted either way. Sessions are NOT tenant-scoped in
-        # this service, unlike the planning agent's /runs and the automation
-        # system's /jobs — but neither does this service have a listing
-        # endpoint, and a session id is an unguessable UUID, so the exposure is
-        # "knows the id" rather than "can enumerate". It is recorded here and in
-        # the README's limitations rather than quietly asserted as correct.
+        # Asserted now. This used to print the status and move on, with a note
+        # saying sessions were not tenant-scoped — so the check that would have
+        # caught the hole was already running, already reading another caller's
+        # transcript, and reporting it as an observation. A test that performs
+        # the exploit and then declines to have an opinion about the result is
+        # the most expensive kind of missing test: all of the work, none of the
+        # protection.
+        #
+        # 404 rather than 403, because the endpoint must not distinguish "not
+        # yours" from "no such session" — session ids are unguessable UUIDs and a
+        # 403 would confirm which ones exist.
         cross = call(
             "POST", "/qa", token=other, body={"session_id": session_id, "question": "what?"}
         )
-        print(
-            f"       another caller reading the session: {cross.status} "
-            f"(not currently tenant-scoped — see README limitations)",
-            flush=True,
+        check(
+            "another caller cannot read somebody else's session",
+            cross.status == 404,
+            f"got {cross.status} — expected 404; a transcript leaked across tenants",
         )
+        # The owner still can. A scope that rejects everyone would pass the
+        # assertion above while breaking the feature.
+        own = call("POST", "/qa", token=user, body={"session_id": session_id, "question": "what?"})
+        check("the owner can still read their own session", own.status == 200, f"got {own.status}")
+        # Admin reads across tenants, matching the other four services.
+        as_admin = call(
+            "POST", "/qa", token=admin, body={"session_id": session_id, "question": "what?"}
+        )
+        check("an admin can read any session", as_admin.status == 200, f"got {as_admin.status}")
 
 # ── Telemetry ───────────────────────────────────────────────────────────────
 

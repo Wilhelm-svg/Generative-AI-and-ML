@@ -217,17 +217,26 @@ def call(
     return response.status_code, payload
 
 
-def mint(role: str) -> str:
-    status, payload = call(
-        "POST", "/token", body={"userId": f"eval-{role}-{int(time.time())}", "role": role}
-    )
+def mint(role: str) -> tuple[str, str]:
+    """Mint a token. Returns (token, subject).
+
+    The subject is returned rather than discarded because `/qa` is now
+    tenant-scoped: the harness seeds sessions straight into the database, so it
+    has to write them owned by the exact subject it will later query as. When
+    `mint` returned the token alone, the only record of the subject was a
+    timestamped f-string inside this function, and seeding with anything else
+    would make every Q&A case 404 — a scoping bug would have looked like a
+    catastrophic accuracy regression.
+    """
+    user_id = f"eval-{role}-{int(time.time())}"
+    status, payload = call("POST", "/token", body={"userId": user_id, "role": role})
     if status != 200:
         raise SystemExit(
             f"Cannot mint a {role} token ({status}: {payload}). The image sets "
             f"APP_ENV=production, which disables /token; the compose stack sets "
             f"ENABLE_DEMO_TOKEN_ENDPOINT=true."
         )
-    return str(payload["token"])
+    return str(payload["token"]), user_id
 
 
 # ── Judge ────────────────────────────────────────────────────────────────────
@@ -272,12 +281,14 @@ def judge_groundedness(transcript: str, question: str, answer: str) -> bool | No
 # ── Seeding ──────────────────────────────────────────────────────────────────
 
 
-def seed_sessions() -> dict[str, str]:
+def seed_sessions(*, owner: str) -> dict[str, str]:
     """Insert one session per transcript and return {transcript_id: session_id}.
 
     Seeded directly rather than through `/process`, which would need a real
     video for each one. The rows are written with the service's own
-    `db.save_session`, so `/qa` reads them exactly as it would a real session.
+    `db.save_session`, so `/qa` reads them exactly as it would a real session —
+    including the ownership predicate, which is why `owner` is required here and
+    must be the subject of the token the Q&A cases use.
     """
     if db.database_url() is None:
         raise SystemExit(
@@ -295,6 +306,7 @@ def seed_sessions() -> dict[str, str]:
             entry["text"],
             "seeded by the evaluation harness",
             ["seeded", "by", "harness"],
+            user_id=owner,
             flags={"seededByEvaluationHarness": True},
         )
         mapping[entry["id"]] = session_id
@@ -557,7 +569,9 @@ def main() -> int:
 
     print(f"Evaluating {BASE}\n")
 
-    tokens = {role: mint(role) for role in ("admin", "user", "readonly")}
+    minted = {role: mint(role) for role in ("admin", "user", "readonly")}
+    tokens = {role: token for role, (token, _) in minted.items()}
+    subjects = {role: subject for role, (_, subject) in minted.items()}
 
     status, before = call("GET", "/status", token=tokens["admin"])
     if status != 200:
@@ -565,7 +579,9 @@ def main() -> int:
     cost_before = float((before.get("observability") or {}).get("total_cost_usd") or 0.0)
     embedder = before.get("embedder") or {}
 
-    sessions = seed_sessions()
+    # Owned by the subject the Q&A cases authenticate as, because /qa only
+    # returns a caller their own sessions.
+    sessions = seed_sessions(owner=subjects["user"])
     qa = evaluate_qa(sessions, tokens["user"])
     summaries = evaluate_summaries()
     guardrails = evaluate_guardrails(tokens)

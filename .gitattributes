@@ -1,0 +1,71 @@
+# Line-ending policy.
+#
+# Why this file exists
+# --------------------
+# It did not, and the cost was a quality gate that disagreed with itself
+# depending on who ran it. `core.autocrlf=true` on a Windows checkout writes
+# CRLF into the working tree while Git stores LF in the index, and Prettier's
+# default `endOfLine` is "lf" — so `prettier --check` failed on every
+# TypeScript file in the repository locally and passed in CI on ubuntu, for the
+# same commit. A gate whose verdict depends on the developer's operating system
+# is not a gate.
+#
+# Without any attributes file, that behaviour is a property of each
+# contributor's personal Git config rather than of the repository. Declaring it
+# here makes normalisation the repository's decision, which is the only place it
+# can be made consistently.
+#
+# `text=auto eol=lf` stores LF in the index — which Git was already doing here —
+# and checks LF out into the working tree, instead of deferring to whatever
+# `core.autocrlf` each machine happens to be set to.
+*               text=auto eol=lf
+
+# Files where LF is not a preference but a requirement. A shell script or an
+# entrypoint with CRLF fails inside a Linux container with the famously
+# unhelpful "no such file or directory", naming the interpreter rather than the
+# carriage return that broke it. These are listed explicitly so the rule
+# survives anyone relaxing the wildcard above.
+*.sh            text eol=lf
+*.bash          text eol=lf
+Dockerfile      text eol=lf
+*.Dockerfile    text eol=lf
+.dockerignore   text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.sql           text eol=lf
+
+# PowerShell is run by Windows hosts and tolerates either, but the gate scripts
+# are committed and should round-trip identically for everyone.
+*.ps1           text eol=lf
+
+# Binary, declared rather than detected. `text=auto` guesses from content and
+# guesses correctly almost always; "almost" is doing real work in a repository
+# that commits model fixtures, audio and PDFs, and a single mangled byte in a
+# holdout set would silently change a published metric.
+*.png           binary
+*.jpg           binary
+*.jpeg          binary
+*.gif           binary
+*.ico           binary
+*.pdf           binary
+*.wav           binary
+*.mp3           binary
+*.mp4           binary
+*.woff          binary
+*.woff2         binary
+*.zip           binary
+*.gz            binary
+*.db            binary
+*.sqlite        binary
+*.sqlite3       binary
+*.pkl           binary
+*.joblib        binary
+*.npy           binary
+*.onnx          binary
+
+# Generated and vendored content, excluded from language statistics and from
+# diffs so that a lockfile refresh does not bury a review, and so GitHub does
+# not describe this repository by the contents of a coverage report.
+package-lock.json   linguist-generated=true -diff
+*.lock              linguist-generated=true -diff
+coverage/**         linguist-generated=true -diff

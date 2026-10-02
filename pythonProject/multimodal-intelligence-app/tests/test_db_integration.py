@@ -66,8 +66,60 @@ class TestSchemaMatch:
             "a transcript",
             "a summary",
             ["one", "two", "three"],
+            user_id="owner-a",
         )
-        assert db.load_session(session_id) == "a transcript"
+        assert db.load_session(session_id, user_id="owner-a", unrestricted=False) == "a transcript"
+
+    def test_a_session_is_not_readable_by_another_subject(self) -> None:
+        """The ownership predicate, against the real schema.
+
+        This is the assertion the service shipped without: `load_session` took
+        an id and nothing else, so any authenticated caller could read any
+        transcript. Checked here rather than only in the unit suite because the
+        unit suite mocks the cursor — it can prove the SQL contains
+        `user_id = %s` but not that the column exists or that the comparison
+        behaves. Both halves are needed: the first caught the missing predicate,
+        this one catches a predicate against a column Postgres does not have.
+        """
+        from app import db
+
+        session_id = f"it-{uuid.uuid4()}"
+        db.save_session(
+            session_id, "https://youtu.be/x", "secret transcript", "s", [], user_id="owner-a"
+        )
+
+        assert db.load_session(session_id, user_id="owner-b", unrestricted=False) is None
+        assert (
+            db.load_session(session_id, user_id="owner-a", unrestricted=False)
+            == "secret transcript"
+        )
+        # An admin reads across tenants.
+        assert (
+            db.load_session(session_id, user_id="someone-else", unrestricted=True)
+            == "secret transcript"
+        )
+
+    def test_a_session_with_no_owner_is_admin_only(self) -> None:
+        """Rows written before the column existed have no owner to compare to.
+
+        They are reachable only by an unrestricted read. The alternative —
+        treating NULL as matching — would mean every pre-existing row stayed
+        readable by every caller, which is the exact behaviour being removed.
+        """
+        from app import db
+
+        session_id = f"it-{uuid.uuid4()}"
+        with db.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO video_sessions (session_id, video_url, transcript, status) "
+                "VALUES (%s, %s, %s, 'completed')",
+                (session_id, "https://youtu.be/x", "legacy transcript"),
+            )
+
+        assert db.load_session(session_id, user_id="anyone", unrestricted=False) is None
+        assert (
+            db.load_session(session_id, user_id="admin", unrestricted=True) == "legacy transcript"
+        )
 
     def test_highlights_round_trip_through_metadata(self) -> None:
         """There is no highlights column, so they live in metadata JSONB.
@@ -79,7 +131,7 @@ class TestSchemaMatch:
 
         session_id = f"it-{uuid.uuid4()}"
         highlights = ["alpha", "beta", "gamma"]
-        db.save_session(session_id, "https://youtu.be/x", "t", "s", highlights)
+        db.save_session(session_id, "https://youtu.be/x", "t", "s", highlights, user_id="owner-a")
 
         with db.connection() as conn, conn.cursor() as cur:
             cur.execute(
@@ -102,10 +154,14 @@ class TestSchemaMatch:
         from app import db
 
         session_id = f"it-{uuid.uuid4()}"
-        db.save_session(session_id, "https://youtu.be/x", "first", "s1", ["a", "b", "c"])
-        db.save_session(session_id, "https://youtu.be/x", "second", "s2", ["d", "e", "f"])
+        db.save_session(
+            session_id, "https://youtu.be/x", "first", "s1", ["a", "b", "c"], user_id="owner-a"
+        )
+        db.save_session(
+            session_id, "https://youtu.be/x", "second", "s2", ["d", "e", "f"], user_id="owner-a"
+        )
 
-        assert db.load_session(session_id) == "second"
+        assert db.load_session(session_id, user_id="owner-a", unrestricted=False) == "second"
 
         with db.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM video_sessions WHERE session_id = %s", (session_id,))
@@ -114,7 +170,9 @@ class TestSchemaMatch:
     def test_load_session_returns_none_for_unknown_id(self) -> None:
         from app import db
 
-        assert db.load_session(f"absent-{uuid.uuid4()}") is None
+        assert (
+            db.load_session(f"absent-{uuid.uuid4()}", user_id="owner-a", unrestricted=False) is None
+        )
 
     def test_status_check_constraint_is_real(self) -> None:
         """Proves the CHECK is enforced, so `status` cannot drift to anything.
@@ -133,6 +191,7 @@ class TestSchemaMatch:
                 "t",
                 "s",
                 ["a", "b", "c"],
+                user_id="owner-a",
                 status="not-a-valid-status",
             )
 
@@ -274,6 +333,7 @@ class TestSecurityEvents:
             "t",
             "s",
             ["a", "b", "c"],
+            user_id="owner-a",
             flags={"transcriptInjectionFlagged": True},
         )
 
@@ -324,4 +384,7 @@ class TestPoolBehaviour:
             )
             cur.execute("SELECT 1 / 0")
 
-        assert db.load_session(session_id) is None
+        # Unrestricted, so the assertion is about the rollback rather than about
+        # ownership: the row was inserted with no user_id, and a scoped read
+        # would return None whether the transaction rolled back or not.
+        assert db.load_session(session_id, user_id="irrelevant", unrestricted=True) is None

@@ -309,6 +309,21 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_started ON jobs(status, started_at);
 CREATE TABLE IF NOT EXISTS video_sessions (
   id SERIAL PRIMARY KEY,
   session_id TEXT UNIQUE NOT NULL,
+  -- The authenticated subject that created the session.
+  --
+  -- Added because this table had no owner column, so `/qa` could return any
+  -- session's transcript to any authenticated caller. A transcript is the full
+  -- spoken content of a video somebody chose to submit, which makes it the most
+  -- sensitive thing this service stores.
+  --
+  -- Nullable, deliberately. `CREATE TABLE IF NOT EXISTS` does not alter an
+  -- existing table, so the ALTER below is what actually adds the column to a
+  -- database that predates it, and rows written before ownership existed have no
+  -- honest value to put here. Backfilling them with a placeholder would invent an
+  -- owner. The read path treats NULL as "unowned": readable by an admin, by
+  -- nobody else. That is fail-closed, and it means the pre-existing rows become
+  -- unreachable to ordinary callers rather than silently readable by all of them.
+  user_id TEXT,
   video_url TEXT NOT NULL,
   transcript TEXT,
   summary TEXT,
@@ -319,6 +334,19 @@ CREATE TABLE IF NOT EXISTS video_sessions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   completed_at TIMESTAMPTZ
 );
+
+-- Adds the owner column to a database created before it existed. Separate from
+-- the CREATE above because `IF NOT EXISTS` on a table is a no-op when the table
+-- already exists — it does not reconcile columns — so a schema change made only
+-- in the CREATE block reaches new databases and silently skips every existing
+-- one. `ADD COLUMN IF NOT EXISTS` keeps this file idempotent, which the CI
+-- `schema` job enforces by applying it twice.
+ALTER TABLE video_sessions ADD COLUMN IF NOT EXISTS user_id TEXT;
+
+-- Every scoped read filters on (session_id, user_id). session_id is already
+-- UNIQUE, so this index serves the ownership predicate and listing a caller's
+-- own sessions.
+CREATE INDEX IF NOT EXISTS idx_video_sessions_user_id ON video_sessions (user_id);
 
 CREATE INDEX IF NOT EXISTS idx_video_sessions_session_id ON video_sessions(session_id);
 CREATE INDEX IF NOT EXISTS idx_video_sessions_status ON video_sessions(status, created_at DESC);

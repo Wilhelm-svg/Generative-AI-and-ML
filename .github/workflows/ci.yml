@@ -429,8 +429,27 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - name: Build image
         run: docker build -f ${{ matrix.project }}/Dockerfile -t ${{ matrix.project }}:scan .
+      # Pinned to a commit SHA, not a tag, and that is not pedantry here.
+      #
+      # This step used to say `@0.28.0`, and every one of these five jobs failed
+      # at "Unable to resolve action, unable to find version 0.28.0" — so the
+      # image scan has never run on this repository. The tag did not simply
+      # vanish: in March 2026 a threat actor used stolen credentials to
+      # force-push 76 of the 77 version tags in aquasecurity/trivy-action to
+      # credential-stealing malware, and the cleanup removed the affected tags.
+      # Had this workflow run during that window with a mutable tag, it would
+      # have executed the malicious action with the repository token in scope.
+      #
+      # A SHA cannot be force-pushed to point somewhere else, which is exactly
+      # the property the incident proved tags lack. v0.36.0 is the current
+      # release; its tag object carries a verified signature and the release is
+      # marked immutable, both of which are post-incident changes on Aqua's side.
+      #
+      # Sources:
+      #   https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23
+      #   https://github.com/aquasecurity/trivy/discussions/10425
       - name: Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ matrix.project }}:scan
           severity: HIGH,CRITICAL

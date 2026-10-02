@@ -628,16 +628,17 @@ implementation.
   seeds sessions directly into PostgreSQL, so the summariser and injection
   metrics are measured in-process rather than through `/process`. Only the smoke
   run exercises extraction and transcription, and only against its one clip.
-- **Sessions are not tenant-scoped.** Anyone holding a valid token for any
-  identity can `POST /qa` against any `session_id` and read answers about that
-  video. This diverges from the planning agent's `/runs` and the automation
-  system's `/jobs`, both of which filter by subject — but those have *listing*
-  endpoints, and this service does not, so the exposure is "knows the id"
-  rather than "can enumerate", and session ids are unguessable UUIDs. It is a
-  real gap rather than a defensible design choice, and `scripts/smoke.py`
-  reports the cross-tenant status on every run rather than asserting the
-  current behaviour is correct. Closing it means adding `user_id` to
-  `video_sessions` and filtering in `load_session`.
+- **Sessions written before ownership existed are readable only by an admin.**
+  `video_sessions.user_id` was added after the fact, and `ALTER TABLE ... ADD
+  COLUMN` cannot invent an owner for rows that predate it, so those rows carry
+  `NULL`. A scoped read does not match `NULL`, which makes them unreachable to
+  ordinary callers rather than readable by all of them. That is the fail-closed
+  direction, and it is the only residue of the cross-tenant read this service
+  used to permit: before `user_id` existed, any valid token could `POST /qa`
+  against any `session_id` and read answers about somebody else's video.
+  `/qa` now filters on the authenticated subject, admins still read across
+  tenants as they do on the other four services, and `scripts/smoke.py` asserts
+  the cross-tenant read returns 404 instead of printing its status and moving on.
 - **The smoke script depends on a third-party video.** `scripts/smoke.py`
   exercises the full path against a 19-second clip chosen for being the most
   stable URL on YouTube, but a test that depends on someone else's video staying

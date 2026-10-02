@@ -400,6 +400,76 @@ class TestQa:
         assert response.status_code == 404
         assert response.json()["code"] == "not_found"
 
+    def test_the_read_is_scoped_to_the_caller(self, client: Any, user_token: str) -> None:
+        """The endpoint must hand the store the caller's own subject.
+
+        Asserted on the arguments rather than on the response, because a store
+        that ignores the scope and an endpoint that never passes one produce the
+        same 200. This is the half of the check that lives in the endpoint; that
+        the predicate actually filters is asserted against real Postgres in
+        tests/test_db_integration.py.
+        """
+        with (
+            patch("app.main.db.load_session", return_value="transcript") as load,
+            patch("app.main.db.log_request", return_value=None),
+            patch(
+                "app.main.answer",
+                return_value=QAResponse(answer="yes", found=True, usage=_USAGE, retrieval="full"),
+            ),
+        ):
+            response = client.post(
+                "/qa",
+                json={"session_id": "s", "question": "what?"},
+                headers={"Authorization": f"Bearer {user_token}"},
+            )
+
+        assert response.status_code == 200
+        assert load.call_args.kwargs["unrestricted"] is False
+        # The fixture's subject, not a literal: the point is that it is the
+        # authenticated caller's own id and not something the body supplied.
+        assert load.call_args.kwargs["user_id"]
+
+    def test_an_admin_reads_across_tenants(self, client: Any, admin_token: str) -> None:
+        with (
+            patch("app.main.db.load_session", return_value="transcript") as load,
+            patch("app.main.db.log_request", return_value=None),
+            patch(
+                "app.main.answer",
+                return_value=QAResponse(answer="yes", found=True, usage=_USAGE, retrieval="full"),
+            ),
+        ):
+            response = client.post(
+                "/qa",
+                json={"session_id": "s", "question": "what?"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert load.call_args.kwargs["unrestricted"] is True
+
+    def test_process_records_the_caller_as_the_owner(self, client: Any, user_token: str) -> None:
+        """A session with no owner is readable by nobody but an admin, so
+        `/process` forgetting to pass one would silently orphan every session it
+        creates — `/qa` would then 404 for the very caller who made it."""
+        with (
+            patch("app.main.extract_audio", return_value=b"audio"),
+            patch("app.main.transcribe", return_value="a transcript"),
+            patch(
+                "app.main.summarize",
+                return_value=SummaryResult(summary="s", highlights=["a", "b", "c"], usage=_USAGE),
+            ),
+            patch("app.main.db.save_session", return_value=None) as save,
+            patch("app.main.db.log_request", return_value=None),
+        ):
+            response = client.post(
+                "/process",
+                json={"url": "https://www.youtube.com/watch?v=x"},
+                headers={"Authorization": f"Bearer {user_token}"},
+            )
+
+        assert response.status_code == 201
+        assert save.call_args.kwargs["user_id"]
+
     def test_injection_in_question_is_refused_before_the_model_is_called(
         self, client: Any, user_token: str
     ) -> None:
