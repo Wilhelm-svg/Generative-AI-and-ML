@@ -1,26 +1,47 @@
 {
   "name": "ai-decision-system",
   "version": "1.0.0",
-  "description": "AI Decision System with prediction engine, explainability, and dashboard",
-  "main": "dist/index.js",
+  "description": "Churn decision service: logistic-regression scoring with exact per-feature attribution, survival-based time-to-churn, and actionable recommendations",
+  "private": true,
+  "//type": "Stated rather than left to Node's default. This service compiles to CommonJS while the workspace root manifest declares \"type\": \"module\" for its three ESM siblings, and Node resolves a .js file's module system from the nearest package.json. Relying on the absence of a field here meant the container — where the nearest manifest is the workspace root — parsed every emitted file as an ES module and the process died on its first line. See the note in the Dockerfile.",
+  "type": "commonjs",
+  "main": "dist/ai-decision-system/src/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "build": "tsc",
-    "start": "node dist/index.js",
+    "start": "node dist/ai-decision-system/src/index.js",
     "dev": "ts-node src/index.ts",
-    "test": "vitest run",
-    "test:watch": "vitest"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest --run",
+    "test:watch": "vitest",
+    "test:integration": "vitest --run --config vitest.integration.config.mts",
+    "coverage": "vitest --run --coverage",
+    "smoke": "node scripts/smoke.mjs",
+    "evaluate": "node scripts/evaluate.mjs",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write \"src/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\""
   },
+  "//dependencies": "redis was declared here and never imported by a single file in this service. It is now a real dependency rather than a decorative one: shared/security.ts evaluates the sliding-window rate limiter inside Redis, and /predict enforces it.",
   "dependencies": {
-    "@types/pg": "^8.20.0",
     "pg": "^8.20.0",
-    "redis": "^5.11.0",
-    "typescript": "^5.3.3"
+    "redis": "^5.11.0"
   },
   "//devDependencies": "vitest is pinned to the same major as the other workspaces. It was ^1.2.2, which resolved a vite/esbuild chain carrying four advisories — invisible while every service had its own lockfile, and the first thing a single `npm audit` at the workspace root reported.",
   "devDependencies": {
+    "@eslint/js": "^9.15.0",
     "@types/node": "^24.0.0",
-    "fast-check": "^3.15.0",
+    "@types/pg": "^8.20.0",
+    "@vitest/coverage-v8": "^5.0.2",
+    "eslint": "^9.15.0",
+    "fast-check": "^3.22.0",
+    "prettier": "^3.3.3",
     "ts-node": "^10.9.2",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.15.0",
     "vitest": "^5.0.2"
   }
 }

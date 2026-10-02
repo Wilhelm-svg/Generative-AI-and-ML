@@ -224,6 +224,26 @@ services:
     environment:
       - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
       - REDIS_URL=redis://redis:6379
+      # Was missing, along with the token issuer below — unsurprisingly, since
+      # until recently this service had no authentication at all to configure.
+      # Without it `auth.ts` falls back to an ephemeral signing key generated per
+      # process: tokens are still signed and still verified, but they do not
+      # survive a restart and replicas reject each other's. It also matters for
+      # the cross-service replay tests, which exist to show that the `iss` claim
+      # is what makes a token non-portable between these five services. That only
+      # demonstrates anything when every service shares one secret; with a
+      # different key here, a rejected token would prove nothing beyond a
+      # signature mismatch.
+      - JWT_SECRET=${JWT_SECRET}
+      # The image sets NODE_ENV=production, which disables the demo token issuer
+      # because it mints a token for any identity you ask for — including admin.
+      # This compose file describes a local demo stack, and the documented curl
+      # walkthrough, the smoke script and the contract suite all need to mint
+      # tokens; without this line each fails at its first request with a 404 on
+      # /token. Explicit opt-in here rather than a default in the image. Do not
+      # carry it into a real deployment. Same reasoning as the four services
+      # above.
+      - ENABLE_DEMO_TOKEN_ENDPOINT=true
       - PORT=4000
     depends_on:
       postgres:

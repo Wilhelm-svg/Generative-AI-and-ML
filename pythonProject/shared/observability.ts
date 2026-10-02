@@ -24,6 +24,21 @@ export const COST_PER_1M_TOKENS: Readonly<Record<string, { input: number; output
   // "is the security layer actually running?" is a question the ledger should be
   // able to answer. It emits no completion tokens, so only the input rate bites.
   "meta-llama/llama-prompt-guard-2-86m": { input: 0.04, output: 0.04 },
+
+  // ── Local models ──────────────────────────────────────────────────────────
+  //
+  // The decision system's churn model is a logistic regression that runs
+  // in-process. It consumes no tokens and generates no provider invoice, so its
+  // marginal cost is zero — and that zero is a *measurement*, not a gap.
+  //
+  // It is listed here rather than left absent precisely because of the
+  // distinction the `request_logs.cost_usd` comment draws. An absent model
+  // yields a cost of 0 plus a "no price for model" warning, which says "we do
+  // not know what this cost". For a model with no provider on the other end,
+  // we do know: nothing. Listing it at zero records the known figure and keeps
+  // the model id in the ledger, so `/telemetry` can still answer "which model
+  // served this request" instead of reporting NULL.
+  "churn-logreg-55f-thr0.5400": { input: 0, output: 0 },
 };
 
 /**

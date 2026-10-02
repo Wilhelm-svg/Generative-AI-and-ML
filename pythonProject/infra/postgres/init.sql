@@ -330,17 +330,38 @@ CREATE INDEX IF NOT EXISTS idx_video_sessions_status ON video_sessions(status, c
 CREATE TABLE IF NOT EXISTS predictions (
   id SERIAL PRIMARY KEY,
   prediction_id TEXT UNIQUE NOT NULL,
+  -- The submitting subject, for tenant scoping.
+  --
+  -- Added with the Project 5 work. Without it `GET /predictions` could only
+  -- return everything to everybody — and `input_features` holds one customer's
+  -- contract, tenure, payment method and monthly charges, so "everything" is
+  -- not an abstract leak. The planning agent scopes `/runs` and the automation
+  -- system scopes `/jobs` for the same reason; this table had no column to
+  -- scope on.
+  --
+  -- Nullable, so the migration below is non-breaking: rows written before this
+  -- existed have no owner and are visible only to `admin`.
+  user_id TEXT,
   input_features JSONB NOT NULL,
   prediction TEXT NOT NULL,
   confidence NUMERIC(5,4) NOT NULL,
   top_features JSONB,
   recommendation TEXT,
+  -- Which model produced the decision. The column was here from the start and
+  -- nothing wrote it, so every stored prediction was anonymous as to its
+  -- origin — unauditable and unreproducible for a service whose entire product
+  -- is explainable decisions.
   model_version TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Additive, re-runnable migration for databases created before tenant scoping.
+ALTER TABLE predictions ADD COLUMN IF NOT EXISTS user_id TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_predictions_prediction_id ON predictions(prediction_id);
 CREATE INDEX IF NOT EXISTS idx_predictions_created ON predictions(created_at DESC);
+-- Supports the tenant-scoped listing, which is the common read.
+CREATE INDEX IF NOT EXISTS idx_predictions_user ON predictions(user_id, created_at DESC);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- SEED DATA

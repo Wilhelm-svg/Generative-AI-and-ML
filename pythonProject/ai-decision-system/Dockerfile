@@ -45,6 +45,34 @@ RUN npm ci --omit=dev --ignore-scripts --workspace=ai-decision-system
 
 COPY --from=builder /workspace/ai-decision-system/dist ./dist
 
+# Declare the compiled output CommonJS, scoped to dist/.
+#
+# Without this the image builds and then dies on its first line:
+#
+#   ReferenceError: exports is not defined in ES module scope
+#
+# This service compiles to CommonJS (`"module": "CommonJS"` in tsconfig.json),
+# but Node decides a `.js` file's module system from the nearest package.json
+# walking up from the file — and in this image that is `/app/package.json`, the
+# workspace root manifest copied in above for `npm ci`, which declares
+# `"type": "module"` for the three ESM services. So every emitted file was being
+# parsed as an ES module.
+#
+# It never showed up locally, because outside the container the nearest manifest
+# above `dist/` is `ai-decision-system/package.json`, which does not set `type`
+# and therefore means CommonJS. And it never showed up in CI either: the image
+# could not be built at all until the phantom `frontend` COPY was removed, so
+# the build failed before anything got as far as running. Two defects, each
+# hiding the other.
+#
+# A `dist/package.json` is the precise fix rather than a workaround — it scopes
+# the declaration to exactly the tree it describes, which is the same mechanism
+# dual-module packages use. The alternative is converting this service to ESM to
+# match its three siblings; that is a larger change and wants its own pass, and
+# `"type"` is recorded in the service manifest too so the intent is not implicit
+# in the absence of a field.
+RUN printf '{"type":"commonjs"}' > ./dist/package.json
+
 # There used to be a `COPY ai-decision-system/frontend ./frontend` here. That
 # directory does not exist and never has, so this image could not be built at all —
 # `docker build` fails resolving the path, which means the `docker-build` CI job has
@@ -55,7 +83,18 @@ USER node
 
 EXPOSE 4000
 
+# Liveness only, which is why it probes /health and not /predictions.
+#
+# This used to be `wget -qO- http://localhost:4000/predictions`. That endpoint now
+# requires a bearer token, so it answers 401, wget exits non-zero, and the
+# container would be marked unhealthy forever — with `restart: unless-stopped` in
+# compose, a permanent restart loop on a service that is working perfectly.
+#
+# It was also wrong before authentication existed: /predictions queries Postgres,
+# so a database outage would have failed the healthcheck and killed a container
+# that a restart cannot fix. /health deliberately touches no dependencies;
+# readiness, including database reachability, is reported by /status.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://localhost:4000/predictions || exit 1
+  CMD wget -qO- http://localhost:4000/health || exit 1
 
 CMD ["node", "dist/ai-decision-system/src/index.js"]

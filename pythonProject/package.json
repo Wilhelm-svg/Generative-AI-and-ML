@@ -22,7 +22,7 @@
     "build": "npm run build --workspaces --if-present",
     "//test": "Deliberately excludes the `tests` workspace: those are cross-service contract tests that require all three services running, so they are not part of an offline `npm test`.",
     "test": "npm run test --workspace=shared --workspace=enterprise-ai-copilot --workspace=ai-planning-agent --workspace=ai-automation-system --workspace=ai-decision-system",
-    "coverage": "npm run coverage --workspace=enterprise-ai-copilot --workspace=ai-planning-agent --workspace=ai-automation-system",
+    "coverage": "npm run coverage --workspace=enterprise-ai-copilot --workspace=ai-planning-agent --workspace=ai-automation-system --workspace=ai-decision-system",
     "audit:prod": "npm audit --omit=dev --audit-level=high"
   }
 }

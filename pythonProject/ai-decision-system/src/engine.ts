@@ -1,33 +1,127 @@
 /**
- * Prediction Engine — Stacked Ensemble (XGBoost + LightGBM + RF + LR)
- * ====================================================================
- * Dataset  : Telco Customer Churn (IBM, 7,043 customers)
- * Split    : Stratified 70/30 train/test
+ * Prediction Engine — logistic regression over 55 standardised features
+ * =====================================================================
  *
- * MODEL ARCHITECTURE:
- *   Base Models: XGBoost, LightGBM, Random Forest
- *   Meta-Learner: Logistic Regression (L2, C=0.0058)
- *   HPO: Optuna (30 trials per base model, 20 for meta-learner)
- *   Calibration: Platt scaling
- *   Threshold: F1-optimized (0.5400)
+ * Dataset : Telco Customer Churn (IBM). All 7,043 published rows are used.
+ *           11 rows have a blank TotalCharges; `clean_data` imputes those with
+ *           MonthlyCharges rather than dropping them, so nothing is discarded.
+ *           The README's "7,032 customers" is the count you get if you drop
+ *           them instead, which this pipeline does not do — 7,032 and 7,043
+ *           were both quoted here as if they described the same thing.
+ *           `customerID` and `gender` are dropped as non-predictors.
+ * Split   : stratified 70/30 train/test
  *
- * PERFORMANCE:
- *   IN-SAMPLE  (train): AUC=0.8808 | F1=0.6709 | Acc=0.8193
- *   OUT-OF-SAMPLE (test): AUC=0.8462 | F1=0.6168 | Acc=0.7866
- *   WALK-FORWARD: AUC=0.4924 ± 0.0826 (6 folds)
- *   Overfitting gap: AUC +0.0346 ✓
+ * ── WHAT ACTUALLY RUNS HERE ─────────────────────────────────────────────────
  *
- * METRICS:
- *   Brier score (test): 0.1775 (0=perfect, 0.25=random)
- *   PR-AUC (test)     : 0.6588
+ * A single logistic regression: z = INTERCEPT + Σ wᵢ·(xᵢ − μᵢ)/σᵢ.
  *
- * SHAP method: weight_i × (value_i − mean_i) / std_i  (exact for LR meta-learner)
- * Survival   : Kaplan-Meier median time-to-churn by contract × internet
+ * This header used to be titled "Stacked Ensemble (XGBoost + LightGBM + RF +
+ * LR)", and `/telemetry` reported `modelId: "stacked-ensemble-xgb-lgbm-rf"`.
+ * Neither was true of anything that runs here.
+ *
+ * train_model.py really does train that stack. Then, because the stack cannot
+ * be expressed as a dot product, it trains a *separate, standalone* logistic
+ * regression on the same 55 features and exports that instead — the weights
+ * below. Its own comment says so: "The stacked ensemble is too complex to
+ * implement in TS, so we export a simpler model."
+ *
+ * So the served model is not the stack, and it is not the stack's meta-learner
+ * either. It is a third model, and two things follow that matter more than the
+ * naming:
+ *
+ *   1. Its accuracy was never measured. `full_evaluation` scores the *stack*,
+ *      and those are the numbers in the next section and the only ones this
+ *      repository ever published. The model that actually answers requests had
+ *      no measured performance at all.
+ *   2. Its threshold was tuned for a different model. 0.5400 was chosen by
+ *      maximising F1 over the *stack's* validation probabilities, then applied
+ *      to this model's output. Two classifiers that rank similarly can still
+ *      put their probability mass in different places, so an operating point
+ *      transferred between them is an assumption, not a measurement.
+ *
+ * `scripts/evaluate.mjs` closes both gaps: it scores this file, at this
+ * threshold, against a committed holdout set.
+ *
+ * ── MEASURED PERFORMANCE (of the trained stack, from train_model.py) ────────
+ *
+ *   IN-SAMPLE     (train): AUC=0.8808 | F1=0.6709 | Acc=0.8193
+ *   OUT-OF-SAMPLE (test) : AUC=0.8462 | F1=0.6168 | Acc=0.7866
+ *   Brier (test)         : 0.1775   (0=perfect, 0.25=uninformative)
+ *   PR-AUC (test)        : 0.6588   (base rate ≈ 0.265)
+ *   Train→test AUC gap   : 0.0346
+ *
+ * Every figure above describes the stack, not this file. They are kept because
+ * they are real measurements of a real model and they bound what the feature
+ * set supports — but they are not this model's score, and they were presented
+ * as if they were. For the served model's own numbers, run `npm run evaluate`.
+ *
+ * ── THE TENURE-EXTRAPOLATION PROBE, AND WHY IT READS ≈0.5 ───────────────────
+ *
+ *   Tenure-band extrapolation: AUC=0.4924 ± 0.0826 (6 expanding folds)
+ *
+ * This number used to be labelled "WALK-FORWARD" and described as "simulates
+ * production deployment: train on past, test on future", printed beside a tick
+ * on the overfitting gap. It is none of those things, and read next to a tick
+ * it said the opposite of what it means.
+ *
+ * The Telco dataset is a single cross-sectional snapshot: every customer is
+ * observed at the same moment, and there is no event timestamp anywhere in it.
+ * There is therefore no temporal order to walk forward through. The fold
+ * generator sorts by `tenure` and calls that time — but tenure is a *feature of
+ * the customer*, not a clock. A customer with tenure=1 and one with tenure=70
+ * are both observed today.
+ *
+ * Sorting on tenure does two things that put the result at chance by
+ * construction:
+ *
+ *   1. It removes the model's strongest signal. `log_tenure` carries the
+ *      largest-magnitude weight in the vector below (−0.226), with
+ *      loyalty_score (−0.162) and tenure_sq (−0.102) close behind. Inside a
+ *      narrow tenure band those features barely vary, so there is almost
+ *      nothing left to discriminate on.
+ *   2. It induces severe covariate shift. Short-tenure customers churn far more
+ *      than long-tenure ones, so each fold trains on one base rate and is
+ *      scored on another.
+ *
+ * So 0.4924 does **not** mean the model is at chance on its actual task. It
+ * means the model does not extrapolate to tenure ranges it was not trained on —
+ * which is a real and useful limitation, worth keeping and worth reporting. It
+ * is kept here under an accurate name rather than deleted, because deleting an
+ * inconvenient measurement is worse than mislabelling one.
+ *
+ * SHAP method: wᵢ·(xᵢ − μᵢ)/σᵢ — exact for a logistic regression, which is one
+ *              genuine advantage of serving the meta-learner alone.
+ * Survival   : Kaplan-Meier median time-to-churn by contract × internet.
  *
  * Generated by train_model.py — do not edit manually, run python train_model.py
  */
 
 import type { InputRecord, FeatureContribution, ValidationError } from "./types";
+
+// ── Model identity ─────────────────────────────────────────────────────────
+//
+// Recorded on every persisted prediction (`predictions.model_version`), which
+// previously held NULL for every row: the column existed and nothing wrote it,
+// so there was no way to tell which model produced a stored decision. For a
+// service whose whole purpose is explainable decisions, "which model said this"
+// is not an optional field.
+//
+// The string is derived from what the model *is* rather than from a date, so it
+// changes when the model changes and can be checked against this file. It names
+// the served architecture — not the training pipeline.
+export const MODEL_VERSION = "churn-logreg-55f-thr0.5400";
+
+// ── Labels ─────────────────────────────────────────────────────────────────
+//
+// Exported as constants because the vocabulary had drifted into three forms.
+// The engine emits "Churn"/"No Churn"; `insights.ts` filtered on `"churn"`, so
+// its high-confidence-churn insight could never fire on real data; and
+// `pgStore.getStats` aggregated on `'churn'`/`'no-churn'`, so every count it
+// returned was zero. Three spellings, two of them unreachable, no test that
+// crossed the boundary between them.
+export const CHURN = "Churn";
+export const NO_CHURN = "No Churn";
+export type ChurnLabel = typeof CHURN | typeof NO_CHURN;
 
 // ── Required input fields ──────────────────────────────────────────────────
 export const REQUIRED_FIELDS = ["tenure", "MonthlyCharges", "TotalCharges", "SeniorCitizen", "Partner", "Dependents", "PhoneService", "MultipleLines", "InternetService", "OnlineSecurity", "OnlineBackup", "DeviceProtection", "TechSupport", "StreamingTV", "StreamingMovies", "Contract", "PaperlessBilling", "PaymentMethod"];
@@ -115,6 +209,15 @@ function engineerFeatures(fields: Record<string, number | string>): Record<strin
   const maxM    = 118.75;
 
   const log_tenure        = Math.log1p(tenure);
+  // FEATURE_NAMES[2]. Omitted here until scripts/evaluate.mjs was written, while
+  // the weight, mean and std for it stayed in the arrays below — so the lookup
+  // `features["log_monthly"] ?? 0` fell through to 0 on every single request and
+  // the term collapsed to the constant 0.0371 × (0 − 4.0456)/σ ≈ −0.32 in
+  // log-odds. Not a rounding difference: that is over half the intercept
+  // (−0.5697), applied to every customer, pushing every churn probability down
+  // and invalidating the threshold tuned on the Python side where this feature
+  // was computed correctly.
+  const log_monthly       = Math.log1p(monthly);
   const monthly_to_total  = monthly / (total + 1);
   const charges_per_month = total / (tenure + 1);
   const tenure_sq         = Math.pow(tenure / 72, 2);
@@ -143,7 +246,7 @@ function engineerFeatures(fields: Record<string, number | string>): Record<strin
 
   return {
     SeniorCitizen: senior,
-    log_tenure, monthly_to_total, charges_per_month, tenure_sq,
+    log_tenure, log_monthly, monthly_to_total, charges_per_month, tenure_sq,
     value_score, loyalty_score,
     contract_risk, internet_risk, payment_risk,
     is_new, is_loyal, high_charges, no_support, paperless_echeck,
@@ -192,7 +295,7 @@ export function validateRecord(record: unknown, requiredFields: string[]): Valid
 }
 
 // ── Predict (WHO + confidence) ────────────────────────────────────────────
-export function predict(record: InputRecord): { label: string; confidence: number } {
+export function predict(record: InputRecord): { label: ChurnLabel; confidence: number } {
   const err = validateRecord(record, REQUIRED_FIELDS);
   if (err) throw new Error(`Validation error: missing fields [${err.missing.join(", ")}]`);
 
@@ -207,8 +310,56 @@ export function predict(record: InputRecord): { label: string; confidence: numbe
   }
 
   const churnProba = 1 / (1 + Math.exp(-z));
-  const label = churnProba >= THRESHOLD ? "Churn" : "No Churn";
+  const label: ChurnLabel = churnProba >= THRESHOLD ? CHURN : NO_CHURN;
   return { label, confidence: Math.round(churnProba * 10000) / 10000 };
+}
+
+/** The decision threshold the shipped model uses. Exported so the evaluation
+ * harness scores the confusion matrix at the threshold that actually runs,
+ * rather than at an assumed 0.5. */
+export function decisionThreshold(): number {
+  return THRESHOLD;
+}
+
+/**
+ * The churn probability alone, without the label.
+ *
+ * Exposed for the evaluation harness: AUC, PR-AUC and the Brier score are all
+ * computed on the continuous score, and thresholding first throws away the
+ * information they need. `predict` rounds to 4dp for the API response, which is
+ * fine for display and lossy for ranking.
+ */
+export function churnProbability(record: InputRecord): number {
+  const features = engineerFeatures(record.fields);
+  let z = INTERCEPT;
+  for (let i = 0; i < FEATURE_NAMES.length; i++) {
+    const val = features[FEATURE_NAMES[i]] ?? 0;
+    const std = STDS[i] > 0 ? STDS[i] : 1;
+    z += (WEIGHTS[i] * (val - MEANS[i])) / std;
+  }
+  return 1 / (1 + Math.exp(-z));
+}
+
+/**
+ * Trained features that `engineerFeatures` does not actually produce.
+ *
+ * Exists because `log_monthly` was in FEATURE_NAMES, with a weight, a mean and a
+ * standard deviation, and was never computed — so `features[name] ?? 0` quietly
+ * substituted 0 and turned a real feature into a constant bias of about −0.32 in
+ * log-odds on every prediction. Nothing failed. The service started, every test
+ * passed, every response looked reasonable, and the number was wrong.
+ *
+ * The `?? 0` fallback is what made it silent, and it cannot simply be removed:
+ * it is also what makes a genuinely absent one-hot read as zero, which is
+ * correct. So the mismatch is detected explicitly instead. Returns the offenders
+ * rather than a boolean so the failure message can name them.
+ *
+ * Asserted in engine.test.ts and gated in scripts/evaluate.mjs. Cheap, and it
+ * closes the gap between "the weights loaded" and "the weights are being used".
+ */
+export function missingFeatures(record: InputRecord): string[] {
+  const features = engineerFeatures(record.fields);
+  return FEATURE_NAMES.filter((name) => !(name in features));
 }
 
 // ── Explain (WHY — true SHAP for logistic regression) ─────────────────────
@@ -274,7 +425,7 @@ export function recommend(
   const contract = fields ? String(fields["Contract"] ?? "") : "";
   const internet = fields ? String(fields["InternetService"] ?? "") : "";
 
-  if (label === "Churn") {
+  if (label === CHURN) {
     const advice = top.map(f => churnAdvice(f, tenure, monthly, contract, internet)).filter(Boolean).join(" ");
     return advice || "Consider a personalised retention offer for this customer.";
   }

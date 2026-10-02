@@ -49,12 +49,17 @@ jobs:
       - run: npm run typecheck --workspace=shared
       - run: npm test --workspace=shared
 
-  # ── Reviewed services ────────────────────────────────────────────────────
-  # The copilot, the planning agent and the automation system are held to the
-  # full gate: lint, format, type-check of source *and* tests, build, and
-  # enforced coverage thresholds. They are a separate job from the remaining
-  # services so that their status is legible on its own rather than being
-  # averaged with code that has not yet had the same treatment.
+  # ── Node services ────────────────────────────────────────────────────────
+  # All four Node services are held to the full gate: lint, format, type-check of
+  # source *and* tests, build, and enforced coverage thresholds.
+  #
+  # This matrix used to hold three, with `ai-decision-system` in a separate
+  # `test-node-pending-review` job that ran `npm test` and nothing else. That job
+  # is gone. It existed because the decision system had not had the same review,
+  # and keeping it visible-but-ungated was the honest way to say so — but it is
+  # also what let that service ship with no authentication, an error envelope
+  # nothing else used, SQL written against columns that do not exist, and tests
+  # that could not fail. A gate nobody applies is a gate nobody applies.
   #
   # The multimodal service is held to the same shape of gate in `test-python`
   # below; it is a separate job only because it is Python and needs a different
@@ -74,6 +79,7 @@ jobs:
           - enterprise-ai-copilot
           - ai-planning-agent
           - ai-automation-system
+          - ai-decision-system
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -111,19 +117,35 @@ jobs:
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
-  # ── Remaining services ───────────────────────────────────────────────────
-  # Project 5 has not yet been through the review the four services above
-  # received, so it runs its own tests without the full gate. It is deliberately
-  # a separate job rather than removed: a failure here should be visible, but it
-  # should not make the reviewed services' status unreadable.
-  test-node-pending-review:
-    name: Test ${{ matrix.project }} (pending review)
+  # ── Churn model evaluation ───────────────────────────────────────────────
+  # The one evaluation harness on this platform that runs on every push, because
+  # it is the one that costs nothing and cannot flake.
+  #
+  # The other four harnesses call a hosted model: they need a key, they cost
+  # money per run, and their scores move between runs because the model is
+  # non-deterministic. That is why they sit behind `workflow_dispatch` in the
+  # `evaluate` job at the bottom of this file.
+  #
+  # This one scores a logistic regression — 55 weights and a dot product —
+  # against a holdout set committed to the repository. No key, no network, no
+  # provider, and the same inputs produce the same number every time. There is
+  # no reason to run it on demand when it can be a gate, and a model metric that
+  # is a gate is the only kind that stops a regression.
+  #
+  # It is a separate job from `test-node` rather than a step inside it because
+  # that job is a matrix over four services and this applies to exactly one.
+  #
+  # What it caught on its first run is the argument for it existing: `log_monthly`
+  # was feature index 2 in the exported weight vector, with a weight and a mean
+  # and a standard deviation, and the TypeScript feature builder never computed
+  # it. The scoring loop's `features[name] ?? 0` fell through to zero on every
+  # request, turning a feature into a constant −0.32 shift in log-odds — more
+  # than half the intercept — on every prediction the service had ever served.
+  # The build passed, the unit suite passed, and every response looked plausible.
+  # Only a measurement against labels could find it.
+  evaluate-decision-model:
+    name: Evaluate churn model
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        project:
-          - ai-decision-system
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -133,8 +155,24 @@ jobs:
           cache-dependency-path: pythonProject/package-lock.json
       - name: Install workspace dependencies
         run: npm ci
-      - name: Test
-        run: npm test --workspace=${{ matrix.project }}
+      # The harness loads dist/, not src/, so that what is measured is what ships.
+      - name: Build
+        run: npm run build --workspace=ai-decision-system
+      # Enforces its own gates: ROC AUC, PR-AUC and Brier against both trivial
+      # baselines and regression floors, zero trained-but-uncomputed features,
+      # zero holdout rows rejected by the service's own validator, and a fixture
+      # whose recorded model version matches the engine's.
+      - name: Evaluate
+        run: npm run evaluate --workspace=ai-decision-system
+        env:
+          EVAL_REPORT: ${{ runner.temp }}/decision-eval-report.md
+      - name: Upload the evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: decision-eval-report
+          path: ${{ runner.temp }}/decision-eval-report.md
+          if-no-files-found: warn
 
   # ── Integration tests against real Postgres + pgvector ───────────────────
   # These catch the one class of bug unit tests cannot: SQL that does not match
@@ -185,11 +223,12 @@ jobs:
       - name: Install workspace dependencies
         run: npm ci
 
-      - name: Build the three reviewed services
+      - name: Build the Node services
         run: |
           npm run build --workspace=enterprise-ai-copilot
           npm run build --workspace=ai-planning-agent
           npm run build --workspace=ai-automation-system
+          npm run build --workspace=ai-decision-system
 
       - name: Integration tests (enterprise-ai-copilot)
         run: npm run test:integration --workspace=enterprise-ai-copilot
@@ -206,6 +245,20 @@ jobs:
       # throughout, because it mocked the pool.
       - name: Integration tests (ai-automation-system)
         run: npm run test:integration --workspace=ai-automation-system
+        env:
+          JWT_SECRET: ci-integration-secret
+
+      # The worst instance of this defect on the platform, and the reason this
+      # job matters more than any unit suite. Every statement in the decision
+      # system's pgStore.ts named columns that do not exist — `input_fields`
+      # against a schema declaring `input_features`, `label` against
+      # `prediction`, `explanation` against `top_features` — it inserted a
+      # randomUUID() into a SERIAL primary key, and it never supplied
+      # `prediction_id`, which is UNIQUE NOT NULL. `POST /predict` therefore
+      # answered 500 for every caller in the deployed image, while the unit suite
+      # passed green against the in-memory store.
+      - name: Integration tests (ai-decision-system)
+        run: npm run test:integration --workspace=ai-decision-system
         env:
           JWT_SECRET: ci-integration-secret
 
@@ -362,6 +415,15 @@ jobs:
           # been scanned either, and it is the one image that installs a large
           # third-party Python dependency tree.
           - multimodal-intelligence-app
+          # Added with the Project 5 work, and for the same reason: this image
+          # also could not be built, because it COPYed an `ai-decision-system/
+          # frontend` directory that has never existed in this repository. The
+          # `docker-build` job above has listed it since that job was written, so
+          # that job has been red for this service for its entire life — and
+          # `image-scan` omitted it, so the one image nobody could build was also
+          # the one image nobody scanned. It was additionally still on
+          # node:20-alpine, which left support on 2026-04-30.
+          - ai-decision-system
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -382,10 +444,13 @@ jobs:
   # cannot run on every push. They are the measurements the READMEs quote, and
   # this job is how those numbers are reproduced on demand.
   #
-  # The job builds up to all four reviewed services running at once, then
-  # finishes with the cross-service contract suite — the only test that can
-  # assert the four agree with each other rather than each being internally
-  # consistent.
+  # The job builds up to all five services running at once, then finishes with
+  # the cross-service contract suite — the only test that can assert the five
+  # agree with each other rather than each being internally consistent.
+  #
+  # Project 5's own model evaluation is not here. It needs no key and no network,
+  # so it runs on every push in `evaluate-decision-model` above rather than
+  # waiting for someone to click a button.
   evaluate:
     name: Evaluation harnesses and contracts
     if: github.event_name == 'workflow_dispatch'
@@ -536,8 +601,44 @@ jobs:
         if: failure()
         run: docker logs multimodal
 
+      # ── Project 5 ────────────────────────────────────────────────────────
+      # Started for the contract suite. Its own model evaluation already ran on
+      # this push in `evaluate-decision-model`, hermetically and without a key,
+      # so there is nothing to measure here — but the contract assertions need it
+      # live alongside the other four, and the issuer-replay checks need it
+      # signing with the same JWT_SECRET as its siblings.
+      #
+      # Run from its image rather than from source, deliberately. `docker-build`
+      # proves an image *builds*; nothing proved one *runs*, and the difference
+      # is not academic here. This image built successfully and then died on its
+      # first line with "exports is not defined in ES module scope", because the
+      # runtime stage copies the workspace root manifest — which declares
+      # `"type": "module"` — next to CommonJS output. From source the nearest
+      # manifest is the service's own, so the same code worked on a developer's
+      # machine and in every other CI job.
+      #
+      # Executing the artefact is the only check that could have caught that, so
+      # the contract suite now talks to the artefact.
+      - name: Build the decision-system image
+        run: docker build -f ai-decision-system/Dockerfile -t ai-decision-system:eval .
+
+      - name: Start the decision system
+        run: |
+          docker run -d --name decision --network host \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e REDIS_URL="$REDIS_URL" \
+            -e JWT_SECRET="$JWT_SECRET" \
+            -e ENABLE_DEMO_TOKEN_ENDPOINT=true \
+            -e PORT=4000 \
+            ai-decision-system:eval
+          npx --yes wait-on -t 60000 http://localhost:4000/health
+
+      - name: Decision system logs
+        if: failure()
+        run: docker logs decision
+
       # ── Cross-service contracts ──────────────────────────────────────────
-      # This runs here rather than in its own job because it needs all four
+      # This runs here rather than in its own job because it needs all five
       # services live at once, and they are already running by this point.
       # Standing up a second copy of the stack to assert the same thing would
       # double the cost of a manual run for nothing.
@@ -558,3 +659,4 @@ jobs:
           AGENT_URL: http://localhost:4003
           AUTOMATION_URL: http://localhost:4001
           MULTIMODAL_URL: http://localhost:8000
+          DECISION_URL: http://localhost:4000

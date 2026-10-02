@@ -102,6 +102,9 @@ gate-done.txt
 fmt-done.txt
 eval-report.md
 *-eval-report.md
+# Written by ai-decision-system/verify.ps1, which is committed.
+verify-report.txt
+holdout-run.txt
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Docker Volumes (Local data)

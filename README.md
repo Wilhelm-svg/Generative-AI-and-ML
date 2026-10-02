@@ -52,24 +52,54 @@ This platform provides a unified, production-grade architecture where five speci
   path is covered instead by `scripts/smoke.py` against a real clip: 64
   assertions, 0 failures
 
-**Explainable Predictions vs Black-Box ML** — *rationale only, not yet measured*
+**Explainable Predictions vs Black-Box ML** — *measured*
 - Traditional: XGBoost outputs `churn_probability: 0.87` with no context
-- GenAI: LLM turns the model's own feature attributions into an action
+- Here: a logistic regression, so each feature's contribution is exactly
+  wᵢ·(xᵢ−μᵢ)/σᵢ — an exact attribution rather than an approximation of one, and
+  the top three drive a specific recommendation
+- Measured on a committed 2,113-row holdout: **ROC AUC 0.8495, PR-AUC 0.6698,
+  Brier 0.1630**, run `npm run evaluate` in `ai-decision-system/` to reproduce.
+  The simpler model that makes the attribution exact turned out to *beat* the
+  stacked ensemble it replaced at serving time (AUC 0.8462), so the
+  explainability cost nothing in accuracy
+- Also measured, and less flattering: **expected calibration error 0.1506**, with
+  every decile over-predicting. The ranking is sound and the absolute
+  probabilities are inflated by `class_weight="balanced"`, so `confidence` is a
+  score and not a probability. Stated here because the service persists that
+  number and thresholds on it
 
 > **On the numbers above.** Every figure in this document is the output of an
-> evaluation harness in this repository, run against a live service, that exits
-> non-zero if it regresses. Four of the five services now have one:
+> evaluation harness in this repository that exits non-zero if it regresses. All
+> five services now have one:
 >
-> | Service | Harness | Figures quoted here |
-> |---|---|---|
-> | Enterprise AI Copilot | `npm run evaluate` | yes |
-> | AI Planning Agent | `npm run evaluate` | yes |
-> | AI Automation System | `npm run evaluate` | yes |
-> | Multimodal Intelligence App | `python -u scripts/evaluate.py` | yes |
-> | AI Decision System | none | no |
+> | Service | Harness | Needs a key | Runs |
+> |---|---|---|---|
+> | Enterprise AI Copilot | `npm run evaluate` | yes | on demand |
+> | AI Planning Agent | `npm run evaluate` | yes | on demand |
+> | AI Automation System | `npm run evaluate` | yes | on demand |
+> | Multimodal Intelligence App | `python -u scripts/evaluate.py` | yes | on demand |
+> | AI Decision System | `npm run evaluate` | no | **every push** | 
 >
-> The last row carries no metrics rather than invented ones: a service with no
-> harness is not evidence of anything.
+> The last row is the odd one, and the difference is instructive. The other four
+> harnesses call a hosted model: they cost money per run and their scores move
+> between runs, so they sit behind `workflow_dispatch`. The decision system
+> scores a logistic regression against a holdout set committed to the
+> repository — no key, no network, deterministic — so there is no reason for it
+> to be a button rather than a gate.
+>
+> It is also the harness that justified the whole exercise. On its first run it
+> found that a trained feature, `log_monthly`, was present in the exported
+> weight vector and never computed by the serving code, so it had been
+> contributing a constant −0.32 to every churn probability the service had ever
+> returned instead of varying with the input. The build passed, the unit suite
+> passed, and every response looked plausible. Only a measurement against labels
+> could have found it.
+>
+> Earlier revisions of this file quoted "100% accuracy on invoice amounts",
+> "250x cost reduction" and "3x higher user trust in predictions (internal
+> survey)". No such measurement or survey existed. They have been removed rather
+> than restated, because one fabricated number costs the reader their trust in
+> the measured ones sitting beside it.
 >
 > Earlier revisions of this file quoted "100% accuracy on invoice amounts",
 > "250x cost reduction" and "3x higher user trust in predictions (internal
@@ -154,7 +184,7 @@ This platform provides a unified, production-grade architecture where five speci
 | **All LLM tasks** | `openai/gpt-oss-120b` (Groq), overridable with `GROQ_MODEL` | Strong reasoning at very low cost ($0.15/$0.75 per 1M input/output tokens) on Groq's fast inference. Evaluation uses the cheaper `openai/gpt-oss-20b` | This project originally targeted `llama-3.3-70b-versatile`, which Groq has since **decommissioned** — it now returns 404 `model_not_found`. Model IDs are therefore configuration, not constants: verify against `GET /openai/v1/models` and note that a retired model degrades to a 503 `llm_unavailable` rather than a crash |
 | **Embeddings** | Pluggable 768-dim provider, with a deterministic local fallback | The `document_chunks.embedding` column is `vector(768)`, so any 768-dim model works: point `EMBEDDINGS_BASE_URL` at any OpenAI-compatible `/embeddings` endpoint (Ollama, LM Studio, vLLM, Nomic, OpenAI). With none configured the service uses a dependency-free lexical embedder so it stays runnable offline | Considered bundling sentence-transformers, but that pulls a large ONNX runtime into a Node service. Note the fallback matches on wording, not meaning: configure a real provider for semantic retrieval |
 | **Transcription** | Whisper-base (local) | Runs offline, 74M parameters | Considered the hosted Whisper API, but local execution keeps audio on the host and has zero marginal cost. Speed on CPU is not benchmarked here |
-| **Churn Prediction** | Stacked Ensemble (XGBoost + LightGBM + RF) | Calibrated probabilities, explainable features | Considered a neural network, but the ensemble gives better-calibrated probabilities and usable feature attributions. **See `ai-decision-system/README.md` for its accuracy** — this table previously claimed 94%, contradicting the 80% that project's own README reports, and neither figure came from a harness anyone can re-run |
+| **Churn Prediction** | Logistic regression, 55 standardised features, evaluated in-process | Exact per-feature attribution, zero marginal cost, sub-millisecond | A stacked ensemble (XGBoost + LightGBM + RF) *is* trained, but it cannot be expressed as a dot product, so `train_model.py` exports a separate standalone logistic regression and that is what serves traffic. This row named the ensemble for a long time, as did the engine header and `/telemetry`'s `modelId`. Serving the simpler model is a defensible trade — it makes the attribution exact rather than approximated — but it has to be stated, because the published accuracy figures were the ensemble's. Run `npm run evaluate` for the served model's own numbers; this table previously claimed 94%, contradicting the 80% in that project's own README, and neither came from a harness anyone could re-run |
 
 ### Prompting Techniques & Lessons Learned
 
@@ -427,14 +457,24 @@ yt-dlp, FFmpeg, Whisper — against a 19-second clip: **64 assertions, 0 failure
 
 ### Churn Prediction Performance (AI Decision System)
 
-**See `ai-decision-system/README.md`.** No figures are reproduced here.
+**See `ai-decision-system/README.md`,** and run `npm run evaluate` in that
+workspace for the served model's own numbers. No figures are reproduced here.
 
 > This section previously reported 94.2% accuracy, 0.91 precision, 0.88 recall
 > and 0.96 AUC-ROC. That contradicted the ~80% that service's own README
-> reports, and neither figure came from a harness anyone can re-run — this is the
-> one service of the five with no evaluation harness at all. The table has been
-> removed rather than reconciled, because picking whichever of two contradictory
-> numbers looks better is not a measurement.
+> reported, and neither figure came from a harness anyone could re-run. The
+> table was removed rather than reconciled, because picking whichever of two
+> contradictory numbers looks better is not a measurement.
+>
+> That service now has a harness, and building it turned up why the
+> reconciliation would have been meaningless either way: both figures described
+> a model that does not serve requests. `train_model.py` trains a stacked
+> ensemble, then exports a *separate standalone logistic regression* to
+> `engine.ts` because the ensemble cannot be written as a dot product — and the
+> pipeline only ever measured the ensemble. The shipped threshold of 0.5400 was
+> tuned on the ensemble's probabilities too. `npm run evaluate` scores the model
+> that actually answers, at the threshold it actually uses, against a committed
+> holdout set reproducing the training split exactly.
 
 **Explainability** is implemented and is worth showing. Top 3 features per
 prediction with impact direction and magnitude:
@@ -700,16 +740,18 @@ curl -X POST http://localhost:4001/jobs \
 - **Single process per replica**: Whisper holds a model in memory per worker, so the image runs one worker and scaling is by replica.
 
 **Decision System**:
+- **The served model is not the trained ensemble**: `train_model.py` trains a stacked ensemble, then exports a separate standalone logistic regression because the ensemble cannot be expressed as the dot product the TypeScript engine evaluates. `npm run evaluate` measures the exported model; the ensemble's figures are reported separately and labelled as such.
+- **The shipped threshold was tuned on a different model**: 0.5400 maximises F1 over the ensemble's validation probabilities. The evaluation harness reports the holdout-optimal threshold for the served model as a diagnostic but does not apply it — re-tuning on the holdout would stop the holdout being out-of-sample.
+- **No extrapolation outside the training ranges**: measured, not assumed — AUC 0.4924 ± 0.0826 across tenure bands the model was not trained on. `validation.ts` therefore rejects out-of-range input rather than clamping it, so `tenure: 200` is a 400 and not a confident guess.
 - **Static model**: Trained once on historical data. No online learning or model updates.
 - **Telco-specific**: Churn model only works for telecom customers. Not generalizable to other domains.
-- **No drift detection**: Model performance may degrade over time as customer behavior changes.
+- **No drift detection**: Model performance may degrade over time as customer behavior changes. The pieces are in place — every prediction stores its `model_version`, its inputs and its confidence — but nothing compares live score distributions against the holdout.
 
 ### Constraints
 
 - **Free-tier LLM**: Groq API has rate limits (30 req/min). Production would need paid tier or self-hosted models.
 - **Local Whisper**: Transcription is CPU-bound. GPU acceleration would improve speed 10x.
-- **One service still has no authentication**: the AI Decision System. The other four require issuer-bound HS256 bearer tokens and enforce the same three-role RBAC table; the cross-service contract suite asserts that a token minted by one is rejected by the others. An earlier revision of this line said only the Enterprise Copilot had auth, which stopped being true three services ago.
-- **No distributed tracing**: Observability logs per-service but doesn't track requests across services.
+- **No distributed tracing backend**: every service emits and adopts `X-Request-Id`, so a single trace can be followed across all five by correlation id, but nothing aggregates them. There is no Jaeger, no OTLP collector, and no span hierarchy — reconstructing a cross-service request means grepping five logs for the same id. Earlier revisions of this line claimed only the Enterprise Copilot had authentication, and then that the AI Decision System still had none; both have been true at different times and neither is now. All five require issuer-bound HS256 bearer tokens and enforce the same three-role RBAC table, and the cross-service contract suite asserts in both directions that a token minted by any one of them is rejected by the other four.
 
 ---
 

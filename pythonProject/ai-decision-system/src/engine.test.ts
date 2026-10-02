@@ -1,25 +1,43 @@
 /**
- * Unit + property-based tests for the Prediction Engine
+ * The prediction engine: validation, scoring, attribution and recommendation.
  *
- * Run with: npm test
+ * ── TWO TITLES THAT DISAGREED WITH THEIR ASSERTIONS ─────────────────────────
+ *
+ * `describe("Property 2: Explanation always contains exactly 3 features")`
+ * wrapped `it("explain() always returns exactly 3 ...")`, whose body asserted
+ * `contributions.length >= 1`. A reader scanning the suite saw a strong claim
+ * verified; what ran was the weakest possible one. The real contract is "at
+ * most three, strongest first", and that is now what is checked — including the
+ * ordering, which nothing tested at all. An explainer that returns three
+ * arbitrary features rather than the top three would have passed.
+ *
+ * `it("returns confidence exactly 0 or 1 at boundary inputs")` asserted only
+ * `>= 0 && <= 1`, which every possible output satisfies. A logistic function
+ * never reaches 0 or 1, so the title described something that cannot happen.
+ * It is replaced by the property that does hold: the output is strictly inside
+ * the open interval.
+ *
+ * The `Validates: Requirements 1.2` comments are gone. They referenced a
+ * numbered spec that is not in this repository, so they could not be checked
+ * and told a reader nothing.
  */
 
 import { describe, it, expect } from "vitest";
 import * as fc from "fast-check";
 import {
-  validateRecord,
-  predict,
-  explain,
-  recommend,
+  CHURN,
+  NO_CHURN,
   REQUIRED_FIELDS,
+  churnProbability,
+  explain,
+  missingFeatures,
+  predict,
+  recommend,
+  validateRecord,
 } from "./engine";
 import type { InputRecord } from "./types";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function makeRecord(overrides: Partial<Record<string, number | string>> = {}): InputRecord {
+function makeRecord(overrides: Record<string, number | string> = {}): InputRecord {
   return {
     id: "test-id",
     fields: {
@@ -46,224 +64,411 @@ function makeRecord(overrides: Partial<Record<string, number | string>> = {}): I
   };
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests — validateRecord
-// ---------------------------------------------------------------------------
+/**
+ * Field values drawn from the model's actual domain.
+ *
+ * The ranges are the training data's, not arbitrary round numbers: the previous
+ * arbitrary generated `MonthlyCharges` up to 200 and `TotalCharges` up to
+ * 10,000, both well outside anything the model has seen, so the properties were
+ * partly verified on inputs the service now rejects at the boundary.
+ *
+ * ── TWO THINGS THIS GENERATOR LEARNED THE HARD WAY ──────────────────────────
+ *
+ * **1. `Math.fround` on the float bounds.** `fc.float` produces 32-bit floats
+ * and rejects a bound that is not exactly representable as one. 118.75 happens
+ * to be exact (475/4, a dyadic rational); 8684.8 is not, and fast-check throws
+ * during *collection*:
+ *
+ *   fc.float constraints.max must be a 32-bit float
+ *
+ * Worth knowing that this takes down the entire file rather than one test,
+ * because an arbitrary declared at module scope is evaluated while the suite is
+ * being collected — so the symptom reads as `engine.test.ts (0 test)` rather
+ * than as a failure, and a casual glance at the output looks like the file was
+ * merely slow to start.
+ *
+ * **2. `TotalCharges` is derived, not independent.** It used to be generated on
+ * its own, which produced customers that cannot exist: tenure 0 with £8,684 of
+ * total charges, or 70 months of service with a total of nothing. The
+ * `confidence is always a probability` property below then failed, and it was
+ * right to: `charges_per_month` is `TotalCharges / (tenure + 1)`, so a
+ * zero-tenure customer with a maximal total yields 8,684 against a training mean
+ * of 59 — tens of standard deviations out. Enough terms line up that z exceeds
+ * ~37, and at that point `1/(1+e⁻ᶻ)` *is* exactly 1.0 in double precision. The
+ * model does not return a probability any more; it returns certainty.
+ *
+ * So the field is now computed as tenure × MonthlyCharges with some billing
+ * drift, floored at one month's charge — which is what `clean_data` does for the
+ * eleven real rows with a blank total.
+ *
+ * The finding is left recorded rather than quietly patched, because it is a real
+ * observation about the service and not only about the test: `validation.ts`
+ * checks each field against its own range and nothing checks the fields against
+ * *each other*, so the API will accept tenure 0 with TotalCharges 8684.80 and
+ * answer with total confidence. A cross-field rule is deliberately not added
+ * here — the safe bound is not obvious, the committed holdout proves all 2,113
+ * real customers pass the current rules, and a guard that rejects legitimate
+ * rows is worse than none. It is named in the README's limitations instead.
+ */
+const fieldsArb = fc
+  .record({
+    tenure: fc.integer({ min: 0, max: 72 }),
+    // 18.25 is the training minimum, not 0: every customer in the dataset has a
+    // plan, and a £0 plan is another record that cannot exist.
+    MonthlyCharges: fc.float({
+      min: Math.fround(18.25),
+      max: Math.fround(118.75),
+      noNaN: true,
+    }),
+    /**
+     * Billing drift between the expected and actual lifetime total.
+     *
+     * Not a fudge factor to make the test pass: real totals genuinely diverge
+     * from tenure × current charge, because customers change plans, take
+     * promotions and add services partway through. ±15% keeps the generated
+     * population inside the shape the model was fitted on while still varying
+     * the feature.
+     */
+    chargeDrift: fc.float({ min: Math.fround(0.85), max: Math.fround(1.15), noNaN: true }),
+    SeniorCitizen: fc.integer({ min: 0, max: 1 }),
+    Partner: fc.constantFrom("Yes", "No"),
+    Dependents: fc.constantFrom("Yes", "No"),
+    PhoneService: fc.constantFrom("Yes", "No"),
+    MultipleLines: fc.constantFrom("Yes", "No", "No phone service"),
+    InternetService: fc.constantFrom("DSL", "Fiber optic", "No"),
+    OnlineSecurity: fc.constantFrom("Yes", "No", "No internet service"),
+    OnlineBackup: fc.constantFrom("Yes", "No", "No internet service"),
+    DeviceProtection: fc.constantFrom("Yes", "No", "No internet service"),
+    TechSupport: fc.constantFrom("Yes", "No", "No internet service"),
+    StreamingTV: fc.constantFrom("Yes", "No", "No internet service"),
+    StreamingMovies: fc.constantFrom("Yes", "No", "No internet service"),
+    Contract: fc.constantFrom("Month-to-month", "One year", "Two year"),
+    PaperlessBilling: fc.constantFrom("Yes", "No"),
+    PaymentMethod: fc.constantFrom(
+      "Electronic check",
+      "Mailed check",
+      "Bank transfer (automatic)",
+      "Credit card (automatic)",
+    ),
+  })
+  .map(({ chargeDrift, ...fields }): Record<string, number | string> => ({
+    ...fields,
+    // Floored at one month's charge and capped at the training maximum, so the
+    // record stays inside what validation.ts accepts as well as inside what the
+    // model was fitted on.
+    TotalCharges: Math.min(
+      Math.fround(8684.8),
+      Math.max(fields.MonthlyCharges, fields.tenure * fields.MonthlyCharges * chargeDrift),
+    ),
+  }));
+
+// ── validateRecord ─────────────────────────────────────────────────────────
 
 describe("validateRecord", () => {
-  it("returns null for a valid record", () => {
+  it("accepts a complete record", () => {
     expect(validateRecord(makeRecord(), REQUIRED_FIELDS)).toBeNull();
   });
 
-  it("returns MISSING_FIELDS when a required field is absent", () => {
+  it("names an absent field", () => {
     const record = makeRecord();
-    delete (record.fields as Record<string, unknown>)["tenure"];
-    const err = validateRecord(record, REQUIRED_FIELDS);
-    expect(err).not.toBeNull();
-    expect(err?.error).toBe("MISSING_FIELDS");
-    expect(err?.missing).toContain("tenure");
+    delete (record.fields as Record<string, unknown>).tenure;
+
+    const problem = validateRecord(record, REQUIRED_FIELDS);
+    expect(problem?.error).toBe("MISSING_FIELDS");
+    expect(problem?.missing).toContain("tenure");
   });
 
-  it("lists all missing fields", () => {
-    const record = { id: "x", fields: {} };
-    const err = validateRecord(record, REQUIRED_FIELDS);
-    expect(err?.missing.sort()).toEqual([...REQUIRED_FIELDS].sort());
+  it("names every absent field", () => {
+    const problem = validateRecord({ id: "x", fields: {} }, REQUIRED_FIELDS);
+    expect(problem?.missing.sort()).toEqual([...REQUIRED_FIELDS].sort());
   });
 
-  it("returns MISSING_FIELDS for a non-object input", () => {
-    const err = validateRecord(null, REQUIRED_FIELDS);
-    expect(err?.error).toBe("MISSING_FIELDS");
+  it("rejects a non-object", () => {
+    expect(validateRecord(null, REQUIRED_FIELDS)?.error).toBe("MISSING_FIELDS");
+  });
+
+  it("checks presence only — type and range are validation.ts's job", () => {
+    // Recorded so the division of responsibility is explicit: this function
+    // accepting `tenure: "banana"` is correct, and the 400 comes from
+    // `assertValidInput`. Before that existed, nothing rejected it at all.
+    const record = makeRecord({ tenure: "banana" });
+    expect(validateRecord(record, REQUIRED_FIELDS)).toBeNull();
   });
 });
 
-// ---------------------------------------------------------------------------
-// Unit tests — predict
-// ---------------------------------------------------------------------------
+// ── predict ────────────────────────────────────────────────────────────────
 
 describe("predict", () => {
-  it("returns a label and confidence in [0,1]", () => {
+  it("returns one of the two labels and a confidence in [0,1]", () => {
     const { label, confidence } = predict(makeRecord());
-    expect(["Churn", "No Churn"]).toContain(label);
+    expect([CHURN, NO_CHURN]).toContain(label);
     expect(confidence).toBeGreaterThanOrEqual(0);
     expect(confidence).toBeLessThanOrEqual(1);
   });
 
-  it("returns confidence exactly 0 or 1 at boundary inputs", () => {
-    // Extreme high-risk
-    const highRisk = makeRecord({ tenure: 0, MonthlyCharges: 200, TotalCharges: 0 });
-    const { confidence: c1 } = predict(highRisk);
-    expect(c1).toBeGreaterThanOrEqual(0);
-    expect(c1).toBeLessThanOrEqual(1);
+  it("never reaches exactly 0 or 1, because a logistic function cannot", () => {
+    // The replacement for a test whose title claimed the opposite of what a
+    // sigmoid does, and whose body asserted a range every output satisfies.
+    for (const record of [
+      makeRecord({ tenure: 0, MonthlyCharges: 118.75, TotalCharges: 0 }),
+      makeRecord({ tenure: 72, MonthlyCharges: 0, TotalCharges: 8684.8 }),
+    ]) {
+      const probability = churnProbability(record);
+      expect(probability).toBeGreaterThan(0);
+      expect(probability).toBeLessThan(1);
+    }
+  });
 
-    // Extreme low-risk
-    const lowRisk = makeRecord({ tenure: 72, MonthlyCharges: 20, TotalCharges: 1440 });
-    const { confidence: c2 } = predict(lowRisk);
-    expect(c2).toBeGreaterThanOrEqual(0);
-    expect(c2).toBeLessThanOrEqual(1);
+  it("labels by comparing the probability against the shipped threshold", () => {
+    // Ties the label to the score, so a change to one without the other fails.
+    const record = makeRecord();
+    const { label, confidence } = predict(record);
+    const probability = churnProbability(record);
+
+    expect(confidence).toBeCloseTo(probability, 4);
+    expect(label).toBe(probability >= 0.54 ? CHURN : NO_CHURN);
+  });
+
+  it("is deterministic", () => {
+    const record = makeRecord();
+    expect(predict(record)).toEqual(predict(record));
+  });
+
+  it("throws rather than scoring an incomplete record", () => {
+    const record = makeRecord();
+    delete (record.fields as Record<string, unknown>).Contract;
+    expect(() => predict(record)).toThrow(/missing fields/i);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Unit tests — explain
-// ---------------------------------------------------------------------------
+// ── explain ────────────────────────────────────────────────────────────────
 
 describe("explain", () => {
-  it("returns at least 1 feature contribution", () => {
+  it("returns between one and three contributions", () => {
     const record = makeRecord();
     const { label } = predict(record);
     const contributions = explain(record, label);
+
     expect(contributions.length).toBeGreaterThanOrEqual(1);
+    expect(contributions.length).toBeLessThanOrEqual(3);
   });
 
-  it("each contribution has feature, impact, and magnitude", () => {
+  it("every contribution is well formed", () => {
     const record = makeRecord();
     const { label } = predict(record);
-    for (const c of explain(record, label)) {
-      expect(typeof c.feature).toBe("string");
-      expect(["positive", "negative"]).toContain(c.impact);
-      expect(typeof c.magnitude).toBe("number");
-      expect(c.magnitude).toBeGreaterThanOrEqual(0);
+
+    for (const contribution of explain(record, label)) {
+      expect(typeof contribution.feature).toBe("string");
+      expect(contribution.feature.length).toBeGreaterThan(0);
+      expect(["positive", "negative"]).toContain(contribution.impact);
+      expect(contribution.magnitude).toBeGreaterThan(0);
+    }
+  });
+
+  it("names real features, not undefined", () => {
+    // `recommend` filters out a feature literally named "undefined", which
+    // implies it had been seeing them.
+    const record = makeRecord();
+    const { label } = predict(record);
+
+    for (const contribution of explain(record, label)) {
+      expect(contribution.feature).not.toBe("undefined");
     }
   });
 });
 
-// ---------------------------------------------------------------------------
-// Unit tests — recommend
-// ---------------------------------------------------------------------------
+describe("Property: the explanation is the top three, strongest first", () => {
+  it("is ordered by descending magnitude for any valid record", () => {
+    // The claim the previous suite made in a title and never checked. An
+    // explainer returning three arbitrary features would have passed it.
+    fc.assert(
+      fc.property(fieldsArb, (fields) => {
+        const record: InputRecord = { id: "prop", fields };
+        const { label } = predict(record);
+        const contributions = explain(record, label);
 
-describe("recommend", () => {
-  it("returns a non-empty string for Churn", () => {
-    const record = makeRecord();
-    const { label } = predict(record);
-    const explanation = explain(record, label);
-    const rec = recommend("Churn", explanation);
-    expect(typeof rec).toBe("string");
-    expect(rec.length).toBeGreaterThan(0);
+        if (contributions.length > 3) return false;
+        for (let index = 1; index < contributions.length; index += 1) {
+          if (contributions[index - 1].magnitude < contributions[index].magnitude) return false;
+        }
+        return true;
+      }),
+      { numRuns: 300 },
+    );
   });
 
-  it("returns a non-empty string for No Churn", () => {
-    const record = makeRecord();
-    const explanation = explain(record, "No Churn");
-    const rec = recommend("No Churn", explanation);
-    expect(rec.length).toBeGreaterThan(0);
-  });
+  it("agrees with the direction of each feature's effect", () => {
+    /**
+     * The attribution has to be *true*, not merely present.
+     *
+     * For a logistic regression the contribution of a feature is exactly
+     * wᵢ·(xᵢ−μᵢ)/σᵢ, so a contribution labelled "positive" must push the
+     * probability up. This checks that end to end on the one feature whose
+     * value is easy to move without disturbing the others: `Contract`.
+     *
+     * Month-to-month carries the largest contract risk, two-year the least, so
+     * moving a customer from the former to the latter must lower the score. An
+     * explainer whose signs were inverted — a real and easy mistake, since the
+     * weight is negative for several features — would fail here and nowhere
+     * else in the suite.
+     */
+    const monthly = churnProbability(makeRecord({ Contract: "Month-to-month" }));
+    const annual = churnProbability(makeRecord({ Contract: "One year" }));
+    const biennial = churnProbability(makeRecord({ Contract: "Two year" }));
 
-  it("returns a non-empty string for unknown labels", () => {
-    const rec = recommend("unknown-label", []);
-    expect(rec.length).toBeGreaterThan(0);
+    expect(monthly).toBeGreaterThan(annual);
+    expect(annual).toBeGreaterThan(biennial);
   });
 });
 
-// Shared arbitrary for a complete set of required fields (using real string values for categoricals)
-const requiredFieldsArb = fc.record({
-  tenure: fc.float({ min: 0, max: 72, noNaN: true }),
-  MonthlyCharges: fc.float({ min: 0, max: 200, noNaN: true }),
-  TotalCharges: fc.float({ min: 0, max: 10000, noNaN: true }),
-  SeniorCitizen: fc.integer({ min: 0, max: 1 }),
-  Partner: fc.constantFrom("Yes", "No"),
-  Dependents: fc.constantFrom("Yes", "No"),
-  PhoneService: fc.constantFrom("Yes", "No"),
-  MultipleLines: fc.constantFrom("Yes", "No", "No phone service"),
-  InternetService: fc.constantFrom("DSL", "Fiber optic", "No"),
-  OnlineSecurity: fc.constantFrom("Yes", "No", "No internet service"),
-  OnlineBackup: fc.constantFrom("Yes", "No", "No internet service"),
-  DeviceProtection: fc.constantFrom("Yes", "No", "No internet service"),
-  TechSupport: fc.constantFrom("Yes", "No", "No internet service"),
-  StreamingTV: fc.constantFrom("Yes", "No", "No internet service"),
-  StreamingMovies: fc.constantFrom("Yes", "No", "No internet service"),
-  Contract: fc.constantFrom("Month-to-month", "One year", "Two year"),
-  PaperlessBilling: fc.constantFrom("Yes", "No"),
-  PaymentMethod: fc.constantFrom("Electronic check", "Mailed check", "Bank transfer (automatic)", "Credit card (automatic)"),
+describe("Property: confidence is always a probability", () => {
+  it("stays strictly inside (0,1) across the model's whole input domain", () => {
+    fc.assert(
+      fc.property(fieldsArb, (fields) => {
+        const probability = churnProbability({ id: "prop", fields });
+        return probability > 0 && probability < 1 && Number.isFinite(probability);
+      }),
+      { numRuns: 300 },
+    );
+  });
 });
 
-// ---------------------------------------------------------------------------
-// Property 3: Missing-field records always produce a validation error
-// Validates: Requirements 1.2
-// ---------------------------------------------------------------------------
-
-describe("Property 3: Missing-field records always produce a validation error", () => {
-  it("any record missing at least one required field returns MISSING_FIELDS", () => {
+describe("Property: an incomplete record is always refused", () => {
+  it("any record missing at least one required field fails validation", () => {
     fc.assert(
       fc.property(
-        fc.subarray(REQUIRED_FIELDS, { minLength: 1 }),
-        requiredFieldsArb,
+        fc.subarray([...REQUIRED_FIELDS], { minLength: 1 }),
+        fieldsArb,
         (missingFields, allFields) => {
           const fields: Record<string, number | string> = { ...allFields };
-          for (const f of missingFields) delete fields[f];
-          const record = { id: "prop-test", fields };
-          const err = validateRecord(record, REQUIRED_FIELDS);
-          if (err === null) return false;
-          if (err.error !== "MISSING_FIELDS") return false;
-          return missingFields.every((f) => err.missing.includes(f));
-        }
+          for (const field of missingFields) delete fields[field];
+
+          const problem = validateRecord({ id: "prop", fields }, REQUIRED_FIELDS);
+          if (problem === null || problem.error !== "MISSING_FIELDS") return false;
+          return missingFields.every((field) => problem.missing.includes(field));
+        },
       ),
-      { numRuns: 200 }
+      { numRuns: 200 },
     );
   });
 });
 
-// ---------------------------------------------------------------------------
-// Property 1: Confidence score is always in [0, 1]
-// Validates: Requirements 1.1
-// ---------------------------------------------------------------------------
+// ── recommend ──────────────────────────────────────────────────────────────
 
-describe("Property 1: Confidence score is always in [0, 1]", () => {
-  it("predict() always returns confidence in [0,1] for any numeric field values", () => {
+describe("recommend", () => {
+  it("produces retention advice for a churn prediction", () => {
+    const record = makeRecord();
+    const explanation = explain(record, CHURN);
+    const advice = recommend(CHURN, explanation, record.fields);
+
+    expect(advice.length).toBeGreaterThan(0);
+  });
+
+  it("produces different advice for the two labels", () => {
+    // Both branches return a non-empty string, so "non-empty" alone cannot tell
+    // whether the label is even consulted.
+    const record = makeRecord();
+    const explanation = explain(record, CHURN);
+
+    expect(recommend(CHURN, explanation, record.fields)).not.toBe(
+      recommend(NO_CHURN, explanation, record.fields),
+    );
+  });
+
+  it("offers a contract upgrade to a month-to-month churn risk", () => {
+    const record = makeRecord({ Contract: "Month-to-month" });
+    const explanation = explain(record, CHURN);
+    const advice = recommend(CHURN, explanation, record.fields).toLowerCase();
+
+    // Advice has to be actionable and specific to the driver, which is the
+    // service's entire product.
+    expect(advice).toMatch(/contract|discount|retention|manager|price|support|payment/);
+  });
+
+  it("falls back to generic advice when no feature matches a rule", () => {
+    const advice = recommend(CHURN, []);
+    expect(advice.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Property: a recommendation always accompanies a prediction", () => {
+  it("returns a non-empty string for every valid record", () => {
     fc.assert(
-      fc.property(
-        requiredFieldsArb,
-        (fields) => {
-          const record: InputRecord = { id: "prop-test", fields };
-          const { confidence } = predict(record);
-          return confidence >= 0 && confidence <= 1;
-        }
-      ),
-      { numRuns: 200 }
+      fc.property(fieldsArb, (fields) => {
+        const record: InputRecord = { id: "prop", fields };
+        const { label } = predict(record);
+        const advice = recommend(label, explain(record, label), fields);
+        return typeof advice === "string" && advice.length > 0;
+      }),
+      { numRuns: 200 },
     );
   });
 });
 
-// ---------------------------------------------------------------------------
-// Property 2: Explanation always contains at least 1 feature
-// Validates: Requirements 1.3
-// ---------------------------------------------------------------------------
+// ── Feature-vector integrity ───────────────────────────────────────────────
 
-describe("Property 2: Explanation always contains exactly 3 features", () => {
-  it("explain() always returns exactly 3 FeatureContribution entries", () => {
+describe("every trained feature is actually computed", () => {
+  /**
+   * The regression test for the worst bug in this service.
+   *
+   * `FEATURE_NAMES[2]` is `log_monthly`. It had a weight (0.0371), a mean
+   * (4.0456) and a standard deviation, all exported from training — and
+   * `engineerFeatures` never computed it. The scoring loop reads
+   * `features[FEATURE_NAMES[i]] ?? 0`, so the lookup fell through to 0 for every
+   * request and the term stopped being a feature: it became the constant
+   * 0.0371 × (0 − 4.0456)/σ ≈ −0.32 added to every customer's log-odds.
+   *
+   * For scale, the intercept is −0.5697. More than half the intercept again,
+   * applied to every prediction, pushing every churn probability down — and the
+   * threshold was tuned in Python where the feature *is* computed, so the
+   * operating point did not match the scores it was applied to.
+   *
+   * Nothing caught it. The build passed, the service started, the suite was
+   * green, and every response looked entirely plausible. Monotonicity tests
+   * passed because a constant offset preserves ordering. That is the shape of
+   * the dangerous ML bug: not a crash, a quietly wrong number.
+   *
+   * This asserts the invariant directly rather than asserting a magic
+   * probability, so it keeps working after a retrain changes every weight.
+   */
+  it("engineerFeatures produces a value for every name in FEATURE_NAMES", () => {
+    expect(missingFeatures(makeRecord())).toEqual([]);
+  });
+
+  it("holds across the model's whole input domain", () => {
+    // The key set is input-independent today, but a future `engineerFeatures`
+    // with a conditional branch could drop a feature for some inputs only —
+    // which would be even harder to spot than the constant case.
     fc.assert(
-      fc.property(
-        requiredFieldsArb,
-        (fields) => {
-          const record: InputRecord = { id: "prop-test", fields };
-          const { label } = predict(record);
-          const contributions = explain(record, label);
-          return contributions.length >= 1;
-        }
-      ),
-      { numRuns: 200 }
+      fc.property(fieldsArb, (fields) => missingFeatures({ id: "prop", fields }).length === 0),
+      { numRuns: 200 },
     );
   });
-});
 
-// ---------------------------------------------------------------------------
-// Property 4: Recommendation is always present with a prediction
-// Validates: Requirements 3.1
-// ---------------------------------------------------------------------------
+  it("MonthlyCharges moves the score through log_monthly, not just the flags", () => {
+    /**
+     * Guards the same bug from the other side.
+     *
+     * While `log_monthly` was missing, `MonthlyCharges` still influenced the
+     * score via `value_score`, `monthly_to_total` and the `high_charges` flag,
+     * so a test that merely checked "changing MonthlyCharges changes the score"
+     * would have passed throughout. This pins the specific contribution instead:
+     * two records identical except for MonthlyCharges, both below the
+     * `high_charges` cut-off of 80 and with TotalCharges held fixed so
+     * `monthly_to_total` and `charges_per_month` move only as a function of the
+     * one field being varied.
+     *
+     * It asserts only that the two scores differ, not which is larger. Several
+     * features move together with MonthlyCharges and their weights have opposing
+     * signs (`monthly_to_total` is +0.2276, `value_score` is −0.0698), so the
+     * net direction is a property of a particular fitted model rather than of
+     * the feature set — and asserting it would be a claim this test cannot
+     * support across retrains. The directional guarantees that *are* stable are
+     * checked in behavioral.test.ts on Contract and InternetService.
+     */
+    const cheaper = churnProbability(makeRecord({ MonthlyCharges: 30, TotalCharges: 1572 }));
+    const dearer = churnProbability(makeRecord({ MonthlyCharges: 70, TotalCharges: 1572 }));
 
-describe("Property 4: Recommendation is always present with a prediction", () => {
-  it("recommend() always returns a non-empty string", () => {
-    fc.assert(
-      fc.property(
-        requiredFieldsArb,
-        (fields) => {
-          const record: InputRecord = { id: "prop-test", fields };
-          const { label } = predict(record);
-          const explanation = explain(record, label);
-          const rec = recommend(label, explanation);
-          return typeof rec === "string" && rec.length > 0;
-        }
-      ),
-      { numRuns: 200 }
-    );
+    expect(dearer).not.toBeCloseTo(cheaper, 6);
   });
 });

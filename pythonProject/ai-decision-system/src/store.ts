@@ -1,33 +1,97 @@
 /**
- * In-memory prediction store — async interface matches PgPredictionStore
+ * The prediction-store contract, and the in-memory implementation of it.
+ *
+ * The interface is declared explicitly rather than left as a structural
+ * coincidence between two classes, which matters here more than it usually
+ * would: the two stores had already drifted. `PgPredictionStore` had a
+ * `getStats` method and `InMemoryPredictionStore` did not, so any route calling
+ * it would have worked against Postgres and thrown against memory. Neither
+ * class declared an interface, so nothing checked. Both now implement
+ * `PredictionStore` and `tsc` fails if either falls behind.
+ *
+ * The in-memory store is for tests and for local runs without a database. It
+ * deliberately mirrors the Postgres semantics — insert conflict handling and
+ * result ordering included — because a fallback that behaves differently from
+ * the real thing is how a bug reaches production having passed every test.
  */
 
-import type { StoredPrediction } from "./types";
+import type { PredictionStats, StoredPrediction } from "./types.js";
+import { CHURN, NO_CHURN } from "./engine.js";
 
-export class InMemoryPredictionStore {
+/**
+ * Whose predictions a read may see.
+ *
+ * Reads take this rather than offering an unscoped variant, so forgetting to
+ * scope a query is a type error rather than a cross-tenant data leak. `all` is
+ * reachable only for the `admin` role.
+ */
+export type OwnerScope = { kind: "all" } | { kind: "own"; userId: string };
+
+export interface PredictionStore {
+  add(prediction: StoredPrediction): Promise<void>;
+  getAll(scope: OwnerScope): Promise<StoredPrediction[]>;
+  getById(id: string, scope: OwnerScope): Promise<StoredPrediction | undefined>;
+  getByLabel(label: string, scope: OwnerScope): Promise<StoredPrediction[]>;
+  getLabelDistribution(scope: OwnerScope): Promise<Record<string, number>>;
+  getStats(scope: OwnerScope): Promise<PredictionStats>;
+}
+
+/** Whether a stored row is visible under a scope. */
+function visible(prediction: StoredPrediction, scope: OwnerScope): boolean {
+  return scope.kind === "all" || prediction.userId === scope.userId;
+}
+
+export class InMemoryPredictionStore implements PredictionStore {
   private predictions: StoredPrediction[] = [];
 
   async add(prediction: StoredPrediction): Promise<void> {
+    // Mirrors the Postgres `ON CONFLICT (prediction_id) DO NOTHING`. Without
+    // it, re-submitting an id behaved differently depending on which store was
+    // configured — and the tests only ever exercised this one.
+    if (this.predictions.some((existing) => existing.id === prediction.id)) return;
     this.predictions.push(prediction);
   }
 
-  async getAll(): Promise<StoredPrediction[]> {
-    return [...this.predictions];
+  async getAll(scope: OwnerScope): Promise<StoredPrediction[]> {
+    // Newest first, matching `ORDER BY created_at DESC`. The previous version
+    // returned insertion order, so `/predictions` was oldest-first in memory
+    // and newest-first against a database.
+    return this.visibleRows(scope);
   }
 
-  async getById(id: string): Promise<StoredPrediction | undefined> {
-    return this.predictions.find((p) => p.id === id);
+  async getById(id: string, scope: OwnerScope): Promise<StoredPrediction | undefined> {
+    const found = this.predictions.find((prediction) => prediction.id === id);
+    // Someone else's row reads as absent, not forbidden, so the endpoint cannot
+    // be used to discover which ids exist.
+    return found && visible(found, scope) ? found : undefined;
   }
 
-  async getByLabel(label: string): Promise<StoredPrediction[]> {
-    return this.predictions.filter((p) => p.label === label);
+  async getByLabel(label: string, scope: OwnerScope): Promise<StoredPrediction[]> {
+    return this.visibleRows(scope).filter((prediction) => prediction.label === label);
   }
 
-  async getLabelDistribution(): Promise<Record<string, number>> {
-    const dist: Record<string, number> = {};
-    for (const p of this.predictions) {
-      dist[p.label] = (dist[p.label] ?? 0) + 1;
+  async getLabelDistribution(scope: OwnerScope): Promise<Record<string, number>> {
+    const distribution: Record<string, number> = {};
+    for (const prediction of this.visibleRows(scope)) {
+      distribution[prediction.label] = (distribution[prediction.label] ?? 0) + 1;
     }
-    return dist;
+    return distribution;
+  }
+
+  async getStats(scope: OwnerScope): Promise<PredictionStats> {
+    const rows = this.visibleRows(scope);
+    if (rows.length === 0) {
+      return { total: 0, churn: 0, noChurn: 0, avgConfidence: null };
+    }
+    return {
+      total: rows.length,
+      churn: rows.filter((prediction) => prediction.label === CHURN).length,
+      noChurn: rows.filter((prediction) => prediction.label === NO_CHURN).length,
+      avgConfidence: rows.reduce((sum, prediction) => sum + prediction.confidence, 0) / rows.length,
+    };
+  }
+
+  private visibleRows(scope: OwnerScope): StoredPrediction[] {
+    return [...this.predictions].reverse().filter((prediction) => visible(prediction, scope));
   }
 }

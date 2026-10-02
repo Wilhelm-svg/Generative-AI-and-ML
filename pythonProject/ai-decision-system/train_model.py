@@ -1,24 +1,40 @@
 """
-train_model.py — World-Class Telco Customer Churn Pipeline
-===========================================================
+train_model.py — Telco customer churn training pipeline
+========================================================
 
-Four pillars of a world-class churn model:
-  1. WHO will churn   — calibrated binary classifier (Stacked Ensemble)
-  2. WHEN they churn  — survival-inspired time-to-churn estimate (months)
-  3. WHY they churn   — SHAP values from meta-learner (weight × z-score per feature)
+What the model answers:
+  1. WHO will churn   — binary classifier, threshold tuned for F1
+  2. WHEN they churn  — Kaplan-Meier median time-to-churn by segment (months)
+  3. WHY they churn   — exact per-feature attribution (weight × z-score)
   4. WHAT to do       — tiered action playbook by risk segment + top driver
 
-Validation strategy:
-  - In-sample  : training set metrics (accuracy, AUC, F1, precision, recall)
-  - Out-of-sample : held-out test set (stratified 70/30 split)
-  - Walk-forward  : 6 expanding-window folds (simulates production deployment)
+IMPORTANT — what trains here is not what ships
+----------------------------------------------
+This script trains a stacked ensemble (XGBoost + LightGBM + Random Forest, with
+an L2 logistic-regression meta-learner). `export_engine_ts` then exports *only
+the meta-learner's coefficients* to src/engine.ts, because that is the only part
+expressible as the dot product the TypeScript service evaluates.
 
-Model choice: Stacked Ensemble
-  - Base models: XGBoost, LightGBM, Random Forest
-  - Meta-learner: Logistic Regression (L2)
-  - HPO: Optuna for all base models
-  - Calibration: Platt scaling
-  - Threshold optimization: F1-based
+So the served model is a logistic regression, and the test metrics printed below
+are the stack's. Where they differ, the served model is the weaker one. The
+header written into src/engine.ts says so, and scripts/evaluate.mjs measures the
+served model directly rather than inheriting these numbers.
+
+Validation:
+  - In-sample     : training-set metrics (accuracy, AUC, F1, precision, recall)
+  - Out-of-sample : held-out stratified 70/30 test split — this is the
+                    generalisation estimate
+  - Tenure-band extrapolation : 6 expanding folds ordered by tenure. This is a
+                    robustness probe, NOT a walk-forward backtest. It used to be
+                    labelled as one. The dataset is a single cross-sectional
+                    snapshot with no event timestamps, so there is no time axis
+                    to walk forward along; see walk_forward_validation() and the
+                    src/engine.ts header for why the result sits near 0.5 by
+                    construction and what it does and does not tell you.
+
+Reproducibility caveat: the training data is fetched over the network from
+DATA_URL, so a rerun is only as reproducible as that URL. The evaluation harness
+in scripts/evaluate.mjs uses a committed fixture for this reason.
 
 pip install: scikit-learn pandas numpy scipy xgboost lightgbm optuna
 """
@@ -44,12 +60,21 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 
-import optuna
-import xgboost as xgb
-import lightgbm as lgb
-
+# NOTE: optuna, xgboost and lightgbm are imported inside the two functions that
+# use them rather than here.
+#
+# This is not style. `scripts/export_holdout.py` imports load_data, clean_data
+# and engineer_features from this module — deliberately, so the committed
+# evaluation fixture reproduces the training split exactly instead of
+# reimplementing it and drifting. At module scope these three imports made that
+# cost a gradient-boosting toolchain (plus the system libgomp they link against)
+# to read a CSV and call train_test_split, which in a container is several
+# hundred megabytes and a few minutes to produce a JSON file.
+#
+# Deferred, the data pipeline is importable with pandas and scikit-learn alone.
+# Nothing else changes: both functions below import what they need on entry, and
+# a missing dependency still fails immediately and by name when training runs.
 warnings.filterwarnings("ignore")
-optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 # ── Constants ──────────────────────────────────────────────────────────────
 DATA_URL = (
@@ -221,20 +246,53 @@ def fit_survival_model(df_clean: pd.DataFrame) -> dict:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# SECTION 5 — WALK-FORWARD VALIDATION
+# SECTION 5 — TENURE-BAND EXTRAPOLATION PROBE
 # ══════════════════════════════════════════════════════════════════════════════
 
 def walk_forward_validation(X: pd.DataFrame, y: pd.Series, n_folds: int = 6) -> dict:
     """
-    Expanding-window walk-forward validation with stacked ensemble.
-    Simulates production deployment: train on past, test on future.
-    Sorts by tenure as a proxy for customer age (earlier customers = older data).
+    Expanding-window probe over tenure-ordered folds: train on lower tenure
+    bands, test on the next band up.
+
+    This is NOT a walk-forward backtest, though it was documented as one
+    ("simulates production deployment: train on past, test on future"). The
+    Telco dataset is a single cross-sectional snapshot — every customer is
+    observed at the same moment and there is no event timestamp in it — so there
+    is no temporal order to walk forward through. Sorting by `tenure` sorts by a
+    *feature of the customer*, not by a clock.
+
+    What it therefore measures is extrapolation across tenure ranges, and it is
+    near chance by construction for two reasons:
+
+      1. It removes the model's strongest signal. log_tenure carries the
+         largest-magnitude coefficient, with loyalty_score and tenure_sq close
+         behind; within a narrow tenure band those barely vary.
+      2. It induces severe covariate shift — short-tenure customers churn far
+         more often, so each fold trains on one base rate and is scored on
+         another.
+
+    Kept, under an accurate name, because it is a real statement about a real
+    limitation: the model should not be trusted outside its training tenure
+    range, which is why src/validation.ts rejects out-of-range inputs instead of
+    scoring them. The function name is left alone so as not to break callers;
+    the printed and exported labels are what readers actually see.
+
+    Read the held-out stratified test metrics (Section 4) for generalisation.
     """
     print("\n" + "=" * 70)
-    print("SECTION 5 — WALK-FORWARD VALIDATION (Stacked Ensemble)")
+    print("SECTION 5 — TENURE-BAND EXTRAPOLATION PROBE (not a walk-forward backtest)")
     print("=" * 70)
+    print("  Folds are ordered by tenure, which is a feature and not a clock.")
+    print("  Expect AUC near 0.50: the folds strip the model's strongest")
+    print("  predictor and shift the churn base rate between train and test.")
+    print("  This measures extrapolation to unseen tenure ranges, nothing more.")
 
-    # Sort by tenure (proxy for temporal order)
+    # Deferred so this module stays importable without a gradient-boosting
+    # toolchain — see the note beside the imports at the top of the file.
+    import lightgbm as lgb
+    import xgboost as xgb
+
+    # Sort by tenure (a customer attribute — NOT a temporal order; see docstring)
     sort_idx = X["log_tenure"].argsort().values if "log_tenure" in X.columns else np.arange(len(X))
     X_sorted = X.iloc[sort_idx].reset_index(drop=True)
     y_sorted = y.iloc[sort_idx].reset_index(drop=True)
@@ -291,7 +349,10 @@ def walk_forward_validation(X: pd.DataFrame, y: pd.Series, n_folds: int = 6) -> 
 
     mean_auc = np.mean([r["auc"] for r in fold_results])
     std_auc  = np.std([r["auc"] for r in fold_results])
-    print(f"\n  Walk-forward AUC: {mean_auc:.4f} ± {std_auc:.4f}")
+    print(f"\n  Tenure-band extrapolation AUC: {mean_auc:.4f} ± {std_auc:.4f}")
+    print("  Read this as 'does not extrapolate across tenure bands', NOT as")
+    print("  'performs at chance'. Section 8's held-out test split is the")
+    print("  generalisation estimate.")
 
     return {"folds": fold_results, "mean_auc": round(mean_auc, 4), "std_auc": round(std_auc, 4)}
 
@@ -307,6 +368,14 @@ def train_model(
     print("\n" + "=" * 70)
     print("SECTION 6 — MODEL TRAINING (Stacked Ensemble: XGBoost + LightGBM + RF + LR)")
     print("=" * 70)
+
+    # Deferred so this module stays importable without a gradient-boosting
+    # toolchain — see the note beside the imports at the top of the file.
+    import lightgbm as lgb
+    import optuna
+    import xgboost as xgb
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     scaler = StandardScaler()
     X_tr_s = scaler.fit_transform(X_train)
@@ -549,36 +618,133 @@ def export_engine_ts(
 
     auc_gap = train_metrics["auc"] - test_metrics["auc"]
 
+    model_version = f"churn-logreg-{len(feature_names)}f-thr{threshold:.4f}"
+
     header = f'''/**
- * Prediction Engine — Stacked Ensemble (XGBoost + LightGBM + RF + LR)
- * ====================================================================
- * Dataset  : Telco Customer Churn (IBM, 7,043 customers)
- * Split    : Stratified 70/30 train/test
+ * Prediction Engine — logistic regression over {len(feature_names)} standardised features
+ * =====================================================================
  *
- * MODEL ARCHITECTURE:
- *   Base Models: XGBoost, LightGBM, Random Forest
- *   Meta-Learner: Logistic Regression (L2, C={best_C:.4f})
- *   HPO: Optuna (30 trials per base model, 20 for meta-learner)
- *   Calibration: Platt scaling
- *   Threshold: F1-optimized ({threshold:.4f})
+ * Dataset : Telco Customer Churn (IBM). All 7,043 published rows are used.
+ *           11 rows have a blank TotalCharges; `clean_data` imputes those with
+ *           MonthlyCharges rather than dropping them, so nothing is discarded.
+ *           The README's "7,032 customers" is the count you get if you drop
+ *           them instead, which this pipeline does not do — 7,032 and 7,043
+ *           were both quoted here as if they described the same thing.
+ *           `customerID` and `gender` are dropped as non-predictors.
+ * Split   : stratified 70/30 train/test
  *
- * PERFORMANCE:
- *   IN-SAMPLE  (train): AUC={train_metrics['auc']:.4f} | F1={train_metrics['f1']:.4f} | Acc={train_metrics['accuracy']:.4f}
- *   OUT-OF-SAMPLE (test): AUC={test_metrics['auc']:.4f} | F1={test_metrics['f1']:.4f} | Acc={test_metrics['accuracy']:.4f}
- *   WALK-FORWARD: AUC={wf_result['mean_auc']:.4f} ± {wf_result['std_auc']:.4f} ({len(wf_result['folds'])} folds)
- *   Overfitting gap: AUC {auc_gap:+.4f} {'⚠' if auc_gap > 0.05 else '✓'}
+ * ── WHAT ACTUALLY RUNS HERE ─────────────────────────────────────────────────
  *
- * METRICS:
- *   Brier score (test): {test_metrics['brier']:.4f} (0=perfect, 0.25=random)
- *   PR-AUC (test)     : {test_metrics['avg_prec']:.4f}
+ * A single logistic regression: z = INTERCEPT + Σ wᵢ·(xᵢ − μᵢ)/σᵢ.
  *
- * SHAP method: weight_i × (value_i − mean_i) / std_i  (exact for LR meta-learner)
- * Survival   : Kaplan-Meier median time-to-churn by contract × internet
+ * This header used to be titled "Stacked Ensemble (XGBoost + LightGBM + RF +
+ * LR)", and `/telemetry` reported `modelId: "stacked-ensemble-xgb-lgbm-rf"`.
+ * Neither was true of anything that runs here.
+ *
+ * train_model.py really does train that stack. Then, because the stack cannot
+ * be expressed as a dot product, it trains a *separate, standalone* logistic
+ * regression on the same {len(feature_names)} features and exports that instead
+ * — the weights below. Its own comment says so: "The stacked ensemble is too
+ * complex to implement in TS, so we export a simpler model."
+ *
+ * So the served model is not the stack, and it is not the stack's meta-learner
+ * either. It is a third model, and two things follow that matter more than the
+ * naming:
+ *
+ *   1. Its accuracy was never measured. `full_evaluation` scores the *stack*,
+ *      and those are the numbers in the next section and the only ones this
+ *      repository ever published. The model that actually answers requests had
+ *      no measured performance at all.
+ *   2. Its threshold was tuned for a different model. {threshold:.4f} was chosen
+ *      by maximising F1 over the *stack's* validation probabilities, then
+ *      applied to this model's output. Two classifiers that rank similarly can
+ *      still put their probability mass in different places, so an operating
+ *      point transferred between them is an assumption, not a measurement.
+ *
+ * `scripts/evaluate.mjs` closes both gaps: it scores this file, at this
+ * threshold, against a committed holdout set.
+ *
+ * ── MEASURED PERFORMANCE (of the trained stack) ─────────────────────────────
+ *
+ *   IN-SAMPLE     (train): AUC={train_metrics['auc']:.4f} | F1={train_metrics['f1']:.4f} | Acc={train_metrics['accuracy']:.4f}
+ *   OUT-OF-SAMPLE (test) : AUC={test_metrics['auc']:.4f} | F1={test_metrics['f1']:.4f} | Acc={test_metrics['accuracy']:.4f}
+ *   Brier (test)         : {test_metrics['brier']:.4f}   (0=perfect, 0.25=uninformative)
+ *   PR-AUC (test)        : {test_metrics['avg_prec']:.4f}
+ *   Train→test AUC gap   : {auc_gap:+.4f}
+ *   Meta-learner         : L2 logistic regression, C={best_C:.4f}, threshold F1-optimised at {threshold:.4f}
+ *
+ * Every figure above describes the stack, not this file. They are kept because
+ * they are real measurements of a real model and they bound what the feature
+ * set supports — but they are not this model's score, and they were presented
+ * as if they were. For the served model's own numbers, run `npm run evaluate`.
+ *
+ * ── THE TENURE-EXTRAPOLATION PROBE, AND WHY IT READS ≈0.5 ───────────────────
+ *
+ *   Tenure-band extrapolation: AUC={wf_result['mean_auc']:.4f} ± {wf_result['std_auc']:.4f} ({len(wf_result['folds'])} expanding folds)
+ *
+ * This number used to be labelled "WALK-FORWARD" and described as "simulates
+ * production deployment: train on past, test on future", printed beside a tick
+ * on the overfitting gap. It is none of those things, and read next to a tick
+ * it said the opposite of what it means.
+ *
+ * The Telco dataset is a single cross-sectional snapshot: every customer is
+ * observed at the same moment, and there is no event timestamp anywhere in it.
+ * There is therefore no temporal order to walk forward through. The fold
+ * generator sorts by `tenure` and calls that time — but tenure is a *feature of
+ * the customer*, not a clock. A customer with tenure=1 and one with tenure=70
+ * are both observed today.
+ *
+ * Sorting on tenure does two things that put the result at chance by
+ * construction:
+ *
+ *   1. It removes the model's strongest signal. `log_tenure` carries the
+ *      largest-magnitude weight in the vector below, with loyalty_score and
+ *      tenure_sq close behind. Inside a narrow tenure band those features
+ *      barely vary, so there is almost nothing left to discriminate on.
+ *   2. It induces severe covariate shift. Short-tenure customers churn far more
+ *      than long-tenure ones, so each fold trains on one base rate and is
+ *      scored on another.
+ *
+ * So this figure does **not** mean the model is at chance on its actual task.
+ * It means the model does not extrapolate to tenure ranges it was not trained
+ * on — a real and useful limitation, which `src/validation.ts` turns into a
+ * rejected request rather than a confident guess. It is kept under an accurate
+ * name rather than deleted, because deleting an inconvenient measurement is
+ * worse than mislabelling one.
+ *
+ * SHAP method: wᵢ·(xᵢ − μᵢ)/σᵢ — exact for a logistic regression, which is one
+ *              genuine advantage of serving the meta-learner alone.
+ * Survival   : Kaplan-Meier median time-to-churn by contract × internet.
  *
  * Generated by train_model.py — do not edit manually, run python train_model.py
  */
 
 import type {{ InputRecord, FeatureContribution, ValidationError }} from "./types";
+
+// ── Model identity ─────────────────────────────────────────────────────────
+//
+// Recorded on every persisted prediction (`predictions.model_version`), which
+// previously held NULL for every row: the column existed and nothing wrote it,
+// so there was no way to tell which model produced a stored decision. For a
+// service whose whole product is explainable decisions, "which model said this"
+// is not an optional field.
+//
+// Derived from what the model *is* rather than from a date, so it changes when
+// the model changes and can be checked against this file. It names the served
+// architecture — not the training pipeline.
+export const MODEL_VERSION = "{model_version}";
+
+// ── Labels ─────────────────────────────────────────────────────────────────
+//
+// Exported as constants because the vocabulary had drifted into three forms.
+// The engine emits "Churn"/"No Churn"; `insights.ts` filtered on `"churn"`, so
+// its high-confidence-churn insight could never fire on real data; and
+// `pgStore.getStats` aggregated on `'churn'`/`'no-churn'`, so every count it
+// returned was zero. Three spellings, two of them unreachable, and no test that
+// crossed the boundary between them.
+export const CHURN = "Churn";
+export const NO_CHURN = "No Churn";
+export type ChurnLabel = typeof CHURN | typeof NO_CHURN;
 '''
 
     weights_json   = json.dumps(weights)
@@ -613,6 +779,14 @@ function engineerFeatures(fields: Record<string, number | string>): Record<strin
   const maxM    = 118.75;
 
   const log_tenure        = Math.log1p(tenure);
+  // FEATURE_NAMES[2]. This line was missing while the weight, mean and std for
+  // log_monthly stayed in the arrays above, so the lookup
+  // `features["log_monthly"] ?? 0` fell through to 0 on every single request and
+  // the term collapsed to a constant shift in log-odds of w·(0 − μ)/σ ≈ −0.32.
+  // Not a rounding difference: that is over half the intercept, applied to every
+  // customer, and it invalidated the threshold tuned here in Python where this
+  // feature *is* computed. Keep this in step with Section 3 above.
+  const log_monthly       = Math.log1p(monthly);
   const monthly_to_total  = monthly / (total + 1);
   const charges_per_month = total / (tenure + 1);
   const tenure_sq         = Math.pow(tenure / 72, 2);
@@ -641,7 +815,7 @@ function engineerFeatures(fields: Record<string, number | string>): Record<strin
 
   return {{
     SeniorCitizen: senior,
-    log_tenure, monthly_to_total, charges_per_month, tenure_sq,
+    log_tenure, log_monthly, monthly_to_total, charges_per_month, tenure_sq,
     value_score, loyalty_score,
     contract_risk, internet_risk, payment_risk,
     is_new, is_loyal, high_charges, no_support, paperless_echeck,
@@ -690,7 +864,7 @@ export function validateRecord(record: unknown, requiredFields: string[]): Valid
 }}
 
 // ── Predict (WHO + confidence) ────────────────────────────────────────────
-export function predict(record: InputRecord): {{ label: string; confidence: number }} {{
+export function predict(record: InputRecord): {{ label: ChurnLabel; confidence: number }} {{
   const err = validateRecord(record, REQUIRED_FIELDS);
   if (err) throw new Error(`Validation error: missing fields [${{err.missing.join(", ")}}]`);
 
@@ -705,8 +879,56 @@ export function predict(record: InputRecord): {{ label: string; confidence: numb
   }}
 
   const churnProba = 1 / (1 + Math.exp(-z));
-  const label = churnProba >= THRESHOLD ? "Churn" : "No Churn";
+  const label: ChurnLabel = churnProba >= THRESHOLD ? CHURN : NO_CHURN;
   return {{ label, confidence: Math.round(churnProba * 10000) / 10000 }};
+}}
+
+/** The decision threshold the shipped model uses. Exported so the evaluation
+ * harness scores the confusion matrix at the threshold that actually runs,
+ * rather than at an assumed 0.5. */
+export function decisionThreshold(): number {{
+  return THRESHOLD;
+}}
+
+/**
+ * The churn probability alone, without the label.
+ *
+ * Exposed for the evaluation harness: AUC, PR-AUC and the Brier score are all
+ * computed on the continuous score, and thresholding first throws away the
+ * information they need. `predict` rounds to 4dp for the API response, which is
+ * fine for display and lossy for ranking.
+ */
+export function churnProbability(record: InputRecord): number {{
+  const features = engineerFeatures(record.fields);
+  let z = INTERCEPT;
+  for (let i = 0; i < FEATURE_NAMES.length; i++) {{
+    const val = features[FEATURE_NAMES[i]] ?? 0;
+    const std = STDS[i] > 0 ? STDS[i] : 1;
+    z += (WEIGHTS[i] * (val - MEANS[i])) / std;
+  }}
+  return 1 / (1 + Math.exp(-z));
+}}
+
+/**
+ * Trained features that `engineerFeatures` does not actually produce.
+ *
+ * Exists because `log_monthly` was in FEATURE_NAMES, with a weight, a mean and a
+ * standard deviation, and was never computed — so `features[name] ?? 0` quietly
+ * substituted 0 and turned a real feature into a constant bias of about −0.32 in
+ * log-odds on every prediction. Nothing failed. The service started, every test
+ * passed, every response looked reasonable, and the number was wrong.
+ *
+ * The `?? 0` fallback is what made it silent, and it cannot simply be removed:
+ * it is also what makes a genuinely absent one-hot read as zero, which is
+ * correct. So the mismatch is detected explicitly instead. Returns the offenders
+ * rather than a boolean so the failure message can name them.
+ *
+ * Asserted in engine.test.ts and gated in scripts/evaluate.mjs. Cheap, and it
+ * closes the gap between "the weights loaded" and "the weights are being used".
+ */
+export function missingFeatures(record: InputRecord): string[] {{
+  const features = engineerFeatures(record.fields);
+  return FEATURE_NAMES.filter((name) => !(name in features));
 }}
 
 // ── Explain (WHY — true SHAP for logistic regression) ─────────────────────
@@ -853,9 +1075,10 @@ function retentionAdvice(f: string, tenure: number, contract: string): string {{
 
 def main() -> None:
     print("\n" + "█" * 70)
-    print("  WORLD-CLASS TELCO CHURN PIPELINE")
+    print("  TELCO CHURN TRAINING PIPELINE")
     print("  WHO | WHEN | WHY | WHAT")
-    print("  Stacked Ensemble: XGBoost + LightGBM + RF + LR")
+    print("  Trains: stacked ensemble (XGBoost + LightGBM + RF + LR)")
+    print("  Exports to engine.ts: a standalone logistic regression")
     print("█" * 70)
 
     df_raw   = load_data()
@@ -867,7 +1090,8 @@ def main() -> None:
     # Feature engineering
     X, y, feature_cols = engineer_features(df_clean)
 
-    # Walk-forward validation (temporal robustness)
+    # Tenure-band extrapolation probe. Not temporal robustness — this dataset has
+    # no time axis. See the function's docstring.
     wf_result = walk_forward_validation(X, y, n_folds=6)
 
     # Stratified 70/30 split
@@ -903,11 +1127,17 @@ def main() -> None:
 
     print("\n" + "█" * 70)
     print("  PIPELINE COMPLETE")
-    print(f"  Model: Stacked Ensemble (XGBoost + LightGBM + RF + LR)")
-    print(f"  In-sample  AUC: {train_m['auc']:.4f} | F1: {train_m['f1']:.4f}")
-    print(f"  Out-of-sample AUC: {test_m['auc']:.4f} | F1: {test_m['f1']:.4f}")
-    print(f"  Walk-forward  AUC: {wf_result['mean_auc']:.4f} ± {wf_result['std_auc']:.4f}")
-    print(f"  Brier score (test): {test_m['brier']:.4f}")
+    print("")
+    print("  Metrics below are for the STACKED ENSEMBLE, which is measured here:")
+    print(f"    In-sample     AUC: {train_m['auc']:.4f} | F1: {train_m['f1']:.4f}")
+    print(f"    Out-of-sample AUC: {test_m['auc']:.4f} | F1: {test_m['f1']:.4f}")
+    print(f"    Brier (test)     : {test_m['brier']:.4f}")
+    print(f"    Tenure-band extrapolation AUC: {wf_result['mean_auc']:.4f} ± {wf_result['std_auc']:.4f}")
+    print("")
+    print("  The model EXPORTED to engine.ts is a standalone logistic regression")
+    print("  and is NOT scored above. Measure it with:")
+    print("    npm run build && npm run evaluate   (in ai-decision-system/)")
+    print("")
     print(f"  Engine: {ENGINE_TS_PATH}")
     print("█" * 70 + "\n")
 

@@ -1,0 +1,16 @@
+{
+  // Type-checks the test files, which `tsconfig.json` deliberately excludes so
+  // that the build does not emit them.
+  //
+  // Without this config the tests were never type-checked at all — and they had
+  // drifted accordingly: `integration.test.ts` annotated callbacks as
+  // `(contrib: any)`, and several tests referenced fields belonging to a
+  // different dataset entirely. `npm run typecheck` runs both configs, matching
+  // the other services' "source and tests" step.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": ["src/**/*", "../shared/**/*", "vitest.config.mts", "vitest.integration.config.mts"],
+  "exclude": ["node_modules", "dist"]
+}
