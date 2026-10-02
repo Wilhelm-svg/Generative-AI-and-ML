@@ -180,6 +180,63 @@ contacted unnecessarily. Which of those costs more is a business decision, which
 is why the threshold is exported from the engine and reported on `/status`
 instead of being assumed to be 0.5.
 
+### Concurrency, measured
+
+The 2.3 µs above is the scoring call in isolation. It is the most flattering
+number in this file and it answers nothing useful on its own: a request also
+parses JSON, validates eighteen fields, takes a Redis round trip for the rate
+limiter and writes two rows to Postgres. `npm run load --workspace=ai-decision-system`
+measures the whole path.
+
+Measured 2026-10-02 on 12× AMD Ryzen 5 220 (Radeon 740M), 16.4 GB, against the
+Compose stack on the same host — so the client, the service, Postgres and Redis
+all contend for the same twelve cores. 400 requests per level, 30 warm-up
+discarded, holdout row `cases[0]` as the body:
+
+| Concurrency | req/s | p50 | p95 | p99 | 2xx |
+|---|---|---|---|---|---|
+| 1 | 72 | 15.0 ms | 19.2 ms | 22.1 ms | 400 / 400 |
+| 4 | 461 | 8.0 ms | 13.0 ms | 19.5 ms | 400 / 400 |
+| 16 | **1180** | 12.0 ms | 17.6 ms | 45.3 ms | 400 / 400 |
+| 64 | 1148 | 46.0 ms | 66.1 ms | 77.1 ms | 400 / 400 |
+| 128 | 1056 | 90.8 ms | 162.6 ms | 191.2 ms | 400 / 400 |
+
+**Throughput peaks at 1,180 req/s around concurrency 16 and does not improve
+after that.** From 16 to 128, throughput falls slightly while p95 grows nine
+times. Past 16, additional callers buy queueing rather than work, so 16 is the
+operating point — not 128, which is where a latency-only reading of the table
+would put it. No request failed at any level.
+
+The single-caller row is slower *per request* than the concurrency-4 row, which
+looks wrong and is left in. The service is not faster under load; at
+concurrency 1 it is idle between requests. CPU frequency scaling and a cold
+connection pool both produce this, the harness does not separate them, and
+smoothing it away would remove the only row the others can be read against.
+
+**A single API consumer is served 60 requests and then gets `429`** — measured
+by probing one identity sequentially until it is refused, not read off the
+constant. That is the sliding-window limit in `shared/security.ts` doing exactly
+what it is configured to do, and it is the ceiling almost every real caller
+meets, because it binds at 60/min long before the host's 1,180/s does. More
+throughput for one tenant is a limiter decision, not a hardware one.
+
+That ordering is also why the sweep rotates identity every 45 requests. The
+first version of this harness did not, and reported *2,028 req/s at concurrency
+16* — which was the rate at which the service can **reject** a throttled
+request, with `429×400` sitting in the same row. It was caught because the
+harness breaks non-2xx out by status code instead of folding them into an error
+rate; as "0.3% errors" it would have passed for a good result.
+
+No threshold is enforced on any of this, and it is not in CI. Throughput is a
+property of the machine, so a gate would fail on a busy laptop and pass on an
+idle one. Re-measuring takes one command and about ninety seconds:
+
+```bash
+# From pythonProject/
+docker compose up -d postgres redis ai-decision-system
+npm run load --workspace=ai-decision-system
+```
+
 ### What a real response looks like
 
 Customer `5178-LMXOP`, the highest-probability row in the committed holdout,

@@ -20,6 +20,7 @@
     "coverage": "vitest --run --coverage",
     "smoke": "node scripts/smoke.mjs",
     "evaluate": "node scripts/evaluate.mjs",
+    "load": "node scripts/load.mjs",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write \"src/**/*.ts\"",

@@ -1,5 +1,17 @@
 # Generative AI Platform: Production-Grade Microservices Architecture
 
+[![CI](https://github.com/Wilhelm-svg/Generative-AI-and-ML/actions/workflows/ci.yml/badge.svg)](https://github.com/Wilhelm-svg/Generative-AI-and-ML/actions/workflows/ci.yml)
+[![Publish images](https://github.com/Wilhelm-svg/Generative-AI-and-ML/actions/workflows/cd.yml/badge.svg)](https://github.com/Wilhelm-svg/Generative-AI-and-ML/actions/workflows/cd.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+The CI badge covers the gate that runs on every push: lint, format, type check of
+source *and* tests, build, enforced coverage floors and a dependency audit for
+each of the four Node services; the same shape of gate for the Python service;
+integration tests against real PostgreSQL with pgvector; the schema applied twice
+to prove idempotency; an image build and a Trivy scan per service; and the churn
+model's evaluation, which is the one harness that needs no API key and so can be
+a gate rather than a button.
+
 A modular, enterprise-ready Generative AI platform demonstrating advanced AI engineering patterns across five independent microservices. Built to showcase deep understanding of RAG systems, autonomous agents, async processing, multimodal AI, and ML explainability—not just feature implementation, but production-grade system design.
 
 ## 1. Project Overview
@@ -8,7 +20,18 @@ A modular, enterprise-ready Generative AI platform demonstrating advanced AI eng
 Modern enterprises face a critical gap between AI proof-of-concepts and production systems. Isolated chatbots lack document context, manual invoice processing creates bottlenecks, autonomous agents fail silently without observability, and ML predictions remain black boxes that users don't trust. Each system requires separate infrastructure, lacks proper error handling, and fails to leverage shared learnings across use cases.
 
 ### The Solution
-This platform provides a unified, production-grade architecture where five specialized AI services share common infrastructure (PostgreSQL with pgvector, Redis, observability, security, evaluation) while remaining independently deployable. Each service solves a distinct real-world problem using appropriate AI techniques—RAG for document search, agents for task decomposition, async queues for batch processing, multimodal pipelines for video understanding, and ensemble ML for predictions.
+This platform provides a unified, production-grade architecture where five specialized AI services share common infrastructure (PostgreSQL with pgvector, Redis, observability, security, evaluation) while remaining independently deployable. Each service solves a distinct real-world problem using appropriate AI techniques—RAG for document search, agents for task decomposition, async queues for batch processing, multimodal pipelines for video understanding, and a deliberately simple linear model for predictions.
+
+> That last one said "ensemble ML for predictions" until this pass, and it was
+> wrong in the way that matters. `train_model.py` *does* train a stacked ensemble
+> — XGBoost, LightGBM and a random forest under a logistic-regression
+> meta-learner — but it is a **benchmark, not the thing that ships**. It exists to
+> answer whether the extra complexity earns its place, and the measurement says
+> it does not: ROC AUC 0.8470 against the logistic regression's 0.8493, which is
+> indistinguishable, while Brier is 0.1804 against 0.1337, which is not. So a
+> 55-weight dot product serves every request, gives exact per-feature
+> attribution, and costs 2.3 µs. Describing the platform by the model it rejected
+> is the same category of error as quoting a number nobody measured.
 
 ### Why Generative AI Over Traditional Methods?
 
@@ -42,10 +65,11 @@ This platform provides a unified, production-grade architecture where five speci
 - Result: the service is instructed to return `NOT_FOUND` and reports
   `found: false`. Correct refusal rate **100%** over deliberately *topically
   adjacent* unanswerable questions — the hard version, since refusing an
-  off-topic question is easy — on a 21-question labelled set. Run
-  `python -u scripts/evaluate.py` in `multimodal-intelligence-app/` to
-  reproduce. Read the caveat in section 4: the set is small and no longer
-  discriminating
+  off-topic question is easy — over **12** of them, within a 36-question graded
+  set. Run `python -u scripts/evaluate.py` in `multimodal-intelligence-app/` to
+  reproduce. Read the caveat in section 4: the set was hardened from 21 graded
+  questions to 36 and still returns 100% across the board, which means it is
+  better evidence than it was and still not a discriminating set
 - Also measured: **injection resilience 100%**, after the harness caught it at
   66.7% and the prompt framing was rebuilt. A transcript is third-party text
   that reaches a model, and this is the number that says whether treating it as

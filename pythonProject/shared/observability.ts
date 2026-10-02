@@ -75,8 +75,7 @@ function isLocalZeroCostModel(model: string): boolean {
  */
 export function isPricedModel(model: string): boolean {
   return (
-    Object.prototype.hasOwnProperty.call(COST_PER_1M_TOKENS, model) ||
-    isLocalZeroCostModel(model)
+    Object.prototype.hasOwnProperty.call(COST_PER_1M_TOKENS, model) || isLocalZeroCostModel(model)
   );
 }
 

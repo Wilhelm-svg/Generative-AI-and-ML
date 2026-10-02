@@ -106,6 +106,10 @@ eval-report.md
 # both of which are committed.
 verify-report.txt
 holdout-run.txt
+# Written by ai-decision-system/scripts/load.mjs. The measured figures are
+# quoted in that service's README with the host named and the date given; the
+# raw report is a run output like the rest of this section.
+load-report.md
 # Written by multimodal-intelligence-app/scripts/smoke.py.
 #
 # Added late, and it was briefly committed before this entry existed — which
