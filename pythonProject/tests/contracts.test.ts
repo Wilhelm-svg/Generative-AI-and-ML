@@ -608,32 +608,74 @@ const runResponse = ajv.compile({
 // ── Preflight ──────────────────────────────────────────────────────────────
 
 /**
+ * How long to wait for a service to answer `/health` before giving up.
+ *
+ * This used to probe each service exactly once and fail immediately, which
+ * turned `docker compose up -d` followed by `npm test` into a race the suite
+ * usually lost. `-d` returns when the containers have *started*, not when the
+ * processes inside them are serving, and these five do not become ready at
+ * anything like the same speed: the Node services listen in well under a
+ * second, while the multimodal app imports Whisper and sentence-transformers at
+ * module load and takes roughly a minute before its first response. Running the
+ * suite straight after bringing the stack up reported
+ * "multimodal-intelligence-app: fetch failed" against a service that was
+ * perfectly fine and simply not finished loading.
+ *
+ * Waiting is not the same as tolerating. A service that never answers still
+ * fails the run, loudly, and still names itself — the only thing that changed
+ * is that "not ready yet" and "not running" are no longer the same observation.
+ * CI already made this distinction, with `wait-on -t 180000` on the multimodal
+ * container; this brings the local path in line with it.
+ */
+const READY_TIMEOUT_MS = Number(process.env.CONTRACT_READY_TIMEOUT_MS ?? 150_000);
+const READY_POLL_MS = 2_000;
+
+/**
  * Fail loudly rather than skipping.
  *
  * A suite that silently skips when its dependencies are missing reports green
  * and proves nothing, which is the failure mode this file was written to remove.
  */
 beforeAll(async () => {
-  const unreachable: string[] = [];
-  for (const [name, base] of SERVICES) {
-    try {
-      const health = await call(base, "GET", "/health");
-      if (health.status !== 200) unreachable.push(`${name} (${base}) answered ${health.status}`);
-    } catch (error) {
-      unreachable.push(`${name} (${base}): ${(error as Error).message}`);
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+  const pending = new Map<string, string>(SERVICES.map(([name, base]) => [name, base]));
+  const lastError = new Map<string, string>();
+
+  // Polled together rather than one after another, so a slow service does not
+  // consume the budget the others might need.
+  while (pending.size > 0 && Date.now() < deadline) {
+    for (const [name, base] of [...pending]) {
+      try {
+        const health = await call(base, "GET", "/health");
+        if (health.status === 200) {
+          pending.delete(name);
+        } else {
+          lastError.set(name, `answered ${health.status}`);
+        }
+      } catch (error) {
+        lastError.set(name, (error as Error).message);
+      }
     }
+    if (pending.size > 0) await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
   }
 
-  if (unreachable.length > 0) {
+  if (pending.size > 0) {
+    const waited = Math.round(READY_TIMEOUT_MS / 1000);
     throw new Error(
-      `These contract tests run against live services, and the following are not up:\n` +
-        unreachable.map((line) => `  - ${line}`).join("\n") +
+      `These contract tests run against live services. After waiting ${waited}s, ` +
+        `the following never answered GET /health:\n` +
+        [...pending]
+          .map(([name, base]) => `  - ${name} (${base}): ${lastError.get(name) ?? "no response"}`)
+          .join("\n") +
         `\n\nStart them with:\n` +
-        `  docker compose up -d postgres redis enterprise-ai-copilot ai-planning-agent \\\n` +
-        `    ai-automation-system multimodal-intelligence-app ai-decision-system`,
+        `  docker compose up -d --build\n\n` +
+        `The multimodal service loads Whisper and sentence-transformers at import, so it ` +
+        `is normally the last to become ready. Check progress with:\n` +
+        `  docker compose ps\n` +
+        `  docker logs multimodal-intelligence-app`,
     );
   }
-}, 30_000);
+}, READY_TIMEOUT_MS + 30_000);
 
 // ── Shared envelopes ───────────────────────────────────────────────────────
 
