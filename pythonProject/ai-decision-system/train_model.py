@@ -48,8 +48,22 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import ks_2samp
-from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+# Removed: `from sklearn.calibration import CalibratedClassifierCV,
+# calibration_curve` and `from scipy.stats import ks_2samp`.
+#
+# All three were imported and never called. That is worth a note rather than a
+# silent deletion, because the engine header this script generates used to list
+# "Calibration: Platt scaling" among the model's properties — and the unused
+# import was the only thing in the repository that corresponded to the claim.
+# Nothing calibrated anything.
+#
+# It is also the measured cause of the one poor number in the evaluation report:
+# expected calibration error 0.1506, with every decile over-predicting. A
+# `CalibratedClassifierCV` wrapped around the export model, fitted on the
+# validation split, is roughly what the header was describing and would be the
+# real fix. See the calibration section of the service README.
+#
+# `ks_2samp` was presumably intended for a drift check that was never written.
 from sklearn.ensemble import RandomForestClassifier, StackingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -606,7 +620,18 @@ def export_engine_ts(
     test_metrics: dict,
     wf_result: dict,
     best_C: float,
+    monthly_max: float,
 ) -> None:
+    """Write src/engine.ts.
+
+    `monthly_max` is the divisor `engineer_features` uses for `value_score`. It
+    is passed in rather than hardcoded in the emitted body, which is what it
+    used to be: the generator wrote `const maxM = 118.75;` while Section 3
+    computed `df["MonthlyCharges"].max()`. Those agree on today's data and would
+    diverge silently on any other, giving the TypeScript engine a different
+    feature value from the one the weights were fitted against — the same class
+    of defect as the missing `log_monthly`, and just as quiet.
+    """
     print("\n" + "=" * 70)
     print("SECTION 9 — EXPORT TO src/engine.ts")
     print("=" * 70)
@@ -776,7 +801,9 @@ function engineerFeatures(fields: Record<string, number | string>): Record<strin
   const monthly = f("MonthlyCharges");
   const total   = f("TotalCharges") || monthly;
   const senior  = f("SeniorCitizen");
-  const maxM    = 118.75;
+  // Emitted from the data, not hardcoded: this is the same
+  // `MonthlyCharges.max()` that Section 3 divides by, so the two cannot drift.
+  const maxM    = {monthly_max};
 
   const log_tenure        = Math.log1p(tenure);
   // FEATURE_NAMES[2]. This line was missing while the weight, mean and std for
@@ -1123,6 +1150,11 @@ def main() -> None:
         threshold=threshold, survival_table=survival_table,
         train_metrics=train_m, test_metrics=test_m,
         wf_result=wf_result, best_C=best_C,
+        # The divisor `engineer_features` used for value_score. Computed on the
+        # full cleaned frame, which is where it is computed above — see the
+        # leakage note in the service README. Passed through so engine.ts cannot
+        # hold a different constant from the one the weights were fitted with.
+        monthly_max=float(df_clean["MonthlyCharges"].max()),
     )
 
     print("\n" + "█" * 70)

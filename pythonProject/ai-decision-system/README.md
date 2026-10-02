@@ -1,8 +1,12 @@
 # AI Decision System
 
-Customer-churn scoring over HTTP: a label, a calibrated probability, an exact
-per-feature attribution, an estimated time-to-churn and a recommendation —
-persisted, tenant-scoped and auditable.
+Customer-churn scoring over HTTP: a label, a risk score, an exact per-feature
+attribution, an estimated time-to-churn and a recommendation — persisted,
+tenant-scoped and auditable.
+
+A *risk score*, not a calibrated probability. The distinction is measured, it is
+0.1506 of expected calibration error, and it is written up below rather than
+rounded off in an opening sentence.
 
 Project 5 of five. Port 4000.
 
@@ -18,8 +22,15 @@ label = p ≥ 0.5400 ? "Churn" : "No Churn"
 ```
 
 Inference is hand-written TypeScript in `src/engine.ts` — no runtime ML
-dependency, no model server, no network call. A prediction is a dot product, so
-it costs nothing per request and returns in under a millisecond.
+dependency, no model server, no network call, no per-request cost. A prediction
+is 55 multiply-adds and one `exp`, which measures at **2.3 µs**, or about
+440,000 predictions per second on one thread, timed over all 2,113 holdout rows
+through `predict()` after warm-up.
+
+That figure is scoring only. End-to-end `POST /predict` latency includes JSON
+parsing, validation, a Postgres write and a ledger write, and is recorded per
+request in `request_logs` — visible on `GET /telemetry` rather than asserted
+here.
 
 `src/engine.ts` is **generated**. `train_model.py` writes it, weights and
 header and all, so edit the generator rather than the file.
@@ -99,18 +110,151 @@ this README used to describe, and nobody knew it either way until it was
 measured.
 
 **The probabilities are overconfident, and that is the real defect.** ECE is
-0.1506 and *every* decile over-predicts: the 0.0–0.1 bucket churns at 1.2%, the
-0.4–0.5 bucket at 24%, the 0.8–0.9 bucket at 68%. The cause is
-`class_weight="balanced"` on the exported model, which reweights the minority
-class and shifts the intercept, so the output stops being an estimate of
-P(churn) at the true base rate. Right for a thresholded decision, wrong for a
-number shown to a person — and this service does both, because it persists the
-confidence, returns it, and `insights.ts` thresholds on it to flag
-"high-confidence churn". **Read `confidence` as a ranking score, not as a
-probability.** The fix is Platt scaling or isotonic regression on a validation
-split in `train_model.py`; it is gated at its current value so it cannot quietly
-get worse, and the harness names the direction of the bias rather than leaving
-it to be inferred from the table.
+0.1506 and *every* decile over-predicts — the 0.0–0.1 bucket churns at 1.2%, the
+0.4–0.5 bucket at 24%, the 0.8–0.9 bucket at 68%.
+
+The cause is `class_weight="balanced"` on the exported model. That weights each
+class by n/(k·nᶜ), which is equivalent to fitting on a dataset where churn and
+retention are equally frequent — so the model estimates P(churn | x) under a
+50/50 prior rather than under the 26.55% prior the data actually has. Right for
+a thresholded decision; wrong for a number shown to a person.
+
+Nothing corrected for it, either, despite the generated engine header listing
+*"Calibration: Platt scaling"* among the model's properties. `train_model.py`
+imported `CalibratedClassifierCV` and never called it — the unused import was
+the only thing in the repository corresponding to the claim. Both the claim and
+the import are gone.
+
+That is a diagnosis, so the harness tests it rather than asserting it. Undoing
+exactly that term — adding ln(π/(1−π)) = −1.018 to every log-odds, the standard
+prior-shift correction, fitted to nothing and using no holdout label:
+
+| | ECE | Brier |
+|---|---|---|
+| As shipped | 0.1506 | 0.1630 |
+| With the prior correction | **0.0148** | **0.1336** |
+
+90.2% of the calibration error is explained by that single constant. The ranking
+was never the problem; the intercept was.
+
+And it would cost nothing to fix. A constant shift in log-odds is monotone, so
+moving the threshold with it — 0.5400 → 0.2979 — leaves every label untouched;
+the harness verifies that the confusion matrix is identical (434/127/371/1181
+both ways) rather than taking the argument on trust. AUC and PR-AUC cannot move
+at all.
+
+It is not shipped yet, and the reason is scope rather than doubt: the threshold
+is not the only consumer of that scale. `insights.ts` calls a prediction
+high-confidence at 0.75, the value is persisted on every historical row, and the
+cross-service contract schema pins the field — so this is a coordinated change
+across the engine, the insight cut-points, the stored data and the contract, and
+it deserves its own verification rather than riding along inside a calibration
+report. The shift, the resulting threshold and the proof that decisions do not
+move are all in `eval-report.md`.
+
+**Until then, read `confidence` as a ranking score, not a probability.** A
+prediction at the 0.75 mark that `insights.ts` flags as high-confidence sits in a
+band that churns at roughly 52–68% on this holdout, not at 75%. The ECE is gated
+at 0.17 so it cannot quietly drift further.
+
+---
+
+## Model design notes
+
+The parts a reviewer would want to interrogate, including the ones that are
+wrong.
+
+**Why a logistic regression, when an ensemble was available.** Not because it
+scores better — though on this holdout it does. Because the attribution is
+*exact*. For a linear model in log-odds, each feature's contribution is
+precisely wᵢ·(xᵢ−μᵢ)/σᵢ, so the three drivers returned with every prediction are
+the actual arithmetic of the decision rather than a post-hoc approximation of
+it. For a service whose product is "why", a model you can explain exactly is
+worth more than a fraction of a point of AUC — and here it did not even cost
+that. It also runs as a dot product: no model server, no runtime ML dependency,
+no per-request cost, 2.3 µs per scoring call.
+
+**55 features from 18 raw fields.** Four numerics, 14 closed categoricals, and
+engineered terms: log transforms on tenure and monthly charge, two ratios, a
+quadratic tenure term, ordinal risk encodings for contract/internet/payment, five
+binary flags, and one-hot expansions.
+
+**The one-hot encoding is deliberately redundant, and the weights show it.**
+`pd.get_dummies(..., drop_first=False)` emits every level, so `Partner_No` and
+`Partner_Yes` sum to 1 and the design matrix is rank-deficient against the
+intercept. Under L2 that is still identifiable, and the penalty splits the effect
+symmetrically across the collinear pair — visible directly in the exported
+vector:
+
+```
+Partner_No     +0.002278301176592359
+Partner_Yes    -0.002278301176592359
+Dependents_No  +0.053027664317433554
+Dependents_Yes -0.053027664317433575
+```
+
+Exactly antisymmetric, which is the signature of ridge distributing a single
+effect over two redundant columns. It costs a degree of freedom per categorical
+and makes an individual coefficient meaningless in isolation — only the
+*difference* between levels carries meaning. It does not affect the served
+output, because `explain()` reports per-feature contributions for the record in
+hand rather than raw weights, and the contributions still sum correctly. Dropping
+one level per categorical would be tidier and would change nothing measurable.
+
+**Two statistics are computed before the train/test split.** This is real
+leakage and it is worth naming precisely rather than defending.
+
+`engineer_features` runs on the full cleaned frame, and almost every feature is
+row-local — logs, ratios, flags, one-hots — so they carry no cross-row
+information. Two do not:
+
+- `value_score = 1 − MonthlyCharges / MonthlyCharges.max()` divides by the
+  dataset-wide maximum, which is a single order statistic crossing the split.
+
+  Its effect here is **zero**, and that is measured rather than assumed. The
+  divisor is 118.75; the highest `MonthlyCharges` anywhere in the 2,113-row
+  holdout is 116.80. The maximising row therefore lies in the training split, so
+  `max(train) == max(full)` and the feature takes exactly the value it would
+  have had under a correctly fitted pipeline. Verifiable in one line against the
+  committed fixture.
+
+  It is still the wrong pattern — it happens to be harmless on this split and
+  nothing guarantees that after a reshuffle — so the correct form computes the
+  maximum on the training split and exports it. Related, and now fixed: the
+  generator used to emit `const maxM = 118.75;` as a literal while Python
+  computed it, so the two would have diverged silently on any other data. It is
+  passed through from the pipeline.
+- The Kaplan-Meier survival table is fitted on the full cleaned frame, so the
+  median-months-to-churn figures returned by `timeToChurn` were computed using
+  holdout customers. Same category, larger surface: this one feeds a reported
+  output rather than a feature.
+
+Neither invalidates the headline metrics — the `StandardScaler` *is* fitted on
+the training split only, which is where the leakage that matters usually
+hides — but both are the wrong pattern, and a reviewer who spotted them before
+reading this paragraph would be right to.
+
+**Three binary flags use unvalidated cut-points.** `is_new` at tenure ≤ 3,
+`is_loyal` at ≥ 48, `high_charges` at ≥ 80. They are plausible and nothing
+justifies them: no search, no sensitivity analysis. The model may be reading
+them as noise, and the honest statement is that their value is unmeasured.
+
+**The extrapolation probe measures the ensemble, not the served model.**
+`walk_forward_validation` builds its own stacked classifier per fold, so the AUC
+0.4924 ± 0.0826 figure describes the ensemble's behaviour across tenure bands.
+`validation.ts` uses that result to justify refusing out-of-range input for the
+*logistic regression*. The conclusion is very likely to hold for both — the
+mechanism is the loss of `log_tenure`, which is the largest-magnitude weight in
+the served model too — but it is measured for one model and applied to another,
+and that is an inference rather than a measurement.
+
+**What the model cannot do.** It is fitted on one cross-sectional snapshot of one
+telecom's customers. It has no notion of time, so it cannot say *when* behaviour
+shifted; `timeToChurn` is a segment lookup, not a hazard model. It does not
+extrapolate past tenure 72 or a monthly charge of 118.75, which is enforced
+rather than hoped for. And it is static: nothing retrains it, and nothing watches
+for drift, though every prediction stores its `model_version`, inputs and
+confidence, so the data needed to detect drift is being accumulated.
 
 ### Why one metric reads ≈0.5
 

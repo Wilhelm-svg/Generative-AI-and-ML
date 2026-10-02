@@ -345,6 +345,42 @@ function calibration(scores, labels, bins = 10) {
   return { rows, ece };
 }
 
+/**
+ * Re-express a balanced-weight model's output under the true class prior.
+ *
+ * `train_model.py` fits the exported model with `class_weight="balanced"`, which
+ * weights each class by n/(k·n_c). That is equivalent to fitting on a dataset
+ * where the two classes are equally frequent, so the model estimates
+ * P(churn | x) under a 50/50 prior rather than under the 26.55% prior the data
+ * actually has. The standard correction for that shift is a constant in
+ * log-odds:
+ *
+ *   logit_true = logit_balanced + ln(π/(1−π))     π = the true base rate
+ *
+ * which for π = 0.2655 is about −1.017 — a uniform downward shift, exactly the
+ * shape of the bias the calibration table shows.
+ *
+ * This is computed, never fitted. It takes one number from the training prior
+ * and no information from the holdout labels, so reporting it here is not
+ * leakage: nothing is tuned, and the result is a prediction made in advance
+ * about what the diagnosis implies.
+ *
+ * It exists to make the diagnosis falsifiable. Saying "the overconfidence is
+ * caused by the class weighting" is a claim; showing that removing that exact
+ * term collapses the calibration error is evidence. If the corrected ECE were
+ * no better, the explanation would be wrong and would need replacing.
+ */
+function applyPriorCorrection(scores, baseRate) {
+  const shift = Math.log(baseRate / (1 - baseRate));
+  return scores.map((p) => {
+    // Clamp before the logit so a probability that has saturated to 0 or 1 in
+    // double precision does not produce ±Infinity.
+    const clamped = Math.min(1 - 1e-12, Math.max(1e-12, p));
+    const z = Math.log(clamped / (1 - clamped)) + shift;
+    return 1 / (1 + Math.exp(-z));
+  });
+}
+
 /** The threshold that would maximise F1 on this holdout — a diagnostic only. */
 function bestF1Threshold(scores, labels) {
   let best = { threshold: 0.5, f1: -1 };
@@ -424,6 +460,32 @@ const diagnostic = bestF1Threshold(scores, labels);
 const baseRate = labels.reduce((sum, label) => sum + label, 0) / labels.length;
 const constantBrier = baseRate * (1 - baseRate);
 
+// The calibration diagnosis, tested rather than asserted. See
+// `applyPriorCorrection`. Ranking is invariant under a constant shift in
+// log-odds, so AUC and PR-AUC are unchanged by construction and are not
+// recomputed; only the probability-sensitive metrics can move.
+const correctedScores = applyPriorCorrection(scores, baseRate);
+const correctedBrier = brierScore(correctedScores, labels);
+const { ece: correctedEce } = calibration(correctedScores, labels);
+
+/**
+ * Where the decision threshold would sit on the corrected scale.
+ *
+ * The same constant shift, applied to the threshold's own log-odds. This is the
+ * number that makes the correction shippable rather than merely interesting: a
+ * constant shift is monotone, so moving the threshold with the scores leaves
+ * every label, and therefore the entire confusion matrix, bit-identical. The
+ * correction is a reparameterisation of the reported probability, not a change
+ * of decision.
+ */
+const correctedThreshold = (() => {
+  const shift = Math.log(baseRate / (1 - baseRate));
+  const z = Math.log(threshold / (1 - threshold)) + shift;
+  return 1 / (1 + Math.exp(-z));
+})();
+// Asserted, not assumed: if these differ, the "monotone" claim above is wrong.
+const correctedConfusion = confusionAt(correctedScores, labels, correctedThreshold);
+
 // ── Report ─────────────────────────────────────────────────────────────────
 
 emit(`# Decision-model evaluation — ${new Date().toISOString()}`);
@@ -454,7 +516,10 @@ emit(
   `| Brier score | ${fixed(brier)} | ≤ ${fixed(MAX_BRIER, 2)} | ` +
     `${fixed(constantBrier)} (always base rate) |`,
 );
-emit(`| Expected calibration error | ${fixed(ece)} | ≤ ${fixed(MAX_ECE, 2)} | — |`);
+emit(
+  `| Expected calibration error | ${fixed(ece)} | ≤ ${fixed(MAX_ECE, 2)} | ` +
+    `${fixed(correctedEce)} with the prior correction |`,
+);
 emit(`| Accuracy @ ${fixed(threshold, 2)} | ${pct(shipped.accuracy)} | reported | ${pct(1 - baseRate)} (always stay) |`);
 emit(`| Precision @ ${fixed(threshold, 2)} | ${pct(shipped.precision)} | reported | ${pct(baseRate)} |`);
 emit(`| Recall @ ${fixed(threshold, 2)} | ${pct(shipped.recall)} | ≥ ${pct(MIN_RECALL)} | 100% (always churn) |`);
@@ -537,6 +602,75 @@ if (over === populated.length && populated.length > 2) {
       `error is not a one-directional bias.`,
   );
 }
+
+// ── The diagnosis, tested ──────────────────────────────────────────────────
+
+emit("");
+emit("### Testing that explanation");
+emit("");
+emit(
+  `If the cause really is the class weighting, then undoing exactly that term — ` +
+    `adding ln(π/(1−π)) = ${fixed(Math.log(baseRate / (1 - baseRate)), 3)} to every ` +
+    `log-odds, which is the textbook correction for a model fitted under a 50/50 ` +
+    `prior — should remove most of the error. Nothing is fitted to produce this: the ` +
+    `shift comes from the base rate alone and uses no holdout label.`,
+);
+emit("");
+emit("| | Expected calibration error | Brier |");
+emit("|---|---|---|");
+emit(`| As shipped | ${fixed(ece)} | ${fixed(brier)} |`);
+emit(`| With the prior correction | ${fixed(correctedEce)} | ${fixed(correctedBrier)} |`);
+emit("");
+if (correctedEce < ece * 0.6) {
+  emit(
+    `The correction removes ${pct(1 - correctedEce / ece)} of the calibration error, which ` +
+      `confirms the diagnosis: the ranking was never the problem and the intercept was. ` +
+      `AUC and PR-AUC are unchanged by construction, since a constant shift in log-odds ` +
+      `cannot reorder anything — which is also why this costs nothing in discrimination.`,
+  );
+} else {
+  emit(
+    `The correction does **not** substantially improve calibration ` +
+      `(${fixed(ece)} → ${fixed(correctedEce)}), so the class-weighting explanation above ` +
+      `is incomplete and should not be repeated until something better replaces it.`,
+  );
+}
+emit("");
+emit("");
+emit(
+  `**It costs nothing in decisions.** A constant shift in log-odds is monotone, so ` +
+    `moving the threshold by the same amount — from ${fixed(threshold, 4)} to ` +
+    `${fixed(correctedThreshold, 4)} — leaves every label unchanged. Verified here rather ` +
+    `than asserted: the confusion matrix on the corrected scale at the corrected ` +
+    `threshold is ${correctedConfusion.tp}/${correctedConfusion.fn}/${correctedConfusion.fp}/` +
+    `${correctedConfusion.tn} against ${shipped.tp}/${shipped.fn}/${shipped.fp}/${shipped.tn} ` +
+    `as shipped (TP/FN/FP/TN)` +
+    (correctedConfusion.tp === shipped.tp &&
+    correctedConfusion.fn === shipped.fn &&
+    correctedConfusion.fp === shipped.fp &&
+    correctedConfusion.tn === shipped.tn
+      ? " — identical, as the monotonicity argument requires."
+      : " — **not identical, so the argument above is wrong and needs revisiting.**"),
+);
+emit("");
+emit(
+  "So this is a reparameterisation of the reported probability, not a change of model " +
+    "or of behaviour, and it would make `confidence` an honest probability at no cost " +
+    "to discrimination. It is still not applied here, for one reason: the threshold is " +
+    "not the only consumer of that scale. `insights.ts` calls a prediction " +
+    "high-confidence at 0.75, the value is persisted on every historical row, and the " +
+    "contract schema pins the field — so the change is a coordinated move across the " +
+    "engine, the insight cut-points, the stored data and the cross-service contract, " +
+    "and it needs its own verification rather than being bundled into a calibration " +
+    "report. What it should not be is a mystery: the shift, the new threshold and the " +
+    "proof that decisions do not move are all above.",
+);
+emit("");
+emit(
+  `Until it ships, the operating reading is: \`confidence\` ranks well and reads high. ` +
+    `A prediction at the 0.75 mark \`insights.ts\` treats as high-confidence sits in a ` +
+    `band that churns at roughly 52–68% in this holdout, not at 75%.`,
+);
 emit("");
 emit("## Threshold diagnostic");
 emit("");
