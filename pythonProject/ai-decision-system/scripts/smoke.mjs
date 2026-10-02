@@ -444,6 +444,156 @@ console.log("\ntelemetry");
   );
 }
 
+console.log("\nnumerical fidelity: the API returns the model that was measured");
+{
+  /**
+   * The gap this closes.
+   *
+   * `npm run evaluate` scores `dist/engine.js` in process and reports AUC
+   * 0.8493. Everything above checks that `POST /predict` returns *a plausible*
+   * probability. Neither establishes that the number crossing the HTTP boundary
+   * is the number that was measured — so a rounding change, a serialisation
+   * quirk or a store that mangled the score would leave the evaluation reading
+   * 0.8493 while callers received something else, and every test would pass.
+   *
+   * This takes real holdout customers, computes the expected probability with
+   * the same compiled engine the harness uses, and asserts the API agrees. It
+   * is the difference between inferring that the served model is the evaluated
+   * model and testing it.
+   */
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const engine = require("../dist/ai-decision-system/src/engine.js");
+  const fixture = JSON.parse(
+    (await import("node:fs")).readFileSync(
+      new URL("../tests/fixtures/holdout.json", import.meta.url),
+      "utf-8",
+    ),
+  );
+
+  check(
+    "the container serves the same model version the harness scored",
+    (await call("GET", "/status")).body.model === engine.MODEL_VERSION,
+    `api=${(await call("GET", "/status")).body.model} engine=${engine.MODEL_VERSION}`,
+  );
+
+  // Spread across the score range rather than taken from the top, so this
+  // covers both tails and the middle where rounding behaves differently.
+  const stride = Math.floor(fixture.cases.length / 12);
+  const sampled = fixture.cases.filter((_, i) => i % stride === 0).slice(0, 12);
+
+  let parityFailures = 0;
+  let worstDelta = 0;
+  for (const testCase of sampled) {
+    const expected = engine.churnProbability({ fields: testCase.fields });
+    const expectedLabel = expected >= engine.decisionThreshold() ? "Churn" : "No Churn";
+    const response = await call("POST", "/predict", {
+      token: user,
+      body: { fields: testCase.fields },
+    });
+
+    if (response.status !== 201) {
+      parityFailures += 1;
+      console.log(`  FAIL ${testCase.id} returned ${response.status}`);
+      continue;
+    }
+    // predict() rounds to 4dp for the response; compare at that precision.
+    const delta = Math.abs(Number(response.body.confidence) - expected);
+    worstDelta = Math.max(worstDelta, delta);
+    if (delta > 1e-4 || response.body.label !== expectedLabel) {
+      parityFailures += 1;
+      console.log(
+        `  FAIL ${testCase.id} api=${response.body.confidence}/${response.body.label} ` +
+          `engine=${expected.toFixed(6)}/${expectedLabel}`,
+      );
+    }
+  }
+  check(
+    `${sampled.length} real holdout customers score identically over HTTP and in-process`,
+    parityFailures === 0,
+    `${parityFailures} mismatch(es), worst delta ${worstDelta.toExponential(2)}`,
+  );
+
+  /**
+   * Attribution arithmetic, not just attribution shape.
+   *
+   * Everything above checks that `explanation` has at most three entries, is
+   * ordered, and names real features. None of it checks the numbers are right —
+   * and "exact per-feature attribution" is this service's entire product claim.
+   * An explainer with an inverted sign or a missing standardisation would pass
+   * every other assertion in this file.
+   */
+  const probe = fixture.cases[0];
+  const attributed = await call("POST", "/predict", {
+    token: user,
+    body: { fields: probe.fields },
+  });
+  const contributions = attributed.body.explanation ?? [];
+  const localExplain = engine.explain({ fields: probe.fields }, attributed.body.label);
+
+  check(
+    "the explanation returned over HTTP matches the engine's own computation",
+    contributions.length === localExplain.length &&
+      contributions.every(
+        (item, i) =>
+          item.feature === localExplain[i].feature &&
+          item.impact === localExplain[i].impact &&
+          Math.abs(item.magnitude - localExplain[i].magnitude) < 1e-9,
+      ),
+    JSON.stringify({ api: contributions, engine: localExplain }).slice(0, 220),
+  );
+  check(
+    "every contribution is a signed magnitude, not an absolute value with a label",
+    contributions.every(
+      (item) => item.magnitude > 0 && ["positive", "negative"].includes(item.impact),
+    ),
+  );
+
+  /**
+   * Persisted precision.
+   *
+   * `confidence` is stored as NUMERIC(5,4). The calibration measurement — ECE
+   * 0.0163 — is computed in process and assumes the stored value is the scored
+   * value. If the column truncated, every historical row and every insight
+   * keyed on confidence would be subtly wrong while the harness stayed green.
+   */
+  const persisted = await call("GET", `/predictions/${attributed.body.id}`, { token: user });
+  check(
+    "the stored confidence is the confidence that was returned",
+    Number(persisted.body.confidence) === Number(attributed.body.confidence),
+    `returned=${attributed.body.confidence} stored=${persisted.body.confidence}`,
+  );
+  /**
+   * Compared field by field, not as serialised JSON.
+   *
+   * The first version of this assertion compared `JSON.stringify` of both sides
+   * and failed — correctly, but for a reason that is not a defect. The column is
+   * `jsonb`, and Postgres normalises jsonb on write: it reorders object keys
+   * into its own internal order and drops duplicates. So the bytes differ while
+   * the value does not, and a string comparison is testing Postgres's storage
+   * format rather than this service's behaviour.
+   *
+   * Worth leaving the reasoning here, because the fix looks like weakening the
+   * test and is not: key order in a JSON object carries no meaning, so asserting
+   * on it would be a test that fails when nothing is wrong — which is how a
+   * suite trains people to ignore it. What matters is that every feature, every
+   * direction and every magnitude comes back unchanged, and that is what this
+   * now checks.
+   */
+  const storedExplanation = persisted.body.explanation ?? [];
+  check(
+    "the stored explanation survives the round trip, field by field",
+    storedExplanation.length === contributions.length &&
+      contributions.every(
+        (item, i) =>
+          storedExplanation[i].feature === item.feature &&
+          storedExplanation[i].impact === item.impact &&
+          Number(storedExplanation[i].magnitude) === Number(item.magnitude),
+      ),
+    JSON.stringify({ stored: storedExplanation, returned: contributions }).slice(0, 240),
+  );
+}
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length > 0) {
   console.error(`\nFailures:\n${failures.map((failure) => `  - ${failure}`).join("\n")}`);

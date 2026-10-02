@@ -61,35 +61,51 @@ const REPORT_PATH =
  *   PR-AUC > base rate        — better than predicting the positive class always
  *   Brier < p(1-p) ≈ 0.1950   — better than predicting the base rate constantly
  *
- * The *regression* gates below are calibrated against the first measured run of
- * the served model on this fixture:
+ * The *regression* gates below are calibrated against the measured run of the
+ * served model on this fixture:
  *
- *   ROC AUC  0.8495      PR-AUC  0.6698      Brier  0.1630
- *   F1 0.6354  precision 0.539  recall 0.774  @ threshold 0.5400
- *   ECE 0.1506
+ *   ROC AUC  0.8493      PR-AUC  0.6689      Brier  0.1337      ECE 0.0163
+ *   F1 0.6355  precision 0.557  recall 0.740  @ threshold 0.3300
  *
- * The margins are deliberately tight — about 0.03 — and that is defensible here
- * in a way it would not be for the other four harnesses on this platform. Those
- * call a hosted, non-deterministic model, so their gates need room for ordinary
- * variance. This is a dot product over a committed fixture: the same inputs
- * produce bit-identical outputs every run, so the only thing that can move these
- * numbers is a change to the model or to the feature pipeline, which is exactly
- * what the gate should catch. Loose margins here would just be a slower alarm.
+ * The margins are deliberately tight — a few points — and that is defensible
+ * here in a way it would not be for the other four harnesses on this platform.
+ * Those call a hosted, non-deterministic model, so their gates need room for
+ * ordinary variance. This is a dot product over a committed fixture: the same
+ * inputs produce bit-identical outputs every run, so the only thing that can
+ * move these numbers is a change to the model or to the feature pipeline, which
+ * is exactly what the gate should catch. Loose margins here would just be a
+ * slower alarm.
  *
- * Worth recording what the first run showed, because it inverts the assumption
- * the gates were originally written around: the served logistic regression
- * *beats* the stacked ensemble it was treated as a lesser substitute for, on
- * every ranking metric (the ensemble measured AUC 0.8462, PR-AUC 0.6588, Brier
- * 0.1775 on the same split). Not by much, and the comparison is not quite
- * apples-to-apples since the ensemble's figures come from a different harness,
- * but the simpler model that makes the attribution exact is not costing
- * accuracy. That is a better outcome than the trade-off the README described —
- * and it was unknown for as long as nobody measured it.
+ * Two things these numbers settled that had been assumptions.
+ *
+ * First, the served logistic regression is not the weaker model it was treated
+ * as — and the bootstrap intervals are what make that statement precise rather
+ * than hopeful. On the same split the stacked ensemble measures AUC 0.8470,
+ * PR-AUC 0.6610, Brier 0.1804; this model measures 0.8493, 0.6689, 0.1337.
+ *
+ * On *discrimination* those are indistinguishable: the AUC interval here is
+ * 0.8311–0.8663, and the ensemble's 0.8470 sits inside it. Claiming the
+ * logistic regression "wins" on AUC would be over-reading a 0.0025 difference
+ * on 2,113 rows, so the honest claim is that the ensemble does not out-rank it.
+ *
+ * On *calibration* the difference is real and large: the Brier interval is
+ * 0.1256–0.1426 and the ensemble's 0.1804 is nowhere near it. That is the
+ * defensible advantage, and it is the one that matters for a service which
+ * returns a probability rather than only a label.
+ *
+ * Second, dropping `class_weight="balanced"` from the export model cost nothing
+ * in discrimination and fixed the calibration outright: AUC moved 0.8495 ->
+ * 0.8493 and F1 0.6354 -> 0.6355, both inside noise, while ECE fell 0.1506 ->
+ * 0.0163 and Brier 0.1630 -> 0.1337. Recall at the operating point dropped from
+ * 77.4% to 74.0% and precision rose from 53.9% to 55.7%, which is a different
+ * point on the same curve rather than a worse model — and it is now a point
+ * chosen on this model's own validation split instead of inherited from the
+ * ensemble's.
  */
 const MIN_AUC = 0.82;
-const MIN_PR_AUC = 0.63;
-const MAX_BRIER = 0.175;
-const MIN_F1 = 0.6;
+const MIN_PR_AUC = 0.64;
+const MAX_BRIER = 0.145;
+const MIN_F1 = 0.61;
 const MIN_RECALL = 0.7;
 
 /**
@@ -111,14 +127,20 @@ const MIN_RECALL = 0.7;
  * to flag "high-confidence churn" — so a customer scored 0.85 is being described
  * as far more likely to leave than they are.
  *
- * Gated just above the measurement so the number cannot quietly get worse, and
- * reported prominently rather than buried, because the honest fix is Platt
- * scaling or isotonic regression on a validation split in `train_model.py` and
- * that is a change to the model, not to this harness. Until then, the
- * documentation says the confidence ranks well and is not a calibrated
- * probability.
+ * ── FIXED, AND THIS IS THE RECORD OF IT ─────────────────────────────────────
+ *
+ * It now measures 0.0163. `train_model.py` fits the export model without the
+ * weighting, so unweighted maximum likelihood makes it calibrated on the
+ * training distribution by construction, and the class imbalance is handled in
+ * the decision threshold instead — which is where a decision belongs.
+ *
+ * It cost nothing: AUC moved 0.8495 -> 0.8493 and F1 0.6354 -> 0.6355, both
+ * inside noise, while Brier improved 0.1630 -> 0.1337.
+ *
+ * Gated at roughly twice the measurement. Tighter would flag noise in the
+ * bucket counts; looser would not notice the defect returning.
  */
-const MAX_ECE = 0.17;
+const MAX_ECE = 0.035;
 
 const require = createRequire(import.meta.url);
 
@@ -282,6 +304,71 @@ function brierScore(scores, labels) {
   return total / scores.length;
 }
 
+/**
+ * A seeded PRNG, so the bootstrap below is reproducible.
+ *
+ * `Math.random()` would make the confidence intervals move between runs, which
+ * would mean gating on a number that drifts for no reason and reporting an
+ * interval nobody else can reproduce. mulberry32: small, fast, good enough for
+ * resampling.
+ */
+function seededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Percentile bootstrap confidence interval for a metric.
+ *
+ * Why this is here at all: a point estimate on 2,113 rows invites a comparison
+ * it cannot support. This harness reports that the served logistic regression
+ * measures AUC 0.8495 against the stacked ensemble's 0.8470, and without an
+ * interval a reader has no way to judge whether 0.0025 means anything. It is
+ * the first question a reviewer should ask, and "we measured it once" is not an
+ * answer.
+ *
+ * Resamples the holdout with replacement `iterations` times, recomputes the
+ * metric on each resample, and takes the 2.5th and 97.5th percentiles. That
+ * captures sampling variability — how much the number would move on a different
+ * 2,113 customers drawn from the same population.
+ *
+ * What it does NOT capture, and this matters for how the interval is read: the
+ * model is fixed, so this is uncertainty in the *evaluation*, not in the
+ * training. Variability from a different train/test split, or from a different
+ * Optuna seed, is a separate and larger question that a single holdout cannot
+ * speak to. Repeated nested CV would, and is named in the README's limitations
+ * rather than implied here.
+ */
+function bootstrapCI(scores, labels, metric, iterations = 2000, seed = 42) {
+  const random = seededRandom(seed);
+  const n = scores.length;
+  const estimates = [];
+
+  for (let iteration = 0; iteration < iterations; iteration += 1) {
+    const resampledScores = new Array(n);
+    const resampledLabels = new Array(n);
+    for (let i = 0; i < n; i += 1) {
+      const pick = Math.floor(random() * n);
+      resampledScores[i] = scores[pick];
+      resampledLabels[i] = labels[pick];
+    }
+    const value = metric(resampledScores, resampledLabels);
+    // A resample can contain a single class, leaving AUC undefined. Skipped
+    // rather than counted as 0.5, which would drag the interval toward chance.
+    if (Number.isFinite(value)) estimates.push(value);
+  }
+
+  estimates.sort((a, b) => a - b);
+  const at = (q) => estimates[Math.min(estimates.length - 1, Math.floor(q * estimates.length))];
+  return { low: at(0.025), high: at(0.975), iterations: estimates.length };
+}
+
 function confusionAt(scores, labels, threshold) {
   let tp = 0;
   let fp = 0;
@@ -381,6 +468,83 @@ function applyPriorCorrection(scores, baseRate) {
   });
 }
 
+/**
+ * Per-segment discrimination and calibration.
+ *
+ * An aggregate AUC can hide a model that works well for most customers and
+ * badly for a subgroup, and for a model that decides who gets a retention offer
+ * that is both a robustness problem and a fairness one. Nothing in this project
+ * looked at it until now.
+ *
+ * Segments are chosen because each has a plausible failure story rather than to
+ * fill a table:
+ *
+ *   SeniorCitizen  — a protected-characteristic proxy (age), and only ~16% of
+ *                    the data, so it is where a subgroup failure would hide.
+ *   Contract       — the strongest single driver, and the three levels have very
+ *                    different base rates, so calibration can diverge sharply.
+ *   InternetService— fibre customers churn far more; the "No" group is small.
+ *   tenure band    — the axis the extrapolation probe says the model cannot
+ *                    generalise across, so per-band performance is the direct
+ *                    check on that.
+ *
+ * Reported, not gated. A gate here needs a defensible minimum subgroup
+ * performance, and choosing one is a policy decision rather than a measurement
+ * — picking a number now would be the same unexamined-threshold mistake this
+ * project spent so long removing. What is gated is that every segment gets
+ * *reported*, so a subgroup cannot silently stop being measured.
+ */
+function segmentBreakdown(cases, scores, labels, threshold) {
+  const segments = new Map();
+
+  const add = (group, name, index) => {
+    const key = `${group}|${name}`;
+    if (!segments.has(key)) segments.set(key, { group, name, idx: [] });
+    segments.get(key).idx.push(index);
+  };
+
+  cases.forEach((testCase, index) => {
+    const f = testCase.fields;
+    add("SeniorCitizen", Number(f.SeniorCitizen) === 1 ? "yes" : "no", index);
+    add("Contract", String(f.Contract), index);
+    add("InternetService", String(f.InternetService), index);
+    const tenure = Number(f.tenure);
+    const band = tenure <= 12 ? "0–12" : tenure <= 36 ? "13–36" : tenure <= 60 ? "37–60" : "61–72";
+    add("tenure", band, index);
+  });
+
+  // Grouped and ordered, because the insertion order is per-case and leaves the
+  // four groups interleaved — the table printed "Contract" three times.
+  const groupOrder = ["SeniorCitizen", "Contract", "InternetService", "tenure"];
+  const ordered = [...segments.values()].sort((a, b) => {
+    const byGroup = groupOrder.indexOf(a.group) - groupOrder.indexOf(b.group);
+    return byGroup !== 0 ? byGroup : a.name.localeCompare(b.name);
+  });
+
+  const rows = [];
+  for (const { group, name, idx } of ordered) {
+    const segScores = idx.map((i) => scores[i]);
+    const segLabels = idx.map((i) => labels[i]);
+    const positives = segLabels.reduce((sum, l) => sum + l, 0);
+    const auc = rocAuc(segScores, segLabels);
+    const { rows: _unused, ece: segEce } = calibration(segScores, segLabels);
+    const conf = confusionAt(segScores, segLabels, threshold);
+    rows.push({
+      group,
+      name,
+      n: idx.length,
+      baseRate: positives / idx.length,
+      // NaN when the segment is single-class — reported as such, never as 0.5.
+      auc,
+      ece: segEce,
+      recall: conf.recall,
+      precision: conf.precision,
+      meanPredicted: segScores.reduce((a, b) => a + b, 0) / segScores.length,
+    });
+  }
+  return rows;
+}
+
 /** The threshold that would maximise F1 on this holdout — a diagnostic only. */
 function bestF1Threshold(scores, labels) {
   let best = { threshold: 0.5, f1: -1 };
@@ -468,6 +632,19 @@ const correctedScores = applyPriorCorrection(scores, baseRate);
 const correctedBrier = brierScore(correctedScores, labels);
 const { ece: correctedEce } = calibration(correctedScores, labels);
 
+// Sampling uncertainty on the headline figures. 2,000 resamples takes a couple
+// of seconds on 2,113 rows and is the difference between a number and a claim.
+const aucCI = bootstrapCI(scores, labels, rocAuc);
+const prAucCI = bootstrapCI(scores, labels, averagePrecision);
+const brierCI = bootstrapCI(scores, labels, brierScore);
+
+// Kept out of the scored arrays above: `cases` includes any row validation
+// rejected, so it is re-filtered to stay aligned with `scores`/`labels`.
+const scoredCases = cases.filter(
+  (testCase) => findInputProblems({ fields: testCase.fields }).length === 0,
+);
+const segments = segmentBreakdown(scoredCases, scores, labels, threshold);
+
 /**
  * Where the decision threshold would sit on the corrected scale.
  *
@@ -505,28 +682,51 @@ emit(
     "that `train_model.py` scores and that every previous published figure described.",
 );
 emit("");
-emit("| Metric | Score | Gate | Trivial baseline |");
-emit("|---|---|---|---|");
-emit(`| ROC AUC | ${fixed(auc)} | ≥ ${fixed(MIN_AUC, 2)} | 0.5000 (coin flip) |`);
+emit("| Metric | Score | 95% CI | Gate | Trivial baseline |");
+emit("|---|---|---|---|---|");
 emit(
-  `| PR-AUC (average precision) | ${fixed(prAuc)} | ≥ ${fixed(MIN_PR_AUC, 2)} | ` +
-    `${fixed(baseRate)} (always churn) |`,
+  `| ROC AUC | ${fixed(auc)} | ${fixed(aucCI.low)}–${fixed(aucCI.high)} | ` +
+    `≥ ${fixed(MIN_AUC, 2)} | 0.5000 (coin flip) |`,
 );
 emit(
-  `| Brier score | ${fixed(brier)} | ≤ ${fixed(MAX_BRIER, 2)} | ` +
-    `${fixed(constantBrier)} (always base rate) |`,
+  `| PR-AUC (average precision) | ${fixed(prAuc)} | ${fixed(prAucCI.low)}–${fixed(prAucCI.high)} | ` +
+    `≥ ${fixed(MIN_PR_AUC, 2)} | ${fixed(baseRate)} (always churn) |`,
 );
 emit(
-  `| Expected calibration error | ${fixed(ece)} | ≤ ${fixed(MAX_ECE, 2)} | ` +
-    `${fixed(correctedEce)} with the prior correction |`,
+  `| Brier score | ${fixed(brier)} | ${fixed(brierCI.low)}–${fixed(brierCI.high)} | ` +
+    `≤ ${fixed(MAX_BRIER, 2)} | ${fixed(constantBrier)} (always base rate) |`,
 );
-emit(`| Accuracy @ ${fixed(threshold, 2)} | ${pct(shipped.accuracy)} | reported | ${pct(1 - baseRate)} (always stay) |`);
-emit(`| Precision @ ${fixed(threshold, 2)} | ${pct(shipped.precision)} | reported | ${pct(baseRate)} |`);
-emit(`| Recall @ ${fixed(threshold, 2)} | ${pct(shipped.recall)} | ≥ ${pct(MIN_RECALL)} | 100% (always churn) |`);
-emit(`| F1 @ ${fixed(threshold, 2)} | ${fixed(shipped.f1)} | ≥ ${fixed(MIN_F1, 2)} | — |`);
-emit(`| Trained features not computed | ${absent.length} | 0 | — |`);
-emit(`| Holdout rows rejected by validation | ${rejected.length} | 0 | — |`);
-emit(`| predict() vs churnProbability() disagreements | ${labelDisagreements.length} | 0 | — |`);
+emit(
+  `| Expected calibration error | ${fixed(ece)} | — | ≤ ${fixed(MAX_ECE, 3)} | ` +
+    `${fixed(correctedEce)} with a prior correction |`,
+);
+emit(
+  `| Accuracy @ ${fixed(threshold, 2)} | ${pct(shipped.accuracy)} | — | reported | ` +
+    `${pct(1 - baseRate)} (always stay) |`,
+);
+emit(
+  `| Precision @ ${fixed(threshold, 2)} | ${pct(shipped.precision)} | — | reported | ` +
+    `${pct(baseRate)} |`,
+);
+emit(
+  `| Recall @ ${fixed(threshold, 2)} | ${pct(shipped.recall)} | — | ≥ ${pct(MIN_RECALL)} | ` +
+    `100% (always churn) |`,
+);
+emit(`| F1 @ ${fixed(threshold, 2)} | ${fixed(shipped.f1)} | — | ≥ ${fixed(MIN_F1, 2)} | — |`);
+emit(`| Trained features not computed | ${absent.length} | — | 0 | — |`);
+emit(`| Holdout rows rejected by validation | ${rejected.length} | — | 0 | — |`);
+emit(
+  `| predict() vs churnProbability() disagreements | ${labelDisagreements.length} | — | 0 | — |`,
+);
+emit("");
+emit(
+  `Intervals are percentile bootstrap over ${aucCI.iterations} resamples of the holdout, ` +
+    `seeded so they reproduce. They describe sampling variability in the *evaluation* — ` +
+    `how much each figure would move on a different 2,113 customers from the same ` +
+    `population. They do not cover variability from a different train/test split or a ` +
+    `different search seed; that needs repeated nested cross-validation and is listed ` +
+    `under limitations rather than implied here.`,
+);
 emit("");
 emit(`## Confusion matrix at the shipped threshold (${fixed(threshold, 4)})`);
 emit("");
@@ -576,120 +776,214 @@ const under = populated.filter((row) => row.meanPredicted < row.observedRate).le
 emit("");
 if (over === populated.length && populated.length > 2) {
   emit(
-    `**Every one of the ${populated.length} populated buckets over-predicts.** This is a ` +
-      `systematic bias, not noise: the ranking is sound — see the AUC above — but the ` +
-      `probabilities are inflated, so the ` +
-      `\`confidence\` field is a good score and a poor probability.`,
-  );
-  emit("");
-  emit(
-    `The cause is \`class_weight="balanced"\` on the exported model in ` +
-      `train_model.py, which reweights the minority class and shifts the intercept. ` +
-      `That is the right choice for a thresholded decision and the wrong one for a ` +
-      `number handed to a human, and this service does both: the confidence is ` +
-      `persisted, returned, and thresholded by insights.ts to flag "high-confidence ` +
-      `churn". The fix is Platt scaling or isotonic regression on a validation split ` +
-      `in train_model.py — a change to the model, not to this harness.`,
+    `**Every one of the ${populated.length} populated buckets over-predicts.** That is a ` +
+      `systematic bias rather than noise, and it is the signature of a model fitted ` +
+      `under the wrong class prior — the exact defect \`class_weight="balanced"\` caused ` +
+      `here before the export model was changed to fit unweighted. Check the ` +
+      `prior-shift diagnostic below before looking anywhere else.`,
   );
 } else if (under === populated.length && populated.length > 2) {
   emit(
-    `**Every populated bucket under-predicts.** A systematic bias rather than noise; ` +
-      `the ranking may be sound while the probabilities are deflated.`,
+    `**Every populated bucket under-predicts.** A systematic bias rather than noise, ` +
+      `in the opposite direction: the probabilities are deflated.`,
   );
 } else {
   emit(
-    `${over} bucket(s) over-predict and ${under} under-predict, so the calibration ` +
-      `error is not a one-directional bias.`,
+    `${over} bucket(s) over-predict and ${under} under-predict, with no one-directional ` +
+      `bias — which is what a correctly calibrated model looks like. The residual is ` +
+      `scatter from finite bucket counts, concentrated where the buckets are thinnest.`,
   );
 }
 
 // ── The diagnosis, tested ──────────────────────────────────────────────────
 
 emit("");
-emit("### Testing that explanation");
+emit("### Residual prior-shift check");
 emit("");
 emit(
-  `If the cause really is the class weighting, then undoing exactly that term — ` +
-    `adding ln(π/(1−π)) = ${fixed(Math.log(baseRate / (1 - baseRate)), 3)} to every ` +
-    `log-odds, which is the textbook correction for a model fitted under a 50/50 ` +
-    `prior — should remove most of the error. Nothing is fitted to produce this: the ` +
-    `shift comes from the base rate alone and uses no holdout label.`,
+  `A guard against the specific defect this model used to have. The export model was ` +
+    `once fitted with \`class_weight="balanced"\`, which is equivalent to fitting on a ` +
+    `50/50 dataset and left every decile over-predicting (ECE 0.1506). Adding ` +
+    `ln(π/(1−π)) = ${fixed(Math.log(baseRate / (1 - baseRate)), 3)} to every log-odds — ` +
+    `the textbook correction for that, fitted to nothing and using no holdout label — ` +
+    `removed 90.2% of the error at the time, which is how the cause was established ` +
+    `rather than guessed.`,
+);
+emit("");
+emit(
+  `The model now fits unweighted, so the same correction should make calibration ` +
+    `*worse*: there is no prior shift left to undo. Applying it anyway is therefore a ` +
+    `cheap test that none has crept back.`,
 );
 emit("");
 emit("| | Expected calibration error | Brier |");
 emit("|---|---|---|");
 emit(`| As shipped | ${fixed(ece)} | ${fixed(brier)} |`);
-emit(`| With the prior correction | ${fixed(correctedEce)} | ${fixed(correctedBrier)} |`);
+emit(`| With the prior correction applied | ${fixed(correctedEce)} | ${fixed(correctedBrier)} |`);
 emit("");
-if (correctedEce < ece * 0.6) {
+if (correctedEce > ece) {
   emit(
-    `The correction removes ${pct(1 - correctedEce / ece)} of the calibration error, which ` +
-      `confirms the diagnosis: the ranking was never the problem and the intercept was. ` +
-      `AUC and PR-AUC are unchanged by construction, since a constant shift in log-odds ` +
-      `cannot reorder anything — which is also why this costs nothing in discrimination.`,
+    `Correcting a model that needs no correction makes it worse — ` +
+      `${fixed(ece)} → ${fixed(correctedEce)}. That is the expected result and it ` +
+      `confirms the probabilities are already on the right prior.`,
   );
 } else {
   emit(
-    `The correction does **not** substantially improve calibration ` +
-      `(${fixed(ece)} → ${fixed(correctedEce)}), so the class-weighting explanation above ` +
-      `is incomplete and should not be repeated until something better replaces it.`,
+    `**The correction still improves calibration (${fixed(ece)} → ${fixed(correctedEce)}), ` +
+      `which means a prior shift has returned.** Check whether \`class_weight\` has been ` +
+      `reintroduced on the export model in train_model.py.`,
   );
 }
 emit("");
-emit("");
 emit(
-  `**It costs nothing in decisions.** A constant shift in log-odds is monotone, so ` +
-    `moving the threshold by the same amount — from ${fixed(threshold, 4)} to ` +
-    `${fixed(correctedThreshold, 4)} — leaves every label unchanged. Verified here rather ` +
-    `than asserted: the confusion matrix on the corrected scale at the corrected ` +
-    `threshold is ${correctedConfusion.tp}/${correctedConfusion.fn}/${correctedConfusion.fp}/` +
+  `For completeness: the correction is monotone, so it could never have changed a ` +
+    `single decision — only the number reported. At the equivalent threshold ` +
+    `(${fixed(threshold, 4)} → ${fixed(correctedThreshold, 4)}) the confusion matrix is ` +
+    `${correctedConfusion.tp}/${correctedConfusion.fn}/${correctedConfusion.fp}/` +
     `${correctedConfusion.tn} against ${shipped.tp}/${shipped.fn}/${shipped.fp}/${shipped.tn} ` +
     `as shipped (TP/FN/FP/TN)` +
     (correctedConfusion.tp === shipped.tp &&
     correctedConfusion.fn === shipped.fn &&
     correctedConfusion.fp === shipped.fp &&
     correctedConfusion.tn === shipped.tn
-      ? " — identical, as the monotonicity argument requires."
-      : " — **not identical, so the argument above is wrong and needs revisiting.**"),
+      ? ", identical."
+      : " — **not identical, which contradicts monotonicity and needs investigating.**"),
 );
+// ── Segments ───────────────────────────────────────────────────────────────
+
+emit("");
+emit("## Performance by segment");
 emit("");
 emit(
-  "So this is a reparameterisation of the reported probability, not a change of model " +
-    "or of behaviour, and it would make `confidence` an honest probability at no cost " +
-    "to discrimination. It is still not applied here, for one reason: the threshold is " +
-    "not the only consumer of that scale. `insights.ts` calls a prediction " +
-    "high-confidence at 0.75, the value is persisted on every historical row, and the " +
-    "contract schema pins the field — so the change is a coordinated move across the " +
-    "engine, the insight cut-points, the stored data and the cross-service contract, " +
-    "and it needs its own verification rather than being bundled into a calibration " +
-    "report. What it should not be is a mystery: the shift, the new threshold and the " +
-    "proof that decisions do not move are all above.",
+  "An aggregate AUC can hide a model that works for most customers and fails for a " +
+    "subgroup. This service decides who gets contacted by a retention team, so that is " +
+    "a fairness question as well as a robustness one. Reported for every segment, " +
+    "gated on none — a minimum acceptable subgroup performance is a policy decision, " +
+    "and inventing a number here would repeat the unexamined-threshold mistake this " +
+    "project spent most of its effort removing.",
 );
 emit("");
-emit(
-  `Until it ships, the operating reading is: \`confidence\` ranks well and reads high. ` +
-    `A prediction at the 0.75 mark \`insights.ts\` treats as high-confidence sits in a ` +
-    `band that churns at roughly 52–68% in this holdout, not at 75%.`,
-);
+emit("| Segment | n | Base rate | ROC AUC | ECE | Recall | Precision |");
+emit("|---|---|---|---|---|---|---|");
+let lastGroup = "";
+for (const row of segments) {
+  if (row.group !== lastGroup) {
+    emit(`| **${row.group}** | | | | | | |`);
+    lastGroup = row.group;
+  }
+  emit(
+    `| ${row.name} | ${row.n} | ${pct(row.baseRate)} | ` +
+      `${Number.isFinite(row.auc) ? fixed(row.auc) : "n/a (single class)"} | ` +
+      `${fixed(row.ece, 3)} | ${pct(row.recall)} | ${pct(row.precision)} |`,
+  );
+}
+
+/**
+ * Call out the weakest segment explicitly.
+ *
+ * A table of twelve rows is something a reader skims. The row that matters is
+ * the worst one, and naming it is the difference between reporting segments and
+ * actually looking at them.
+ */
+const scorable = segments.filter((row) => Number.isFinite(row.auc) && row.n >= 50);
+if (scorable.length > 0) {
+  const worst = scorable.reduce((a, b) => (b.auc < a.auc ? b : a));
+  const worstCal = scorable.reduce((a, b) => (b.ece > a.ece ? b : a));
+  emit("");
+  emit(
+    `Weakest discrimination: **${worst.group} = ${worst.name}** at AUC ` +
+      `${fixed(worst.auc)} over ${worst.n} customers, against ${fixed(auc)} overall. ` +
+      `Weakest calibration: **${worstCal.group} = ${worstCal.name}** at ECE ` +
+      `${fixed(worstCal.ece, 3)}.`,
+  );
+  emit("");
+  emit(
+    `Segments restricted to a narrow tenure band are expected to look worse, and that ` +
+      `is consistent rather than contradictory: \`log_tenure\` carries the ` +
+      `largest-magnitude weight in the model, so inside a single band the strongest ` +
+      `signal is nearly constant and there is less left to rank on. It is the same ` +
+      `mechanism the tenure-band extrapolation probe measures, seen from the other side.`,
+  );
+
+  /**
+   * The finding this whole section exists to surface.
+   *
+   * A segment can rank its customers perfectly well and still receive almost no
+   * churn predictions, because one global threshold sits above that segment's
+   * entire score distribution. The aggregate recall of 74% hides it completely.
+   *
+   * It is reported rather than fixed because the fix is a product decision —
+   * per-segment thresholds, or accepting the model as a high-risk detector —
+   * and this harness measures, it does not set policy.
+   */
+  const starved = scorable.filter((row) => row.recall < 0.15 && Number.isFinite(row.auc));
+  if (starved.length > 0) {
+    emit("");
+    emit(`### Segments the global threshold effectively excludes`);
+    emit("");
+    emit(
+      `The aggregate recall of ${pct(shipped.recall)} is an average over very different ` +
+        `segments. These receive almost no churn predictions at the shipped threshold of ` +
+        `${fixed(threshold, 4)} — not because the model cannot rank them, but because one ` +
+        `global cut-off sits above nearly their whole score distribution:`,
+    );
+    emit("");
+    emit("| Segment | n | Base rate | ROC AUC | Recall | Mean predicted |");
+    emit("|---|---|---|---|---|---|");
+    for (const row of starved) {
+      emit(
+        `| ${row.group} = ${row.name} | ${row.n} | ${pct(row.baseRate)} | ${fixed(row.auc)} | ` +
+          `${pct(row.recall)} | ${fixed(row.meanPredicted, 3)} |`,
+      );
+    }
+    emit("");
+    emit(
+      `Read the AUC column next to the recall column: the ranking information is there ` +
+        `and the operating point discards it. A two-year-contract customer who is about ` +
+        `to leave is scored *correctly relative to other two-year customers* and still ` +
+        `never flagged, because the segment's base rate is low enough that almost nobody ` +
+        `in it clears ${fixed(threshold, 2)}.`,
+    );
+    emit("");
+    emit(
+      `In practice this makes the service a month-to-month churn detector. That may be ` +
+        `the right product — those customers are the ones a retention offer can still ` +
+        `reach — but it is a consequence of a single global threshold rather than a ` +
+        `decision anyone took, and it is invisible in every aggregate metric above. ` +
+        `Fixing it means per-segment thresholds or a cost-sensitive objective, which is ` +
+        `a product decision; this harness reports it rather than choosing.`,
+    );
+  }
+}
+
 emit("");
 emit("## Threshold diagnostic");
 emit("");
 emit(
-  `The shipped threshold is ${fixed(threshold, 4)}, chosen by maximising F1 over the ` +
-    `*stacked ensemble's* validation probabilities and then applied to this model. On ` +
-    `this holdout the F1-maximising threshold for *this* model is ` +
+  `The shipped threshold is ${fixed(threshold, 4)}, chosen in train_model.py by ` +
+    `maximising F1 over *this model's* own validation predictions — a split carved out ` +
+    `of the training data, so this holdout stayed out of sample. It used to be the ` +
+    `*ensemble's* threshold, transferred across, which is an assumption about one model ` +
+    `drawn from measurements of another.`,
+);
+emit("");
+emit(
+  `On this holdout the F1-maximising threshold for this model is ` +
     `${fixed(diagnostic.threshold, 3)}, giving F1 ${fixed(diagnostic.f1)} against ` +
-    `${fixed(shipped.f1)} as shipped.`,
+    `${fixed(shipped.f1)} as shipped — a gap of ${fixed(diagnostic.f1 - shipped.f1, 4)}.`,
 );
 emit("");
 emit(
   diagnostic.f1 - shipped.f1 > 0.02
-    ? `That gap is the cost of the inherited operating point. It is reported and not ` +
-        `applied: re-tuning on this holdout would make the holdout a validation set and ` +
-        `this number would stop being an out-of-sample measurement. Re-tuning belongs in ` +
-        `train_model.py, on the export model's own validation split.`
-    : `The gap is small, so the inherited threshold is defensible for this model. Worth ` +
-        `re-checking after any retrain, since nothing enforces that it stays true.`,
+    ? `That gap is larger than validation noise should produce, which suggests the ` +
+        `validation split is not representative of the holdout. Worth investigating in ` +
+        `train_model.py — but it is still reported rather than applied, because tuning ` +
+        `on this holdout would make it a validation set and these figures would stop ` +
+        `being out-of-sample.`
+    : `The gap is within what differing samples of a few hundred rows produce, so the ` +
+        `validation-chosen threshold transfers to the holdout. This is reported and not ` +
+        `applied: tuning on the holdout would make it a validation set and every figure ` +
+        `above would stop being an out-of-sample measurement.`,
 );
 
 if (absent.length > 0) {
@@ -785,8 +1079,29 @@ if (!(shipped.recall >= MIN_RECALL)) {
 }
 if (!(ece <= MAX_ECE)) {
   failures.push(
-    `expected calibration error ${fixed(ece)} > ${fixed(MAX_ECE, 2)}. The confidence this ` +
-      `service persists and thresholds on has drifted further from the observed rate`,
+    `expected calibration error ${fixed(ece)} > ${fixed(MAX_ECE, 3)}. The confidence this ` +
+      `service persists and thresholds on has drifted from the observed rate`,
+  );
+}
+
+/**
+ * The segment report has to stay populated.
+ *
+ * Not a performance gate — subgroup minimums are a policy decision, as the
+ * section above says. This gates the *measurement*: if a future change to the
+ * fixture or the segmentation left a group empty, the table would quietly shrink
+ * and a subgroup would stop being looked at without anything going red.
+ */
+const expectedGroups = ["SeniorCitizen", "Contract", "InternetService", "tenure"];
+for (const group of expectedGroups) {
+  if (!segments.some((row) => row.group === group)) {
+    failures.push(`segment report is missing the '${group}' breakdown entirely`);
+  }
+}
+if (scoredCases.length !== scores.length) {
+  failures.push(
+    `segment analysis covers ${scoredCases.length} rows but ${scores.length} were scored, ` +
+      `so the two are misaligned and the per-segment figures cannot be trusted`,
   );
 }
 

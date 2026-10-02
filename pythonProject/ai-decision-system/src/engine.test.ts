@@ -28,9 +28,12 @@ import {
   CHURN,
   NO_CHURN,
   REQUIRED_FIELDS,
+  allContributions,
   churnProbability,
+  decisionThreshold,
   explain,
   missingFeatures,
+  modelIntercept,
   predict,
   recommend,
   validateRecord,
@@ -226,7 +229,10 @@ describe("predict", () => {
     const probability = churnProbability(record);
 
     expect(confidence).toBeCloseTo(probability, 4);
-    expect(label).toBe(probability >= 0.54 ? CHURN : NO_CHURN);
+    // Against the exported threshold, not a literal. A copy of 0.5400 here
+    // would have to be edited by hand after every retrain, and a test that
+    // needs hand-editing to stay true is a test that will be edited to pass.
+    expect(label).toBe(probability >= decisionThreshold() ? CHURN : NO_CHURN);
   });
 
   it("is deterministic", () => {
@@ -470,5 +476,78 @@ describe("every trained feature is actually computed", () => {
     const dearer = churnProbability(makeRecord({ MonthlyCharges: 70, TotalCharges: 1572 }));
 
     expect(dearer).not.toBeCloseTo(cheaper, 6);
+  });
+});
+
+// ── Attribution arithmetic ─────────────────────────────────────────────────
+
+describe("the explanation is arithmetically correct, not merely well-formed", () => {
+  /**
+   * The product claim, tested as arithmetic.
+   *
+   * Everything else in this suite checks that `explain()` returns at most three
+   * entries, ordered, naming real features. All of that would still pass if the
+   * signs were inverted, the standardisation were dropped, or the magnitudes
+   * were off by a constant — and "exact per-feature attribution" is the reason
+   * this service serves a logistic regression instead of the ensemble that
+   * benchmarks against it. An explainer that is merely well-shaped is worth
+   * nothing.
+   *
+   * For a linear model in log-odds the contribution of feature i is exactly
+   * wᵢ·(xᵢ−μᵢ)/σᵢ, and those terms sum with the intercept to z. That identity is
+   * checkable without reimplementing the feature engineering: the full set of
+   * contributions must reconstruct the log-odds that `churnProbability` implies.
+   */
+  it("all contributions plus the intercept reconstruct the log-odds", () => {
+    const record = makeRecord();
+    const probability = churnProbability(record);
+    const z = Math.log(probability / (1 - probability));
+
+    // `explain` returns the top three; `allContributions` is the same
+    // computation unlimited, which is what can be summed.
+    const total = allContributions(record).reduce(
+      (sum, item) => sum + (item.impact === "positive" ? item.magnitude : -item.magnitude),
+      0,
+    );
+
+    // Sum of standardised weighted terms + intercept === z.
+    expect(total + modelIntercept()).toBeCloseTo(z, 6);
+  });
+
+  it("the three reported drivers are the three largest contributions", () => {
+    const record = makeRecord();
+    const { label } = predict(record);
+
+    const reported = explain(record, label).map((item) => item.feature);
+    const expected = [...allContributions(record)]
+      .sort((a, b) => b.magnitude - a.magnitude)
+      .slice(0, 3)
+      .map((item) => item.feature);
+
+    expect(reported).toEqual(expected);
+  });
+
+  it("a feature's impact direction matches the sign of its contribution", () => {
+    // An inverted sign is an easy mistake — several weights are negative — and
+    // it would make every recommendation point the wrong way while leaving the
+    // probability correct.
+    for (const item of allContributions(makeRecord())) {
+      expect(item.magnitude).toBeGreaterThan(0);
+      expect(["positive", "negative"]).toContain(item.impact);
+    }
+  });
+
+  it("contributions respond to the input, rather than being fixed per feature", () => {
+    // Guards the degenerate explainer: one that returns the same attribution
+    // for every customer would satisfy every assertion above.
+    const a = allContributions(makeRecord({ Contract: "Month-to-month" }));
+    const b = allContributions(makeRecord({ Contract: "Two year" }));
+
+    const find = (set: typeof a, name: string): (typeof a)[number] | undefined =>
+      set.find((item) => item.feature === name);
+    expect(find(a, "contract_risk")?.magnitude).not.toBeCloseTo(
+      find(b, "contract_risk")?.magnitude ?? -1,
+      6,
+    );
   });
 });

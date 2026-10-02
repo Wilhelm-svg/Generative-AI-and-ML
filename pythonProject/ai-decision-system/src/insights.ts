@@ -7,14 +7,34 @@ import { CHURN } from "./engine.js";
 
 const INSIGHTS_THRESHOLD = 10;
 
-/** Confidence at or above which a churn prediction is called high-confidence. */
+/**
+ * Confidence at or above which a churn prediction is called high-confidence.
+ *
+ * Unchanged at 0.75, but it now means what it says, and that is worth recording
+ * because the same constant used to mean something weaker.
+ *
+ * The exported model was previously fitted with `class_weight="balanced"`, which
+ * is equivalent to fitting on a 50/50 dataset and inflates every probability
+ * relative to the true 26.5% base rate. `scripts/evaluate.mjs` measured the
+ * consequence: predictions in the 0.7–0.8 band churned at 52%. So this cut-off
+ * described a customer as high-confidence churn when the observed rate was
+ * nowhere near 0.75, and it fired often because the scores were pushed upward.
+ *
+ * The model now ships unweighted, so a score of 0.75 is an estimate of a 75%
+ * chance of leaving. The cut-off therefore fires *less* often — which is the
+ * correct behaviour, not a regression. Genuinely high-confidence churn is rare,
+ * and an insight that fired on half the population was not identifying anything.
+ *
+ * Kept as an absolute probability rather than tied to `decisionThreshold()` on
+ * purpose: "we estimate a 3-in-4 chance this customer leaves" is a statement a
+ * retention team can act on, where "well above our operating point" is a
+ * statement about our configuration.
+ */
 const HIGH_CONFIDENCE = 0.75;
 
 /**
  * Generate at least 3 plain-language insights from stored predictions.
  * Returns an empty array when fewer than INSIGHTS_THRESHOLD predictions exist.
- *
- * Validates: Requirements 2.1, 2.2, 2.3
  */
 export function generateInsights(predictions: StoredPrediction[]): Insight[] {
   if (predictions.length < INSIGHTS_THRESHOLD) {

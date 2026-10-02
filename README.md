@@ -57,16 +57,21 @@ This platform provides a unified, production-grade architecture where five speci
 - Here: a logistic regression, so each feature's contribution is exactly
   wᵢ·(xᵢ−μᵢ)/σᵢ — an exact attribution rather than an approximation of one, and
   the top three drive a specific recommendation
-- Measured on a committed 2,113-row holdout: **ROC AUC 0.8495, PR-AUC 0.6698,
-  Brier 0.1630**, run `npm run evaluate` in `ai-decision-system/` to reproduce.
-  The simpler model that makes the attribution exact turned out to *beat* the
-  stacked ensemble it replaced at serving time (AUC 0.8462), so the
-  explainability cost nothing in accuracy
-- Also measured, and less flattering: **expected calibration error 0.1506**, with
-  every decile over-predicting. The ranking is sound and the absolute
-  probabilities are inflated by `class_weight="balanced"`, so `confidence` is a
-  score and not a probability. Stated here because the service persists that
-  number and thresholds on it
+- Measured on a committed 2,113-row holdout: **ROC AUC 0.8493 (95% CI
+  0.8311–0.8663), PR-AUC 0.6689, Brier 0.1337, expected calibration error
+  0.0163**. Run `npm run evaluate` in `ai-decision-system/` to reproduce
+- The pipeline also trains a stacked ensemble (XGBoost + LightGBM + RF, 110
+  Optuna trials) purely as a **benchmark**, to test whether the complexity earns
+  its place. It does not: AUC 0.8470 against 0.8493 — indistinguishable, since
+  the ensemble sits inside the logistic regression's confidence interval — while
+  Brier is 0.1804 against 0.1337, where the gap is real and large. Serving the
+  simple model is therefore a measured decision, not a compromise
+- Also measured, and the most useful finding: the aggregate recall of 74% hides
+  the fact that **no two-year-contract customer in the holdout is flagged at
+  all**, despite the model ranking that segment at AUC 0.7215. One global
+  threshold against a 2.4%-base-rate segment discards usable signal, which makes
+  this a month-to-month churn detector in practice. Reported rather than
+  silently fixed, because the remedy is a product decision
 
 > **On the numbers above.** Every figure in this document is the output of an
 > evaluation harness in this repository that exits non-zero if it regresses. All
@@ -94,6 +99,14 @@ This platform provides a unified, production-grade architecture where five speci
 > returned instead of varying with the input. The build passed, the unit suite
 > passed, and every response looked plausible. Only a measurement against labels
 > could have found it.
+>
+> It has since found three more: the served model's probabilities were
+> systematically inflated by `class_weight="balanced"` (expected calibration
+> error 0.1506, now 0.0163); the shipped decision threshold had been tuned on a
+> *different* model's validation probabilities; and one global threshold leaves
+> entire low-base-rate segments with zero churn predictions despite the model
+> ranking them usefully. Each is written up in that service's README with the
+> measurement that established it.
 >
 > Earlier revisions of this file quoted "100% accuracy on invoice amounts",
 > "250x cost reduction" and "3x higher user trust in predictions (internal

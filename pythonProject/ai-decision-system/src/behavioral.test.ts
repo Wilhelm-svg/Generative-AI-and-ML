@@ -195,12 +195,22 @@ describe("Directional correctness — high-risk profiles should churn", () => {
   it("extreme churn profile predicts Churn, decisively", () => {
     const { label, confidence } = predict(makeRecord(EXTREME_CHURN));
     expect(label).toBe(CHURN);
-    // Tied to the shipped threshold rather than a hand-picked 0.2, which was
-    // weaker than the label assertion already implies: a "Churn" label means
-    // the probability cleared 0.54, so `> 0.2` could never have failed
-    // independently. The margin is what makes this a real claim — the most
-    // extreme risk profile in the fixture set should not sit near the boundary.
-    expect(confidence).toBeGreaterThan(decisionThreshold() + 0.15);
+    /**
+     * A margin *relative* to the threshold, not an absolute one.
+     *
+     * The original `> 0.2` was weaker than the label assertion already implies —
+     * a Churn label means the probability cleared the threshold, so it could
+     * never have failed independently. Tying it to `decisionThreshold()` fixed
+     * that, but `+ 0.15` was still an absolute step, and absolute steps around a
+     * moving threshold break for arithmetic reasons rather than modelling ones.
+     *
+     * Expressed as "at least 30% of the distance from the threshold to
+     * certainty", which means the same thing wherever the threshold sits. The
+     * claim is that the most extreme risk profile in these fixtures does not
+     * land near the decision boundary — that is a statement about the model, and
+     * it survives a retrain that moves the operating point.
+     */
+    expect(confidence).toBeGreaterThan(decisionThreshold() + (1 - decisionThreshold()) * 0.3);
   });
 
   it("high-risk profile (month-to-month, fiber, new) predicts Churn", () => {
@@ -218,8 +228,16 @@ describe("Directional correctness — low-risk profiles should not churn", () =>
   it("extreme retention profile predicts No Churn, decisively", () => {
     const { label, confidence } = predict(makeRecord(EXTREME_RETENTION));
     expect(label).toBe(NO_CHURN);
-    // Same reasoning as the churn case, in the other direction.
-    expect(confidence).toBeLessThan(decisionThreshold() - 0.3);
+    /**
+     * Relative, in the other direction: comfortably under half the threshold.
+     *
+     * `decisionThreshold() - 0.3` was the clearest case of why an absolute
+     * margin is wrong here. It reads as "0.3 clear of the boundary", but once
+     * the threshold moves below 0.3 the bound goes negative and no probability
+     * can satisfy it — the test would fail on arithmetic while the model was
+     * behaving perfectly. Halving the threshold scales with it.
+     */
+    expect(confidence).toBeLessThan(decisionThreshold() * 0.5);
   });
 
   it("separates the two extremes by a wide margin", () => {
@@ -229,6 +247,21 @@ describe("Directional correctness — low-risk profiles should not churn", () =>
     const churnRisk = predict(makeRecord(EXTREME_CHURN)).confidence;
     const retained = predict(makeRecord(EXTREME_RETENTION)).confidence;
 
+    /**
+     * 0.5 of separation, and this one is deliberately absolute.
+     *
+     * Unlike the two margins above, this is not measured from the threshold —
+     * it is the spread of the score itself, which is a property of how much
+     * signal the feature set carries rather than of where the operating point
+     * was placed. A model that cannot put half the probability range between
+     * the best and worst customer in the dataset has lost something real, and
+     * that is true at any threshold.
+     *
+     * Note it also narrows legitimately when probabilities are calibrated
+     * rather than inflated by class weighting: a calibrated model is less
+     * extreme at both ends. 0.5 leaves room for that while still failing on an
+     * actual loss of discrimination.
+     */
     expect(churnRisk - retained).toBeGreaterThan(0.5);
   });
 

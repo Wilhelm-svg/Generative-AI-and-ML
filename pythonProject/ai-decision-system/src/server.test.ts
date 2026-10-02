@@ -29,7 +29,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer } from "./server";
 import { generateToken } from "./auth";
 import { InMemoryPredictionStore } from "./store";
-import { CHURN, NO_CHURN, MODEL_VERSION } from "./engine";
+import { CHURN, NO_CHURN, MODEL_VERSION, decisionThreshold } from "./engine";
 import { setRateLimitBackend, type RateLimitBackend } from "../../shared/security.js";
 
 /**
@@ -190,7 +190,10 @@ describe("health and status", () => {
 
   it("GET /status reports the decision threshold and label vocabulary", async () => {
     const reply = await call("GET", "/status");
-    expect(reply.body.decisionThreshold).toBeCloseTo(0.54, 10);
+    // Compared against the engine's own export rather than a literal, so a
+    // retrain that moves the threshold does not require editing this test —
+    // what matters is that /status reports whatever the engine actually uses.
+    expect(reply.body.decisionThreshold).toBeCloseTo(decisionThreshold(), 10);
     expect(reply.body.labels).toEqual([CHURN, NO_CHURN]);
   });
 

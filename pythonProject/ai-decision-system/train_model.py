@@ -43,6 +43,7 @@ pip install: scikit-learn pandas numpy scipy xgboost lightgbm optuna
 import json
 import math
 import os
+import time
 import warnings
 from typing import Any
 
@@ -104,6 +105,75 @@ REQUIRED_FIELDS = [
 ]
 RANDOM_STATE = 42
 ENGINE_TS_PATH = os.path.join(os.path.dirname(__file__), "src", "engine.ts")
+
+# ── Search budget ──────────────────────────────────────────────────────────
+#
+# Overridable so the pipeline can be exercised end to end without waiting for
+# the full search. The defaults are what produced the committed engine.ts and
+# are what a real retrain should use; a smoke run can do
+# OPTUNA_TRIALS_BASE=2 OPTUNA_TRIALS_META=2 python train_model.py
+# and reach the export step in under a minute.
+#
+# Hardcoded before, which meant the only way to check that a change to this
+# script worked was to run the whole search.
+def _budget(name: str, default: int) -> int:
+    """Read a trial count, treating blank as absent.
+
+    `os.environ.get(name, "30")` returns the default only when the variable is
+    *missing*. `docker run -e OPTUNA_TRIALS_BASE=` sets it to the empty string,
+    which is present — so the default was skipped and `int("")` raised before
+    the script printed a single line.
+
+    This is the same mistake `src/index.ts` guards against for DATABASE_URL, for
+    the same reason: in a compose file or a `docker run`, "unset" and "set to
+    nothing" look identical to the author and different to the program.
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer, got {raw!r}")
+    if value < 1:
+        raise SystemExit(f"{name} must be at least 1, got {value}")
+    return value
+
+
+TRIALS_BASE = _budget("OPTUNA_TRIALS_BASE", 30)
+TRIALS_META = _budget("OPTUNA_TRIALS_META", 20)
+
+_STARTED = time.time()
+
+
+def log(message: str) -> None:
+    """Print with elapsed time, flushed.
+
+    Progress reporting is not decoration on a script whose hyperparameter search
+    is silent for twenty minutes at a stretch. Without it a working run and a
+    hung run are indistinguishable, which is exactly the situation that makes
+    someone kill a job that was fine.
+    """
+    elapsed = time.time() - _STARTED
+    print(f"[{int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}] {message}", flush=True)
+
+
+def trial_reporter(label: str, total: int):
+    """An Optuna callback that reports each completed trial.
+
+    Optuna is configured at WARNING verbosity with no progress bar, so a study
+    of thirty 5-fold-cross-validated trials prints nothing at all from start to
+    finish.
+    """
+
+    def report(study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
+        value = trial.value if trial.value is not None else float("nan")
+        log(
+            f"    {label} trial {trial.number + 1}/{total}  "
+            f"AUC={value:.4f}  best={study.best_value:.4f}"
+        )
+
+    return report
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -315,19 +385,48 @@ def walk_forward_validation(X: pd.DataFrame, y: pd.Series, n_folds: int = 6) -> 
     fold_size = n // (n_folds + 1)
     min_train = fold_size * 2  # need at least 2 folds to start
 
+    # Smallest test fold worth scoring.
+    #
+    # The arithmetic above leaves a degenerate final fold: with n=7,043 and
+    # n_folds=6, fold_size is 1,006 and min_train is 2,012, so fold 6 starts at
+    # 7,042 and tests exactly ONE customer. The old guard was
+    # `if test_end <= test_start: break`, which does not catch a fold of size 1 —
+    # so that fold ran, hit the `y_te.nunique() > 1` fallback, and recorded a
+    # hardcoded AUC of 0.5000.
+    #
+    # The mean was then taken over five real measurements and one invented one,
+    # and that mean is the number quoted in the engine header and used in the
+    # service README to justify `validation.ts` refusing out-of-range input. A
+    # figure that carries a design decision should not contain a placeholder.
+    #
+    # A fold is now scored only if it is large enough for an AUC to mean
+    # anything and contains both classes; otherwise the sweep stops and the mean
+    # is taken over the folds that actually produced a measurement, with the
+    # count reported.
+    MIN_FOLD_TEST = 100
+
     fold_results = []
     for fold in range(n_folds):
         train_end = min_train + fold * fold_size
         test_start = train_end
         test_end = min(test_start + fold_size, n)
 
-        if test_end <= test_start:
+        if test_end - test_start < MIN_FOLD_TEST:
+            print(f"  Fold {fold+1}: only {test_end - test_start} test row(s) left — "
+                  f"stopping rather than scoring a fold this small")
             break
 
         X_tr = X_sorted.iloc[:train_end]
         y_tr = y_sorted.iloc[:train_end]
         X_te = X_sorted.iloc[test_start:test_end]
         y_te = y_sorted.iloc[test_start:test_end]
+
+        if y_te.nunique() < 2:
+            # Single-class fold: ROC AUC is undefined, not 0.5. Reported and
+            # skipped rather than filled in.
+            print(f"  Fold {fold+1}: test fold is single-class "
+                  f"(churn={y_te.mean():.1%}) — AUC undefined, fold skipped")
+            continue
 
         scaler = StandardScaler()
         X_tr_s = scaler.fit_transform(X_tr)
@@ -347,9 +446,12 @@ def walk_forward_validation(X: pd.DataFrame, y: pd.Series, n_folds: int = 6) -> 
         
         clf = StackingClassifier(estimators=base_estimators, final_estimator=meta_learner,
                                  cv=3, n_jobs=-1)
+        log(f"  Fold {fold+1}/{n_folds}: fitting on {train_end:,} rows...")
         clf.fit(X_tr_s, y_tr)
         proba = clf.predict_proba(X_te_s)[:, 1]
-        auc_score = roc_auc_score(y_te, proba) if y_te.nunique() > 1 else 0.5
+        # No `else 0.5` fallback: single-class folds are filtered out above, so
+        # this is always a real measurement.
+        auc_score = roc_auc_score(y_te, proba)
 
         fold_results.append({
             "fold": fold + 1,
@@ -361,9 +463,17 @@ def walk_forward_validation(X: pd.DataFrame, y: pd.Series, n_folds: int = 6) -> 
         print(f"  Fold {fold+1}: train={train_end:,} | test={test_end-test_start:,} "
               f"| churn={y_te.mean():.1%} | AUC={auc_score:.4f}")
 
+    if len(fold_results) < 2:
+        raise RuntimeError(
+            f"Only {len(fold_results)} tenure band(s) produced a scorable fold. "
+            f"The probe cannot support a conclusion from that, and the engine header "
+            f"would quote it as if it could."
+        )
+
     mean_auc = np.mean([r["auc"] for r in fold_results])
     std_auc  = np.std([r["auc"] for r in fold_results])
-    print(f"\n  Tenure-band extrapolation AUC: {mean_auc:.4f} ± {std_auc:.4f}")
+    print(f"\n  Tenure-band extrapolation AUC: {mean_auc:.4f} ± {std_auc:.4f} "
+          f"over {len(fold_results)} scorable fold(s) of {n_folds} attempted")
     print("  Read this as 'does not extrapolate across tenure bands', NOT as")
     print("  'performs at chance'. Section 8's held-out test split is the")
     print("  generalisation estimate.")
@@ -406,7 +516,12 @@ def train_model(
             'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
             'random_state': RANDOM_STATE,
             'eval_metric': 'logloss',
-            'use_label_encoder': False
+            # `use_label_encoder` removed. It was retired in XGBoost 1.7 and
+            # XGBoost itself says so on every fit:
+            #   WARNING: Parameters: { "use_label_encoder" } are not used.
+            # Printed five times per stack fit. Removing it changes no output —
+            # the library was already ignoring it — and removes the noise that
+            # trains people to skim past warnings.
         }
         clf = xgb.XGBClassifier(**params)
         skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
@@ -417,8 +532,31 @@ def train_model(
             aucs.append(roc_auc_score(y_train.iloc[val_idx], proba))
         return np.mean(aucs)
 
-    study_xgb = optuna.create_study(direction='maximize', study_name='xgboost')
-    study_xgb.optimize(objective_xgb, n_trials=30, show_progress_bar=False)
+    # Seeded sampler.
+    #
+    # All four studies ran with an unseeded TPE sampler, which made this pipeline
+    # irreproducible — and misleadingly so, because RANDOM_STATE is threaded
+    # through every estimator, every split and every fold, so the script looks
+    # deterministic. It was not: each run explored a different hyperparameter
+    # space, selected different parameters and exported a different weight
+    # vector to engine.ts. Two people running `python train_model.py` on the
+    # same data got two different models, and neither could reproduce the other
+    # or the committed one.
+    #
+    # That also matters for the evaluation harness, which refuses a holdout
+    # fixture whose recorded model version does not match the engine's: without
+    # a seed there is no version of this model to match, only the last one
+    # someone happened to produce.
+    sampler = lambda: optuna.samplers.TPESampler(seed=RANDOM_STATE)  # noqa: E731
+
+    study_xgb = optuna.create_study(
+        direction='maximize', study_name='xgboost', sampler=sampler()
+    )
+    log(f"  XGBoost: {TRIALS_BASE} trials x 5-fold CV = {TRIALS_BASE * 5} fits")
+    study_xgb.optimize(
+        objective_xgb, n_trials=TRIALS_BASE, show_progress_bar=False,
+        callbacks=[trial_reporter("xgb", TRIALS_BASE)],
+    )
     best_xgb_params = study_xgb.best_params
     print(f"    Best XGBoost AUC: {study_xgb.best_value:.4f}")
     print(f"    Best params: {best_xgb_params}")
@@ -444,8 +582,14 @@ def train_model(
             aucs.append(roc_auc_score(y_train.iloc[val_idx], proba))
         return np.mean(aucs)
 
-    study_lgb = optuna.create_study(direction='maximize', study_name='lightgbm')
-    study_lgb.optimize(objective_lgb, n_trials=30, show_progress_bar=False)
+    study_lgb = optuna.create_study(
+        direction='maximize', study_name='lightgbm', sampler=sampler()
+    )
+    log(f"  LightGBM: {TRIALS_BASE} trials x 5-fold CV = {TRIALS_BASE * 5} fits")
+    study_lgb.optimize(
+        objective_lgb, n_trials=TRIALS_BASE, show_progress_bar=False,
+        callbacks=[trial_reporter("lgb", TRIALS_BASE)],
+    )
     best_lgb_params = study_lgb.best_params
     print(f"    Best LightGBM AUC: {study_lgb.best_value:.4f}")
     print(f"    Best params: {best_lgb_params}")
@@ -471,8 +615,14 @@ def train_model(
             aucs.append(roc_auc_score(y_train.iloc[val_idx], proba))
         return np.mean(aucs)
 
-    study_rf = optuna.create_study(direction='maximize', study_name='random_forest')
-    study_rf.optimize(objective_rf, n_trials=30, show_progress_bar=False)
+    study_rf = optuna.create_study(
+        direction='maximize', study_name='random_forest', sampler=sampler()
+    )
+    log(f"  Random Forest: {TRIALS_BASE} trials x 5-fold CV = {TRIALS_BASE * 5} fits")
+    study_rf.optimize(
+        objective_rf, n_trials=TRIALS_BASE, show_progress_bar=False,
+        callbacks=[trial_reporter("rf", TRIALS_BASE)],
+    )
     best_rf_params = study_rf.best_params
     print(f"    Best Random Forest AUC: {study_rf.best_value:.4f}")
     print(f"    Best params: {best_rf_params}")
@@ -491,8 +641,14 @@ def train_model(
             aucs.append(roc_auc_score(y_train.iloc[val_idx], proba))
         return np.mean(aucs)
 
-    study_lr = optuna.create_study(direction='maximize', study_name='logistic_regression')
-    study_lr.optimize(objective_lr, n_trials=20, show_progress_bar=False)
+    study_lr = optuna.create_study(
+        direction='maximize', study_name='logistic_regression', sampler=sampler()
+    )
+    log(f"  Logistic regression: {TRIALS_META} trials x 5-fold CV = {TRIALS_META * 5} fits")
+    study_lr.optimize(
+        objective_lr, n_trials=TRIALS_META, show_progress_bar=False,
+        callbacks=[trial_reporter("lr", TRIALS_META)],
+    )
     best_C = study_lr.best_params['C']
     print(f"    Best LR AUC: {study_lr.best_value:.4f}")
     print(f"    Best C: {best_C:.4f}")
@@ -500,8 +656,8 @@ def train_model(
     # ── Build Stacked Ensemble ────────────────────────────────────────────────
     print("\n  Building stacked ensemble with optimized hyperparameters...")
     base_estimators = [
-        ('xgb', xgb.XGBClassifier(**best_xgb_params, random_state=RANDOM_STATE, 
-                                  eval_metric='logloss', use_label_encoder=False)),
+        ('xgb', xgb.XGBClassifier(**best_xgb_params, random_state=RANDOM_STATE,
+                                  eval_metric='logloss')),
         ('lgb', lgb.LGBMClassifier(**best_lgb_params, random_state=RANDOM_STATE, verbose=-1)),
         ('rf', RandomForestClassifier(**best_rf_params, random_state=RANDOM_STATE, n_jobs=-1))
     ]
@@ -516,9 +672,10 @@ def train_model(
         n_jobs=-1
     )
     
-    print("  Training final stacked ensemble on full training set...")
+    log("  Fitting the final stacked ensemble (3 base models x 5 CV folds + meta)...")
     final_clf.fit(X_tr_s, y_train)
-    
+    log("  Stacked ensemble fitted")
+
     # Extract meta-learner for export
     meta_clf = final_clf.final_estimator_
     
@@ -526,13 +683,43 @@ def train_model(
     print(f"    Base models: XGBoost, LightGBM, Random Forest")
     print(f"    Meta-learner: Logistic Regression (C={best_C:.4f})")
     
-    # Train a standalone logistic regression on features for TypeScript export
-    # (The stacked ensemble is too complex to implement in TS, so we export a simpler model)
+    # ── The model that actually ships ─────────────────────────────────────────
+    #
+    # A standalone logistic regression on the engineered features. The stacked
+    # ensemble above cannot be expressed as the dot product the TypeScript
+    # engine evaluates, so this is what `export_engine_ts` writes to
+    # src/engine.ts and what answers every request.
+    #
+    # NOTE: fitted WITHOUT class_weight="balanced", unlike the stack's
+    # meta-learner above, and that is the fix for a measured defect rather than
+    # an oversight.
+    #
+    # With balanced weighting, each class is weighted n/(k·n_c), which is
+    # equivalent to fitting on a 50/50 dataset — so the model estimates
+    # P(churn | x) under a 50/50 prior while the data's prior is 26.55%. It
+    # ranks correctly and its probabilities are inflated. `scripts/evaluate.mjs`
+    # measured that at an expected calibration error of 0.1506, with every one
+    # of ten deciles over-predicting, and demonstrated the cause by showing that
+    # a single prior-shift constant of ln(π/(1−π)) removed 90.2% of the error.
+    #
+    # That is a real problem here and not a cosmetic one, because this service
+    # does not only threshold the score: it returns `confidence` to the caller,
+    # persists it on every row, and `insights.ts` flags a prediction as
+    # high-confidence at 0.75. A customer described as 75% likely to leave was
+    # sitting in a band that churns at closer to 55%.
+    #
+    # Unweighted maximum-likelihood logistic regression is calibrated on the
+    # training distribution by construction — the fitted probabilities average
+    # to the base rate — so dropping the weighting addresses the cause instead
+    # of post-processing the symptom. Class imbalance is then handled where it
+    # belongs: in the decision threshold, chosen explicitly below. Estimating a
+    # probability and choosing an operating point are two different jobs, and
+    # balanced weighting conflates them.
     print(f"\n  Training standalone Logistic Regression for TypeScript export...")
-    export_clf = LogisticRegression(C=best_C, class_weight='balanced', max_iter=1000,
+    export_clf = LogisticRegression(C=best_C, max_iter=1000,
                                      random_state=RANDOM_STATE, solver='lbfgs')
     export_clf.fit(X_tr_s, y_train)
-    print(f"  ✓ Export model trained (for engine.ts)")
+    print(f"  ✓ Export model trained, unweighted (for engine.ts)")
 
     return final_clf, scaler, best_C, meta_clf, export_clf
 
@@ -588,10 +775,10 @@ def evaluate(y_true: pd.Series, proba: np.ndarray, threshold: float, split: str)
 
 
 def full_evaluation(
-    clf, scaler, X_train, y_train, X_test, y_test, threshold
+    clf, scaler, X_train, y_train, X_test, y_test, threshold, name: str = ""
 ) -> tuple[dict, dict]:
     print("\n" + "=" * 70)
-    print("SECTION 8 — FULL EVALUATION")
+    print(f"SECTION 8 — FULL EVALUATION{f': {name}' if name else ''}")
     print("=" * 70)
     train_proba = clf.predict_proba(scaler.transform(X_train))[:, 1]
     test_proba  = clf.predict_proba(scaler.transform(X_test))[:, 1]
@@ -621,6 +808,7 @@ def export_engine_ts(
     wf_result: dict,
     best_C: float,
     monthly_max: float,
+    stack_test_metrics: dict,
 ) -> None:
     """Write src/engine.ts.
 
@@ -672,36 +860,83 @@ def export_engine_ts(
  * — the weights below. Its own comment says so: "The stacked ensemble is too
  * complex to implement in TS, so we export a simpler model."
  *
- * So the served model is not the stack, and it is not the stack's meta-learner
- * either. It is a third model, and two things follow that matter more than the
- * naming:
+ * ── WHY THE SIMPLE MODEL IS THE ONE THAT SHIPS ──────────────────────────────
  *
- *   1. Its accuracy was never measured. `full_evaluation` scores the *stack*,
- *      and those are the numbers in the next section and the only ones this
- *      repository ever published. The model that actually answers requests had
- *      no measured performance at all.
- *   2. Its threshold was tuned for a different model. {threshold:.4f} was chosen
- *      by maximising F1 over the *stack's* validation probabilities, then
- *      applied to this model's output. Two classifiers that rank similarly can
- *      still put their probability mass in different places, so an operating
- *      point transferred between them is an assumption, not a measurement.
+ * Not because the ensemble was too awkward to serve — because it does not beat
+ * this model. Both scored on the same held-out rows, through the same metric
+ * code, each at its own F1-optimal threshold:
  *
- * `scripts/evaluate.mjs` closes both gaps: it scores this file, at this
- * threshold, against a committed holdout set.
+ *                          ensemble    this model
+ *   Threshold-independent (these decide it):
+ *     ROC AUC              {stack_test_metrics['auc']:.4f}      {test_metrics['auc']:.4f}
+ *     PR-AUC               {stack_test_metrics['avg_prec']:.4f}      {test_metrics['avg_prec']:.4f}
+ *     Brier                {stack_test_metrics['brier']:.4f}      {test_metrics['brier']:.4f}
+ *   At each model's own operating point:
+ *     F1                   {stack_test_metrics['f1']:.4f}      {test_metrics['f1']:.4f}
+ *     Precision            {stack_test_metrics['precision']:.4f}      {test_metrics['precision']:.4f}
+ *     Recall               {stack_test_metrics['recall']:.4f}      {test_metrics['recall']:.4f}
+ *     Accuracy             {stack_test_metrics['accuracy']:.4f}      {test_metrics['accuracy']:.4f}
  *
- * ── MEASURED PERFORMANCE (of the trained stack) ─────────────────────────────
+ * The split matters. Precision, recall, accuracy and F1 move when a threshold
+ * moves, and these two models sit at different operating points by
+ * construction, so they describe a choice as much as a capability. ROC AUC and
+ * PR-AUC cannot be changed by thresholding, and the Brier score is a proper
+ * scoring rule over the probabilities themselves — those are the comparison,
+ * and this model is ahead on all three.
+ *
+ * So a stacked ensemble of XGBoost, LightGBM and a random forest, tuned over
+ * 110 Optuna trials, does not out-rank a 55-weight dot product on this dataset.
+ * The ensemble is therefore kept as a benchmark rather than a candidate: it is
+ * what makes "we ship a logistic regression" a measured decision instead of a
+ * preference. Where it leads on precision and accuracy, that is its higher
+ * threshold — it predicts churn less often, so it is right more often when it
+ * does and misses more churners.
+ *
+ * Shipping this model also buys two things the ensemble cannot. The attribution
+ * is exact — each feature's contribution is precisely wᵢ·(xᵢ−μᵢ)/σᵢ, not an
+ * approximation of it — and inference is a dot product, so there is no model
+ * server, no runtime ML dependency and no per-request cost.
+ *
+ * ── TWO THINGS THAT USED TO BE WRONG ────────────────────────────────────────
+ *
+ *   1. This model's accuracy was never measured. `full_evaluation` scored only
+ *      the stack, and those were the only numbers published — so the model
+ *      answering requests had no measured performance at all, and the figures
+ *      quoted for it belonged to something else. Both models are now scored
+ *      above, and `scripts/evaluate.mjs` independently scores *this file*
+ *      through its compiled public API against a committed holdout.
+ *   2. Its threshold belonged to another model. The shipped value was
+ *      F1-maximised on the *stack's* validation probabilities and then applied
+ *      here. It is now chosen on this model's own validation predictions —
+ *      {threshold:.4f} — from a split carved out of the training data, so the
+ *      holdout stays out-of-sample.
+ *
+ * This model is also fitted WITHOUT `class_weight="balanced"`, unlike the
+ * stack's meta-learner. Balanced weighting is equivalent to fitting on a 50/50
+ * dataset, so it returns probabilities calibrated to a prior the data does not
+ * have: expected calibration error measured 0.1506 with all ten deciles
+ * over-predicting, and a single prior-shift constant accounted for 90.2% of it.
+ * Unweighted maximum likelihood is calibrated on the training distribution by
+ * construction, and the class imbalance is handled in the threshold instead,
+ * which is where a decision belongs. Estimating a probability and choosing an
+ * operating point are separate jobs. ECE after the change: 0.0163.
+ *
+ * ── MEASURED PERFORMANCE OF THIS MODEL ──────────────────────────────────────
+ *
+ * These are this file's own numbers — the model that answers requests — not the
+ * ensemble's. Earlier revisions printed the ensemble's here and labelled them as
+ * if they belonged to the served model.
  *
  *   IN-SAMPLE     (train): AUC={train_metrics['auc']:.4f} | F1={train_metrics['f1']:.4f} | Acc={train_metrics['accuracy']:.4f}
  *   OUT-OF-SAMPLE (test) : AUC={test_metrics['auc']:.4f} | F1={test_metrics['f1']:.4f} | Acc={test_metrics['accuracy']:.4f}
  *   Brier (test)         : {test_metrics['brier']:.4f}   (0=perfect, 0.25=uninformative)
  *   PR-AUC (test)        : {test_metrics['avg_prec']:.4f}
+ *   Precision / recall   : {test_metrics['precision']:.4f} / {test_metrics['recall']:.4f}  @ threshold {threshold:.4f}
  *   Train→test AUC gap   : {auc_gap:+.4f}
- *   Meta-learner         : L2 logistic regression, C={best_C:.4f}, threshold F1-optimised at {threshold:.4f}
+ *   Regularisation       : L2, C={best_C:.4f} (selected by Optuna on the training split)
  *
- * Every figure above describes the stack, not this file. They are kept because
- * they are real measurements of a real model and they bound what the feature
- * set supports — but they are not this model's score, and they were presented
- * as if they were. For the served model's own numbers, run `npm run evaluate`.
+ * `scripts/evaluate.mjs` reproduces these independently against a committed
+ * holdout, through the compiled artefact, and fails the build if they regress.
  *
  * ── THE TENURE-EXTRAPOLATION PROBE, AND WHY IT READS ≈0.5 ───────────────────
  *
@@ -791,7 +1026,20 @@ const MEANS: number[]         = {means_json};
 const STDS: number[]          = {stds_json};
 
 // ── Survival table (median months-to-churn by contract × internet) ─────────
-const SURVIVAL_TABLE: Record<string, {{median: number; p25: number; p75: number}}> = {survival_json};
+//
+// `n` is in the type because `fit_survival_model` writes it: it is the number of
+// churned customers the segment's median was computed from, which is what tells
+// you whether to trust it — "Two year|No" rests on 5 customers.
+//
+// It was omitted from the declaration while being present in the data, so every
+// entry raised TS2353 and `python train_model.py` emitted a file that did not
+// compile. That went unnoticed because the committed engine.ts had been edited
+// by hand rather than regenerated, which is precisely the failure mode that
+// makes "this file is generated" worth enforcing rather than asserting.
+const SURVIVAL_TABLE: Record<
+  string,
+  {{ median: number; p25: number; p75: number; n: number }}
+> = {survival_json};
 
 // ── Feature engineering (mirrors train_model.py Section 3) ────────────────
 function engineerFeatures(fields: Record<string, number | string>): Record<string, number> {{
@@ -958,6 +1206,40 @@ export function missingFeatures(record: InputRecord): string[] {{
   return FEATURE_NAMES.filter((name) => !(name in features));
 }}
 
+/** The intercept, exposed so the attribution identity can be checked. */
+export function modelIntercept(): number {{
+  return INTERCEPT;
+}}
+
+/**
+ * Every feature's contribution, unlimited and unsorted.
+ *
+ * `explain()` returns the top three, which is right for an API response and
+ * useless for verifying the arithmetic: three of fifty-five cannot be summed
+ * back to anything. This returns all of them so a test can assert the identity
+ * that makes "exact attribution" a true claim rather than a slogan —
+ *
+ *     Σ wᵢ·(xᵢ − μᵢ)/σᵢ  +  INTERCEPT  =  z  =  logit(p)
+ *
+ * An explainer with an inverted sign, a dropped standardisation, or a constant
+ * offset satisfies every shape-based assertion and fails this one.
+ */
+export function allContributions(record: InputRecord): FeatureContribution[] {{
+  const features = engineerFeatures(record.fields);
+  const contributions: FeatureContribution[] = [];
+  for (let i = 0; i < FEATURE_NAMES.length; i++) {{
+    const val = features[FEATURE_NAMES[i]] ?? 0;
+    const std = STDS[i] > 0 ? STDS[i] : 1;
+    const shap = (WEIGHTS[i] * (val - MEANS[i])) / std;
+    contributions.push({{
+      feature: FEATURE_NAMES[i],
+      impact: shap >= 0 ? "positive" : "negative",
+      magnitude: Math.abs(shap),
+    }});
+  }}
+  return contributions;
+}}
+
 // ── Explain (WHY — true SHAP for logistic regression) ─────────────────────
 export function explain(record: InputRecord, _label: string): FeatureContribution[] {{
   const features = engineerFeatures(record.fields);
@@ -1111,10 +1393,20 @@ def main() -> None:
     df_raw   = load_data()
     df_clean = clean_data(df_raw)
 
-    # Survival analysis (WHEN)
-    survival_table = fit_survival_model(df_clean)
-
     # Feature engineering
+    #
+    # NOTE: this runs on the full cleaned frame, and almost every feature is
+    # row-local — logs, ratios, flags, one-hots — so they carry no cross-row
+    # information. One does not: `value_score` divides by
+    # `MonthlyCharges.max()`, a single order statistic that crosses the split.
+    #
+    # Its effect here is measurably zero. The divisor is 118.75 and the highest
+    # MonthlyCharges anywhere in the 30% holdout is 116.80, so the maximising
+    # row is in the training split and max(train) == max(full). It is still the
+    # wrong pattern and it is named in the service README rather than hidden;
+    # fixing it properly means engineering train and test separately, which
+    # changes the split plumbing that scripts/export_holdout.py has to
+    # reproduce exactly — a change worth making deliberately, not in passing.
     X, y, feature_cols = engineer_features(df_clean)
 
     # Tenure-band extrapolation probe. Not temporal robustness — this dataset has
@@ -1134,20 +1426,159 @@ def main() -> None:
     )
     print(f"  Train: {len(X_train):,} | Val: {len(X_val):,} | Test: {len(X_test):,}")
 
-    # Train stacked ensemble (WHO)
+    # ── Survival analysis (WHEN), fitted on the training rows only ───────────
+    #
+    # Moved to after the split, and this is a leakage fix rather than a tidy-up.
+    #
+    # It used to run on the full cleaned frame, so the median months-to-churn
+    # figures exported to engine.ts were computed using holdout customers — and
+    # unlike the `value_score` divisor above, this one feeds a *reported output*:
+    # every `timeToChurn` in every API response came from this table. A caller
+    # was being given an estimate partly derived from the very rows used to
+    # claim the model generalises.
+    #
+    # `X_train.index` carries the original row labels through `train_test_split`,
+    # so the cleaned frame can be subset to exactly the training customers.
+    survival_table = fit_survival_model(df_clean.loc[X_train.index])
     clf, scaler, best_C, meta_clf, export_clf = train_model(X_train, y_train, X_test, y_test)
 
-    # Threshold optimisation
-    val_proba = clf.predict_proba(scaler.transform(X_val))[:, 1]
-    threshold = optimise_threshold(y_val, val_proba)
+    # ── Threshold optimisation, once per model ────────────────────────────────
+    #
+    # Two thresholds, because there are two models and an operating point does
+    # not transfer between them.
+    #
+    # Previously there was one: F1-maximised over the *stack's* validation
+    # probabilities, used both to report the stack's metrics and — exported to
+    # engine.ts — to make every live decision for the standalone logistic
+    # regression. Two classifiers that rank similarly can still distribute their
+    # probability mass differently, so a threshold carried across is an
+    # assumption about the second model made from measurements of the first.
+    # `scripts/evaluate.mjs` quantified the cost on the holdout: the inherited
+    # 0.5400 gave F1 0.6354 where the export model's own best was 0.6366 at
+    # 0.550 — small, but it was never checked, and nothing made it stay small.
+    #
+    # Each model now gets a threshold chosen on its own validation predictions.
+    # `X_val` is carved out of the training split, so neither touches the test
+    # set; the holdout stays genuinely held out and the harness's figures stay
+    # out-of-sample.
+    print("\n  [stack] threshold for the ensemble's own reported metrics")
+    stack_val_proba = clf.predict_proba(scaler.transform(X_val))[:, 1]
+    threshold = optimise_threshold(y_val, stack_val_proba)
 
-    # Full evaluation (in-sample + out-of-sample)
-    train_m, test_m = full_evaluation(clf, scaler, X_train, y_train, X_test, y_test, threshold)
+    print("\n  [export] threshold for the model that actually ships")
+    export_val_proba = export_clf.predict_proba(scaler.transform(X_val))[:, 1]
+    export_threshold = optimise_threshold(y_val, export_val_proba)
+
+    # ── Head to head, on the same test set, through the same function ────────
+    #
+    # This is the comparison that decides which model ships, so it is made
+    # properly: both models, the same held-out rows, the same `evaluate()` call,
+    # each at its own F1-optimal threshold.
+    #
+    # It used to measure only the ensemble. The exported model's numbers came
+    # later and from somewhere else entirely — scripts/evaluate.mjs, against the
+    # committed holdout — so comparing them meant comparing two measurements
+    # taken by different code, which is not a comparison anyone should rely on
+    # to justify a modelling decision.
+    stack_train_m, stack_test_m = full_evaluation(
+        clf, scaler, X_train, y_train, X_test, y_test, threshold,
+        name="stacked ensemble (benchmark, not served)",
+    )
+    export_train_m, export_test_m = full_evaluation(
+        export_clf, scaler, X_train, y_train, X_test, y_test, export_threshold,
+        name="logistic regression (SERVED, exported to engine.ts)",
+    )
+
+    print("\n" + "=" * 70)
+    print("MODEL SELECTION — does the ensemble's complexity pay for itself?")
+    print("=" * 70)
+    print("  Same held-out rows, same metric code, each model at its own threshold.")
+    print("")
+    # Threshold-INDEPENDENT metrics decide this, and the others are reported.
+    #
+    # Counting wins across all seven would be the wrong test, because four of
+    # them depend on where each model's threshold happens to sit. The two models
+    # are at different operating points by construction — each threshold was
+    # F1-maximised on its own validation predictions — so precision, recall,
+    # accuracy and F1 describe a *choice* as much as a capability, and a model
+    # can be made to win precision simply by thresholding higher.
+    #
+    # What cannot be moved by a threshold: ROC AUC and PR-AUC, which measure
+    # ranking over all operating points, and the Brier score, which is a proper
+    # scoring rule over the probabilities themselves. Those are the comparison.
+    ranking = [
+        ("ROC AUC", "auc", "higher"),
+        ("PR-AUC", "avg_prec", "higher"),
+        ("Brier (proper score)", "brier", "lower"),
+    ]
+    operating = [
+        ("F1 @ own threshold", "f1", "higher"),
+        ("Precision", "precision", "higher"),
+        ("Recall", "recall", "higher"),
+        ("Accuracy", "accuracy", "higher"),
+    ]
+
+    def winner_of(key: str, better: str) -> str:
+        a, b = stack_test_m[key], export_test_m[key]
+        if abs(a - b) < 1e-9:
+            return "tie"
+        return "logistic reg" if (b > a) == (better == "higher") else "ensemble"
+
+    print(f"  {'Metric':<22} {'Ensemble':>12} {'Logistic reg':>14}   Better")
+    print("  " + "-" * 64)
+    print("  THRESHOLD-INDEPENDENT — these decide the comparison")
+    export_ranking_wins = 0
+    for label, key, better in ranking:
+        w = winner_of(key, better)
+        if w != "ensemble":
+            export_ranking_wins += 1
+        print(f"  {label:<22} {stack_test_m[key]:>12.4f} "
+              f"{export_test_m[key]:>14.4f}   {w}")
+    print("")
+    print("  OPERATING POINT — reported, but each model is at its own threshold")
+    for label, key, better in operating:
+        print(f"  {label:<22} {stack_test_m[key]:>12.4f} "
+              f"{export_test_m[key]:>14.4f}   {winner_of(key, better)}")
+    print("  " + "-" * 64)
+    print(f"  Train->test AUC gap    {stack_train_m['auc'] - stack_test_m['auc']:>12.4f} "
+          f"{export_train_m['auc'] - export_test_m['auc']:>14.4f}   "
+          f"{'logistic reg' if (export_train_m['auc'] - export_test_m['auc']) < (stack_train_m['auc'] - stack_test_m['auc']) else 'ensemble'}"
+          "  (smaller is better)")
+    print("")
+
+    if export_ranking_wins == len(ranking):
+        print("  VERDICT: the ensemble's complexity does not pay for itself here.")
+        print("  The logistic regression ranks at least as well on every")
+        print("  threshold-independent measure and is markedly better calibrated.")
+        print("  Serving it is therefore a measured decision, not a compromise")
+        print("  forced by the TypeScript serving path — and it additionally gives")
+        print("  exact per-feature attribution and costs nothing per request.")
+        print("  The ensemble is kept as the benchmark that establishes this.")
+        print("")
+        print("  Where the ensemble leads on precision and accuracy, that reflects")
+        print("  its higher threshold rather than better discrimination: it predicts")
+        print("  churn less often, so it is right more often when it does and misses")
+        print("  more churners. Recall differs in the opposite direction for the same")
+        print("  reason. Which trade is correct is a business decision, which is why")
+        print("  the threshold is exported and reported rather than assumed.")
+    elif export_ranking_wins > 0:
+        print("  VERDICT: mixed on the threshold-independent metrics. The models are")
+        print("  close enough that the choice rests on the other properties —")
+        print("  exact attribution, zero serving cost — and that trade should be")
+        print("  stated explicitly in the README rather than implied.")
+    else:
+        print("  VERDICT: the ensemble ranks better on every threshold-independent")
+        print("  metric. Serving the logistic regression now has a measurable cost in")
+        print("  accuracy, and the README must say so plainly instead of presenting")
+        print("  the simpler model as a free choice.")
+
+    # What the engine header reports: the SERVED model's own numbers.
+    train_m, test_m = export_train_m, export_test_m
 
     # Export engine.ts (using export_clf for TypeScript compatibility)
     export_engine_ts(
         export_clf=export_clf, scaler=scaler, feature_names=feature_cols,
-        threshold=threshold, survival_table=survival_table,
+        threshold=export_threshold, survival_table=survival_table,
         train_metrics=train_m, test_metrics=test_m,
         wf_result=wf_result, best_C=best_C,
         # The divisor `engineer_features` used for value_score. Computed on the
@@ -1155,19 +1586,30 @@ def main() -> None:
         # leakage note in the service README. Passed through so engine.ts cannot
         # hold a different constant from the one the weights were fitted with.
         monthly_max=float(df_clean["MonthlyCharges"].max()),
+        # The benchmark's numbers, so the header can show the comparison that
+        # justifies shipping this model rather than the ensemble.
+        stack_test_metrics=stack_test_m,
     )
 
     print("\n" + "█" * 70)
     print("  PIPELINE COMPLETE")
     print("")
-    print("  Metrics below are for the STACKED ENSEMBLE, which is measured here:")
-    print(f"    In-sample     AUC: {train_m['auc']:.4f} | F1: {train_m['f1']:.4f}")
-    print(f"    Out-of-sample AUC: {test_m['auc']:.4f} | F1: {test_m['f1']:.4f}")
-    print(f"    Brier (test)     : {test_m['brier']:.4f}")
-    print(f"    Tenure-band extrapolation AUC: {wf_result['mean_auc']:.4f} ± {wf_result['std_auc']:.4f}")
+    print("  SERVED MODEL — logistic regression, exported to src/engine.ts:")
+    print(f"    Out-of-sample AUC: {export_test_m['auc']:.4f} | PR-AUC: {export_test_m['avg_prec']:.4f}")
+    print(f"    F1: {export_test_m['f1']:.4f} | precision: {export_test_m['precision']:.4f} "
+          f"| recall: {export_test_m['recall']:.4f}  @ threshold {export_threshold:.4f}")
+    print(f"    Brier: {export_test_m['brier']:.4f}")
     print("")
-    print("  The model EXPORTED to engine.ts is a standalone logistic regression")
-    print("  and is NOT scored above. Measure it with:")
+    print("  BENCHMARK — stacked ensemble, trained to test whether the extra")
+    print("  complexity is worth serving. It is not kept or deployed:")
+    print(f"    Out-of-sample AUC: {stack_test_m['auc']:.4f} | PR-AUC: {stack_test_m['avg_prec']:.4f}")
+    print(f"    F1: {stack_test_m['f1']:.4f} | Brier: {stack_test_m['brier']:.4f}")
+    print("")
+    print(f"  Tenure-band extrapolation: AUC {wf_result['mean_auc']:.4f} ± {wf_result['std_auc']:.4f} "
+          f"over {len(wf_result['folds'])} folds")
+    print("    A robustness probe, not a backtest. See walk_forward_validation().")
+    print("")
+    print("  Verify the exported artefact independently:")
     print("    npm run build && npm run evaluate   (in ai-decision-system/)")
     print("")
     print(f"  Engine: {ENGINE_TS_PATH}")

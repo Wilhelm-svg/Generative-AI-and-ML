@@ -37,7 +37,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { PgPredictionStore } from "./pgStore";
 import { recentRequests } from "./requestLog";
-import { CHURN, NO_CHURN } from "./engine";
+import { CHURN, MODEL_VERSION, NO_CHURN } from "./engine";
 import { getDbAsync } from "../../shared/db.js";
 import type { OwnerScope } from "./store";
 import type { StoredPrediction } from "./types";
@@ -73,7 +73,10 @@ function makePrediction(overrides: Partial<StoredPrediction> = {}): StoredPredic
       { feature: "log_tenure", impact: "negative", magnitude: 0.2011 },
     ],
     recommendation: "Offer a discounted annual contract.",
-    modelVersion: "churn-logreg-55f-thr0.5400",
+    // From the engine, not a literal: the version string encodes the threshold,
+    // so a retrain changes it and a hardcoded copy here would have to be
+    // hand-edited to keep passing.
+    modelVersion: MODEL_VERSION,
     ...overrides,
   };
 }
@@ -142,7 +145,7 @@ describeIntegration("PgPredictionStore against the shipped schema", () => {
       await store.add(prediction);
 
       const found = await store.getById(prediction.id, ALL);
-      expect(found?.modelVersion).toBe("churn-logreg-55f-thr0.5400");
+      expect(found?.modelVersion).toBe(MODEL_VERSION);
     });
 
     it("keeps confidence exact within the column's NUMERIC(5,4) precision", async () => {
@@ -315,7 +318,7 @@ describeIntegration("recentRequests against the shipped request_logs schema", ()
          (request_id, project, endpoint, user_id, latency_ms,
           tokens_in, tokens_out, cost_usd, model, status)
        VALUES ($1, 'ai-decision-system', '/predict', $2, 7, 0, 0, 0, $3, 'success')`,
-      [REQUEST_ID, LEDGER_OWNER, "churn-logreg-55f-thr0.5400"],
+      [REQUEST_ID, LEDGER_OWNER, MODEL_VERSION],
     );
 
     const rows = await recentRequests(200, { kind: "own", userId: LEDGER_OWNER });
@@ -325,7 +328,7 @@ describeIntegration("recentRequests against the shipped request_logs schema", ()
     expect(mine?.endpoint).toBe("/predict");
     expect(mine?.userId).toBe(LEDGER_OWNER);
     expect(mine?.latencyMs).toBe(7);
-    expect(mine?.modelId).toBe("churn-logreg-55f-thr0.5400");
+    expect(mine?.modelId).toBe(MODEL_VERSION);
     expect(mine?.success).toBe(true);
     // A real zero, written because this model is registered in the shared price
     // table at zero cost. Distinct from the NULL case below.
