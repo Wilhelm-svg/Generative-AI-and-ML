@@ -1303,11 +1303,20 @@ export function recommend(
   const contract = fields ? String(fields["Contract"] ?? "") : "";
   const internet = fields ? String(fields["InternetService"] ?? "") : "";
 
+  // Deduplicated, because several features map to the same advice. `log_tenure`
+  // and `loyalty_score` are both tenure-derived, so a customer whose top three
+  // drivers include both used to be told to "assign a dedicated success manager"
+  // twice in one string. The advice is keyed by what it says, not by which
+  // feature produced it, so a repeated recommendation collapses to one.
   if (label === "Churn") {{
-    const advice = top.map(f => churnAdvice(f, tenure, monthly, contract, internet)).filter(Boolean).join(" ");
+    const advice = [
+      ...new Set(top.map(f => churnAdvice(f, tenure, monthly, contract, internet)).filter(Boolean)),
+    ].join(" ");
     return advice || "Consider a personalised retention offer for this customer.";
   }}
-  const advice = top.map(f => retentionAdvice(f, tenure, contract)).filter(Boolean).join(" ");
+  const advice = [
+    ...new Set(top.map(f => retentionAdvice(f, tenure, contract)).filter(Boolean)),
+  ].join(" ");
   return advice || "Customer appears stable — continue standard engagement.";
 }}
 

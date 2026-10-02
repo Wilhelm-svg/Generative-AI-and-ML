@@ -18,8 +18,13 @@ A single logistic regression over 55 standardised features:
 
 ```
 z = INTERCEPT + Σ wᵢ·(xᵢ − μᵢ)/σᵢ        p = 1/(1 + e⁻ᶻ)
-label = p ≥ 0.5400 ? "Churn" : "No Churn"
+label = p ≥ 0.3300 ? "Churn" : "No Churn"
 ```
+
+The threshold is **0.3300**, F1-maximised on this model's own validation
+predictions. It read `0.5400` here until this pass, which was the *ensemble's*
+threshold — the same transfer-between-models mistake described below, left
+behind in the one place a reader would check first.
 
 Inference is hand-written TypeScript in `src/engine.ts` — no runtime ML
 dependency, no model server, no network call, no per-request cost. A prediction
@@ -152,10 +157,88 @@ cover variability from a different train/test split or search seed; that needs
 repeated nested cross-validation, and it is in the limitations rather than
 implied here.
 
+> **Why AUC appears as both 0.8495 and 0.8493, and which one to quote.** The
+> model-selection table above reports **0.8495**; this table reports **0.8493**.
+> Both are correct and they are not the same measurement:
+>
+> - **0.8495** is scikit-learn scoring the fitted Python model on its test split.
+>   That is the right number for the ensemble comparison, because both models
+>   have to be scored by the same code for the comparison to mean anything.
+> - **0.8493** is `npm run evaluate` scoring the **exported TypeScript engine**
+>   on the committed holdout. That is the number to quote as the service's
+>   performance, because `engine.ts` is what answers a request.
+>
+> The 0.0002 difference is the cost of serialising 55 weights, means and standard
+> deviations into source at finite precision. It is reported rather than rounded
+> away, because the gap existing at all is the evidence that the export is
+> faithful — a mismatch of any size larger than this would mean the artefact and
+> the fitted model had diverged. Everywhere this repository states "the served
+> model scores X", X is the harness figure.
+
 At the shipped threshold: 415 churners caught, 146 missed, 330 loyal customers
 contacted unnecessarily. Which of those costs more is a business decision, which
 is why the threshold is exported from the engine and reported on `/status`
 instead of being assumed to be 0.5.
+
+### What a real response looks like
+
+Customer `5178-LMXOP`, the highest-probability row in the committed holdout,
+scored by `churn-logreg-55f-thr0.3300`:
+
+```json
+{
+  "label": "Churn",
+  "confidence": 0.9213,
+  "explanation": [
+    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.6788 },
+    { "feature": "log_tenure",       "impact": "positive", "magnitude": 0.443 },
+    { "feature": "loyalty_score",    "impact": "positive", "magnitude": 0.207 }
+  ],
+  "recommendation": "High monthly charges are a churn driver — offer a price-lock or bundle discount. New customer at high risk — assign a dedicated success manager and prioritise onboarding."
+}
+```
+
+Producing that example found a defect, which is worth recording because of how
+it was found rather than what it was. `log_tenure` and `loyalty_score` are both
+tenure-derived and map to the same piece of advice, so the recommendation
+repeated "assign a dedicated success manager and prioritise onboarding" twice in
+one string. Every existing assertion — non-empty, mentions the right themes,
+correct for the verdict — passes on a duplicated sentence. Nothing short of
+reading one real output would have caught it.
+
+The advice is now deduplicated by **what it says** rather than by which feature
+produced it, with a regression test per verdict asserting no sentence repeats and
+one asserting the deduplication cannot empty the string.
+
+### The threshold change broke the cost ledger, silently
+
+Worth recording because it is the kind of coupling that only shows up once
+something routine happens.
+
+`shared/observability.ts` prices every model so that spend can be attributed per
+request. The decision system was listed there at zero — deliberately, with a
+comment explaining that an *absent* model also costs 0 but means "we do not know
+what this cost", whereas a model with no provider behind it is known to cost
+nothing, and those two zeros are numerically identical and semantically
+opposite.
+
+The entry was keyed on the exact string `churn-logreg-55f-thr0.5400`. But
+`MODEL_VERSION` encodes the decision threshold, and retuning a threshold is
+routine. When it moved to 0.3300 the served model fell out of the pricing table,
+so every prediction logged `No price for model 'churn-logreg-55f-thr0.3300'` and
+recorded the *unknown* zero instead of the *free* zero — defeating the exact
+distinction the comment existed to protect.
+
+The copilot and the planning agent each had a pricing test. This service did
+not, which is the only reason it was silent.
+
+Fixed at the cause rather than by editing the string: local in-process models are
+priced by family prefix, because a local model's cost does not depend on its
+threshold, so the price should not be looked up by a string containing one.
+`src/pricing.test.ts` reads `MODEL_VERSION` from the engine and asserts it is
+priced, asserts a *further* retune stays priced, and asserts a genuinely unknown
+model is still reported as unpriced — so the prefix rule cannot quietly widen
+until the warning becomes unreachable.
 
 ### One global threshold hides a large effect
 
@@ -533,12 +616,20 @@ curl -X POST localhost:4000/predict \
   ],
   "recommendation": "New customer at high risk — assign a dedicated success manager and prioritise onboarding.",
   "timeToChurn": { "medianMonths": 4, "rangeMonths": [1, 11], "confidence": "high" },
-  "modelVersion": "churn-logreg-55f-thr0.5400"
+  "modelVersion": "churn-logreg-55f-thr0.3300"
 }
 ```
 
 The `confidence` and `magnitude` values above are illustrative of the shape, not
-of a specific run — run the request to get real ones.
+of a specific run — run the request to get real ones. For a response captured
+from the committed holdout with every number real, see
+[What a real response looks like](#what-a-real-response-looks-like).
+
+`modelVersion` is **not** illustrative, and it read `churn-logreg-55f-thr0.5400`
+here until this pass. That string is a fact a reader can check against
+`GET /status`, so a stale one is a mismatch rather than a simplification — the
+same class of error as the `p ≥ 0.5400` left in the scoring formula at the top of
+this file.
 
 ### Field reference
 

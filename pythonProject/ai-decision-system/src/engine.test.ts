@@ -551,3 +551,48 @@ describe("the explanation is arithmetically correct, not merely well-formed", ()
     );
   });
 });
+
+describe("the recommendation does not repeat itself", () => {
+  /**
+   * Found by generating a real example for the README rather than by a test,
+   * which is its own small lesson: the highest-risk customer in the holdout
+   * (5178-LMXOP, p=0.9213) had `log_tenure` and `loyalty_score` among its top
+   * three drivers. Both are tenure-derived and both map to the same advice, so
+   * the recommendation told the reader to "assign a dedicated success manager
+   * and prioritise onboarding" twice in a single string.
+   *
+   * Nothing caught it because every assertion checked that the recommendation
+   * was non-empty and mentioned the right themes, which a duplicated sentence
+   * satisfies perfectly.
+   */
+  const sentences = (text: string): string[] =>
+    text
+      .split(/(?<=\.)\s+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+
+  it("never emits the same sentence twice for a churn verdict", () => {
+    const record = makeRecord({ tenure: 1, MonthlyCharges: 105, Contract: "Month-to-month" });
+    const explanation = explain(record, CHURN);
+    const parts = sentences(recommend(CHURN, explanation, record.fields));
+
+    expect(parts.length).toBe(new Set(parts).size);
+  });
+
+  it("never emits the same sentence twice for a retention verdict", () => {
+    const record = makeRecord({ tenure: 70, Contract: "Two year", MonthlyCharges: 25 });
+    const explanation = explain(record, NO_CHURN);
+    const parts = sentences(recommend(NO_CHURN, explanation, record.fields));
+
+    expect(parts.length).toBe(new Set(parts).size);
+  });
+
+  it("still says something when two drivers collapse to one piece of advice", () => {
+    // Deduplication must not be able to empty the string — the fallback exists
+    // for the case where no driver maps to advice, not for this one.
+    const record = makeRecord({ tenure: 1, MonthlyCharges: 110 });
+    const text = recommend(CHURN, explain(record, CHURN), record.fields);
+
+    expect(text.trim().length).toBeGreaterThan(0);
+  });
+});

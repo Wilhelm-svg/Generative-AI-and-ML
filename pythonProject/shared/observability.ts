@@ -38,8 +38,32 @@ export const COST_PER_1M_TOKENS: Readonly<Record<string, { input: number; output
   // we do know: nothing. Listing it at zero records the known figure and keeps
   // the model id in the ledger, so `/telemetry` can still answer "which model
   // served this request" instead of reporting NULL.
-  "churn-logreg-55f-thr0.5400": { input: 0, output: 0 },
+  //
+  // Priced by family rather than by exact id — see LOCAL_ZERO_COST_PREFIXES.
 };
+
+/**
+ * In-process models, priced at zero by family prefix.
+ *
+ * This table used to pin the exact string `churn-logreg-55f-thr0.5400`, and
+ * that was a latent bug rather than a stylistic choice. The decision system's
+ * `MODEL_VERSION` encodes its decision threshold, so retuning the threshold
+ * renames the model — and retuning is a routine, expected operation. When the
+ * threshold moved from 0.5400 to 0.3300 the served model fell out of the
+ * pricing table, which meant every prediction logged
+ * `No price for model 'churn-logreg-55f-thr0.3300'` and recorded a cost of 0
+ * for the "we do not know" reason instead of the "it is genuinely free" reason.
+ *
+ * The two zeros are numerically identical and semantically opposite, which is
+ * the exact confusion the comment above exists to prevent. Keying on the family
+ * fixes it at the cause: a local model's cost does not depend on its threshold,
+ * so the price should not be looked up by a string that contains one.
+ */
+export const LOCAL_ZERO_COST_PREFIXES: readonly string[] = ["churn-logreg-"];
+
+function isLocalZeroCostModel(model: string): boolean {
+  return LOCAL_ZERO_COST_PREFIXES.some((prefix) => model.startsWith(prefix));
+}
 
 /**
  * Whether spend for `model` can be attributed at all.
@@ -50,7 +74,10 @@ export const COST_PER_1M_TOKENS: Readonly<Record<string, { input: number; output
  * deliberately instead of discovering it from a suspiciously cheap invoice.
  */
 export function isPricedModel(model: string): boolean {
-  return Object.prototype.hasOwnProperty.call(COST_PER_1M_TOKENS, model);
+  return (
+    Object.prototype.hasOwnProperty.call(COST_PER_1M_TOKENS, model) ||
+    isLocalZeroCostModel(model)
+  );
 }
 
 const unpricedModels = new Set<string>();
@@ -73,7 +100,14 @@ export function computeCost(model?: string, tokensIn = 0, tokensOut = 0): number
   if (!model) return 0;
   // Guarded lookup: a plain `table[model]` also answers for inherited property
   // names such as "constructor", which would yield a NaN cost rather than 0.
-  const pricing = isPricedModel(model) ? COST_PER_1M_TOKENS[model] : undefined;
+  // A local model costs nothing and is known to cost nothing, so it returns
+  // before the warning below. Without this it would be indistinguishable from a
+  // model nobody priced.
+  if (isLocalZeroCostModel(model)) return 0;
+
+  const pricing = Object.prototype.hasOwnProperty.call(COST_PER_1M_TOKENS, model)
+    ? COST_PER_1M_TOKENS[model]
+    : undefined;
   if (!pricing) {
     // Report an unpriced model once: silently costing it at zero would make the
     // spend figures look correct while being wrong.

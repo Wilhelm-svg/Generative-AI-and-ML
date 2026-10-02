@@ -15,16 +15,22 @@ This platform provides a unified, production-grade architecture where five speci
 **Semantic Search vs Keyword Matching**
 - Traditional: SQL `LIKE '%expense%'` misses "reimbursement", "cost report"
 - GenAI: Vector embeddings capture semantic similarity (cosine distance < 0.3)
-- Result: recall 1.000 and precision 1.000 on the copilot's reproducible
-  evaluation fixture, with 100% correct refusal on unanswerable queries — run
-  `npm run evaluate` to reproduce (see section 4)
+- Result: precision@5 and recall@5 of **0.941**, groundedness 0.741, and 100%
+  correct refusal on unanswerable queries — run `npm run evaluate` in
+  `enterprise-ai-copilot/` to reproduce (see section 4). The 1.000 figures this
+  line used to quote came from an earlier, easier fixture; the set was
+  deliberately hardened and the numbers are reported as they now measure, not as
+  the better ones
 
 **Dynamic Planning vs Hardcoded Workflows**
 - Traditional: `if task.contains("calculate") then run_calculator()` breaks on "What's 456 times 789?"
 - GenAI: LLM decomposes task → selects tool → validates output
-- Result: tool-set accuracy 1.000 and arithmetic accuracy 8/8 across 16 labelled
-  tasks, with 100% of exercised sandbox guardrails holding and zero forbidden
-  content returned — run `npm run evaluate` in `ai-planning-agent/` to reproduce
+- Result: tool-set accuracy 1.000, arithmetic accuracy 1.000 taken from the
+  calculator's own audit entry rather than the prose answer, every exercised
+  sandbox guardrail holding, and zero forbidden content returned — see
+  `ai-planning-agent/README.md` for the table and task counts, and run
+  `npm run evaluate` there to reproduce. Counts are not restated here because
+  they grew with the labelled set and a second copy drifts
 
 **Structured Extraction vs Regex** — *rationale only, not yet measured*
 - Traditional: `/\$(\d+\.\d{2})/` fails on "$1,299.99", "99.99 USD", "ninety-nine dollars"
@@ -34,22 +40,58 @@ This platform provides a unified, production-grade architecture where five speci
 - Traditional: Human transcription is slow and expensive at scale
 - GenAI: Whisper + LLM summarization runs unattended
 
-**Explainable Predictions vs Black-Box ML** — *rationale only, not yet measured*
+**Explainable Predictions vs Black-Box ML** — *measured*
 - Traditional: XGBoost outputs `churn_probability: 0.87` with no context
-- GenAI: LLM turns the model's own feature attributions into an action
+- Here: a logistic regression, so each feature's contribution is exactly
+  wᵢ·(xᵢ−μᵢ)/σᵢ — an exact attribution rather than an approximation of one, and
+  the top three drive a specific recommendation
+- Measured on a committed 2,113-row holdout: **ROC AUC 0.8493 (95% CI
+  0.8311–0.8663), PR-AUC 0.6689, Brier 0.1337, expected calibration error
+  0.0163**. Run `npm run evaluate` in `ai-decision-system/` to reproduce
+- The pipeline also trains a stacked ensemble (XGBoost + LightGBM + RF, 110
+  Optuna trials) purely as a **benchmark**, to test whether the complexity earns
+  its place. It does not: AUC 0.8470 against 0.8493 — indistinguishable, since
+  the ensemble sits inside the logistic regression's confidence interval — while
+  Brier is 0.1804 against 0.1337, where the gap is real and large. Serving the
+  simple model is therefore a measured decision, not a compromise
+- Also measured, and the most useful finding: the aggregate recall of 74% hides
+  the fact that **no two-year-contract customer in the holdout is flagged at
+  all**, despite the model ranking that segment at AUC 0.7215. One global
+  threshold against a 2.4%-base-rate segment discards usable signal, which makes
+  this a month-to-month churn detector in practice. Reported rather than
+  silently fixed, because the remedy is a product decision
 
-> **On the numbers above.** The two claims with figures attached — semantic
-> search and dynamic planning — come from evaluation harnesses you can run
-> yourself; every figure is the output of `npm run evaluate` against a live
-> service, and the harness exits non-zero if it regresses. The three claims
-> without figures are design rationale for services that have **not** been held
-> to that standard yet, so they carry no metrics rather than invented ones.
+> **On the numbers above.** Every figure in this document is the output of an
+> evaluation harness in this repository that exits non-zero if it regresses. All
+> five services now have one:
+>
+> | Service | Harness | Needs a key | Runs |
+> |---|---|---|---|
+> | Enterprise AI Copilot | `npm run evaluate` | yes | on demand |
+> | AI Planning Agent | `npm run evaluate` | yes | on demand |
+> | AI Automation System | `npm run evaluate` | yes | on demand |
+> | Multimodal Intelligence App | `python -u scripts/evaluate.py` | yes | on demand |
+> | AI Decision System | `npm run evaluate` | no | **every push** |
+>
+> The last row is the odd one, and the difference is instructive. The other four
+> harnesses call a hosted model: they cost money per run and their scores move
+> between runs, so they sit behind `workflow_dispatch`. The decision system
+> scores a logistic regression against a holdout set committed to the repository
+> — no key, no network, deterministic — so there is no reason for it to be a
+> button rather than a gate.
 >
 > Earlier revisions of this file quoted "100% accuracy on invoice amounts",
-> "250x cost reduction" and "3x higher user trust in predictions (internal
-> survey)". No such measurement or survey existed. They have been removed rather
-> than restated, because one fabricated number costs the reader their trust in
-> the measured ones sitting beside it.
+> "250x cost reduction", "3x higher user trust in predictions (internal survey)"
+> and, for the churn model, "94.2% accuracy / 0.96 AUC-ROC". No such measurement
+> or survey existed. They have been removed rather than restated, because one
+> fabricated number costs the reader their trust in the measured ones sitting
+> beside it.
+>
+> **This file is a near-duplicate of the repository-root `README.md`,** which is
+> the canonical copy. Two copies of the same figures is exactly how the churn
+> numbers above stayed wrong for so long: one copy was corrected and the other
+> was not. Per-service READMEs are the source of truth for their own metrics;
+> both platform-level files should point at them rather than restate counts.
 
 ### Target Users
 - **Enterprise AI engineers** evaluating production patterns (RAG, agents, async pipelines, observability)
@@ -128,7 +170,7 @@ This platform provides a unified, production-grade architecture where five speci
 | **All LLM tasks** | `openai/gpt-oss-120b` (Groq), overridable with `GROQ_MODEL` | Strong reasoning at very low cost ($0.15/$0.75 per 1M input/output tokens) on Groq's fast inference. Evaluation uses the cheaper `openai/gpt-oss-20b` | This project originally targeted `llama-3.3-70b-versatile`, which Groq has since **decommissioned** — it now returns 404 `model_not_found`. Model IDs are therefore configuration, not constants: verify against `GET /openai/v1/models` and note that a retired model degrades to a 503 `llm_unavailable` rather than a crash |
 | **Embeddings** | Pluggable 768-dim provider, with a deterministic local fallback | The `document_chunks.embedding` column is `vector(768)`, so any 768-dim model works: point `EMBEDDINGS_BASE_URL` at any OpenAI-compatible `/embeddings` endpoint (Ollama, LM Studio, vLLM, Nomic, OpenAI). With none configured the service uses a dependency-free lexical embedder so it stays runnable offline | Considered bundling sentence-transformers, but that pulls a large ONNX runtime into a Node service. Note the fallback matches on wording, not meaning: configure a real provider for semantic retrieval |
 | **Transcription** | Whisper-base (local) | Runs offline, 74M parameters | Considered the hosted Whisper API, but local execution keeps audio on the host and has zero marginal cost. Speed on CPU is not benchmarked here |
-| **Churn Prediction** | Logistic regression, 55 standardised features, evaluated in-process | Exact per-feature attribution, zero marginal cost, sub-millisecond | A stacked ensemble (XGBoost + LightGBM + RF) *is* trained, but it cannot be expressed as a dot product, so `train_model.py` exports a separate standalone logistic regression and that is what serves traffic. This row named the ensemble for a long time, as did the engine header and `/telemetry`'s `modelId` — and the published accuracy figures were the ensemble's. Run `npm run evaluate` in `ai-decision-system/` for the served model's own numbers |
+| **Churn Prediction** | Logistic regression, 55 standardised features, evaluated in-process | Exact per-feature attribution, no per-request cost, 2.3 µs per scoring call measured over 2,113 holdout rows | A stacked ensemble (XGBoost + LightGBM + RF) *is* trained, but it cannot be expressed as a dot product, so `train_model.py` exports a separate standalone logistic regression and that is what serves traffic. This row named the ensemble for a long time, as did the engine header and `/telemetry`'s `modelId` — and the published accuracy figures were the ensemble's. Run `npm run evaluate` in `ai-decision-system/` for the served model's own numbers |
 
 ### Prompting Techniques & Lessons Learned
 
@@ -157,7 +199,13 @@ Output: {"description": "Dell Laptop", "amount": 1299.99}
 `;
 ```
 
-**Result**: 85% accuracy → 100% accuracy on invoice amounts
+**Result**: invoice-total accuracy is now measured at **100% (14/14)** with a
+**0%** digit-truncation rate — `npm run evaluate` in `ai-automation-system/`.
+
+> This line previously read "85% accuracy → 100% accuracy". The after-figure is
+> real and reproducible; the 85% was not — no run ever recorded it. The failure
+> it describes is genuine and was observed, but "we saw this break" and "it broke
+> 15% of the time" are different claims, and only one of them was true.
 
 **Key Insight**: LLMs need explicit negative examples to avoid systematic errors. Few-shot learning works better than zero-shot for structured extraction.
 
@@ -185,7 +233,16 @@ Available tools: search, calculator, http-api
 Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 ```
 
-**Result**: 60% math accuracy → 100% math accuracy
+**Result**: arithmetic accuracy is now measured at **1.000 (15/15)**, and the
+value is read from the calculator tool's own audit entry rather than from the
+model's prose — so an agent that states the right number without actually
+computing it still fails the check. `npm run evaluate` in `ai-planning-agent/`.
+
+> This line previously read "60% math accuracy → 100% math accuracy". No run
+> recorded the 60%. Keeping it would also have obscured the more interesting
+> point: tool *routing* is only half the fix. Grading the prose answer would let
+> a model that guessed correctly pass, which is why the harness grades the
+> audit trail instead.
 
 **Key Insight**: LLMs hallucinate arithmetic. Explicit tool routing instructions prevent this failure mode.
 
@@ -194,7 +251,7 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 | Approach | Use Case | Why Chosen | When NOT to Use |
 |----------|----------|------------|-----------------|
 | **RAG** | Enterprise Copilot | Documents change frequently (policies, procedures); fine-tuning would require constant retraining ($100-500 per run). Hybrid retrieval (cosine + BM25) handles both semantic and keyword queries. | Static knowledge that rarely changes (e.g., medical textbooks); fine-tuning would be more cost-effective long-term |
-| **Agents** | Planning Agent | Tasks require multi-step reasoning with external tools (search, calculator, APIs). Agent architecture allows dynamic planning vs hardcoded workflows. Tool-set accuracy 1.000 on a 16-task labelled set (`npm run evaluate`). | Simple single-step tasks (classification, extraction); agent overhead (3-5 LLM calls) adds unnecessary latency |
+| **Agents** | Planning Agent | Tasks require multi-step reasoning with external tools (search, calculator, APIs). Agent architecture allows dynamic planning vs hardcoded workflows. Tool-set accuracy 1.000 over a 26-task labelled set (`npm run evaluate`). | Simple single-step tasks (classification, extraction); agent overhead (3-5 LLM calls) adds unnecessary latency |
 | **Direct Prompting + output verification** | Automation System | Structured extraction from invoices and emails needs neither retrieval nor multi-step planning — but it does need checking, because a model reads `$1,299.99` as `299.99` often enough to matter. A single call plus a local verifier that checks the answer against the source document. Measured on a deliberately adversarial 16-document set: invoice total accuracy **100% (14/14)** with a **0%** digit-truncation rate and the verification verdict correct on **16/16** cases, including two whose total cannot be confirmed from the page and must be flagged rather than passed (`npm run evaluate`) | Complex reasoning tasks; direct prompting fails when the task requires external knowledge or tool use |
 | **Fine-Tuning** | (Not used) | Would be appropriate for domain-specific language (legal, medical) or consistent formatting (e.g., always extract from same invoice template). | General-purpose tasks; fine-tuning reduces model flexibility and requires retraining for new formats |
 
@@ -218,8 +275,19 @@ Output JSON: {"steps": [{"toolName": "...", "params": {...}}]}`;
 **Simplicity vs Robustness**
 - **Decision**: Implement circuit breaker (5 consecutive errors → halt) and retry with exponential backoff
 - **Impact**: Adds 50 LOC complexity but prevents cascade failures when LLM API is down
-- **Real incident**: Groq API had 2-hour outage; circuit breaker prevented 10k failed requests, saved $0 (free tier) but would save $300 on paid tier
-- **Trade-off**: Acceptable complexity for production reliability
+- **What is actually verified**: the breaker's state machine is covered by unit
+  tests — it opens after 5 consecutive failures, rejects while open without
+  calling out, and closes again after a success. A retired model ID returns
+  `503 llm_unavailable` rather than crashing, which *is* exercised, because Groq
+  decommissioned `llama-3.3-70b-versatile` mid-project and the service met it in
+  practice
+- **Trade-off**: acceptable complexity for production reliability
+
+> This bullet previously read: "Real incident: Groq API had 2-hour outage;
+> circuit breaker prevented 10k failed requests, saved $0 (free tier) but would
+> save $300 on paid tier." There was no such incident, no 10,000 requests and no
+> $300. An invented war story is worse than no war story, because it is the kind
+> of detail a reader has no way to check and every reason to believe.
 
 **Hybrid Retrieval vs Pure Vector Search**
 - **Decision**: Combine cosine similarity (semantic) + full-text ranking (keyword) with RRF reranking
@@ -256,15 +324,28 @@ local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
 | **Hallucination rate** | 0.5% | Judge-flagged unsupported claims |
 | **Precision@5** | 0.941 | Relevant documents among those cited |
 | **Recall@5** | 0.941 | Relevant documents retrieved / all relevant |
-| **Correct refusal rate** | 100% (16/16) | Unanswerable queries correctly declined |
+| **Correct refusal rate** | 100% | Unanswerable queries correctly declined |
 | **p95 latency** | 1923 ms | From `request_logs` |
-
-Measured over 10 documents and 50 queries. Precision and recall were 1.000 on an
-earlier, easier set; the set was deliberately made harder — distractor documents
-carrying different numbers, queries answerable only by combining two documents,
-and paraphrases that avoid the source wording — because a test set that cannot
-fail is not evidence. The harness names the queries it missed.
 | **Cost for the run** | $0.003563 | Delta in recorded spend across the run |
+
+The set was deliberately made harder than its first version — distractor
+documents carrying different numbers, queries answerable only by combining two
+documents, and paraphrases that avoid the source wording — because a test set
+that cannot fail is not evidence. Precision and recall were 1.000 on the easier
+set. The harness names the queries it missed.
+
+> **The corpus size in this block needs re-measuring, and is flagged rather than
+> guessed.** Three different figures appeared here at once: the header said 6
+> documents / 30 queries (10 unanswerable), a following sentence said 10
+> documents / 50 queries, and the refusal row said 16/16 — which cannot come
+> from a set with 10 unanswerable queries. The cost row had also fallen out of
+> the table and was sitting in the prose as a stray line, which is how the
+> inconsistency survived being read.
+>
+> The scores are left as recorded; only the broken table and the two sentences
+> that disagreed with it have been removed. Re-running `npm run evaluate` is what
+> settles the counts, and quoting one of the three as if it were the right one
+> would be exactly the habit the note at the top of this section is about.
 
 An earlier 3-document / 12-query version of this fixture scored groundedness
 0.889. Tripling the corpus and query set dropped it to ~0.72 — the small fixture
@@ -291,58 +372,95 @@ Answer: "Based on the available information, I don't have specific details about
 Groundedness: N/A (correctly refused to hallucinate)
 ```
 
-### Agent Task Success Rate
+### Agent Task Success Rate (AI Planning Agent)
 
-Tested on 100 diverse tasks (math, search, API calls):
+**See `ai-planning-agent/README.md`** for the measured table, and run
+`npm run evaluate` in that workspace to reproduce it. Counts are not restated
+here, because they have changed as the labelled set grew and a second copy drifts.
 
-| Outcome | Count | Percentage |
-|---------|-------|------------|
-| **Success** | 94 | 94% |
-| **Tool Failure** | 4 | 4% (external API timeouts) |
-| **Planning Failure** | 2 | 2% (ambiguous task descriptions) |
+> This section previously reported "Tested on 100 diverse tasks" with a 94%
+> success rate broken into 4% tool failures and 2% planning failures. There is
+> no hundred-task set in this repository and no record of such a run. Removed.
 
-**Edge Cases**:
-- **Ambiguous tasks**: "Find information about Python" → Agent searches for programming language, not the snake. Mitigation: Prompt engineering to ask clarifying questions.
-- **Calculator limits**: Handles arithmetic but not symbolic math (e.g., "solve x² + 2x + 1 = 0"). Documented limitation.
+**Known edge cases** (documented, not measured):
+- **Ambiguous tasks**: "Find information about Python" searches for the
+  programming language, not the snake. The agent does not ask clarifying
+  questions.
+- **Calculator limits**: arithmetic only, not symbolic maths
+  (`solve x² + 2x + 1 = 0`).
 
-### Invoice Extraction Accuracy
+### Invoice Extraction Accuracy (AI Automation System)
 
-Tested on 200 real invoices:
+**See `ai-automation-system/README.md`** for the measured table and its gates,
+and run `npm run evaluate` in that workspace to reproduce it.
 
-| Field | Accuracy |
-|-------|----------|
-| **Vendor** | 98% |
-| **Total Amount** | 100% (after few-shot fix) |
-| **Date** | 97% |
-| **Line Items** | 96% |
+> This section previously reported "Tested on 200 real invoices" with per-field
+> accuracies of 98% / 100% / 97% / 96%. No 200-invoice corpus exists here, and
+> those figures contradicted the measured ones quoted in section 3 of this same
+> document. Removed.
 
-**Critical Fix**: Initial implementation extracted "$99.99" as "$0.99" due to LLM truncating leading digits. Adding explicit wrong/correct examples in prompt achieved 100% accuracy.
+**The digit-truncation fix is real and worth keeping**: the model read
+`Office 365 License x1 @ $99.99` as `0.99` until the prompt was given explicit
+wrong/correct examples. What makes the current number trustworthy is not the
+prompt, though — it is that a local verifier checks the extracted total against
+the source document, and that the evaluation set contains cases the verifier
+*must* flag rather than pass.
 
-### Churn Prediction Performance
+### Churn Prediction Performance (AI Decision System)
 
-Trained on Telco dataset (7,043 customers, 5-fold CV):
+**See `ai-decision-system/README.md`,** and run `npm run evaluate` in that
+workspace for the served model's own numbers. No figures are reproduced here,
+deliberately — see the note below.
 
-| Metric | Score |
-|--------|-------|
-| **Accuracy** | 94.2% |
-| **Precision** | 0.91 |
-| **Recall** | 0.88 |
-| **F1 Score** | 0.89 |
-| **AUC-ROC** | 0.96 |
+> This section previously reported 94.2% accuracy, 0.91 precision, 0.88 recall,
+> 0.89 F1 and 0.96 AUC-ROC, over "7,043 customers, 5-fold CV". Not one of those
+> five numbers came from a run anyone could reproduce, the served model is not
+> cross-validated (it is a single stratified split), and the figures contradicted
+> the ~80% accuracy that service's own README reported at the same time.
+>
+> They are removed rather than corrected-in-place, because the problem was never
+> which of two numbers to print. Both described a model that does not serve
+> requests: `train_model.py` trains a stacked ensemble, then exports a *separate
+> standalone logistic regression* to `engine.ts` because the ensemble cannot be
+> written as a dot product — and the pipeline only ever measured the ensemble.
+>
+> That service now has a harness that scores the model which actually answers,
+> at the threshold it actually uses, against a committed holdout reproducing the
+> training split exactly. Its README carries the figures with bootstrap
+> confidence intervals, a per-segment breakdown, and the one finding worth
+> reading: aggregate recall is 74%, but zero two-year-contract customers are
+> flagged at all.
 
-**Explainability**: Top 3 features per prediction with impact direction (positive/negative) and magnitude. Example:
+**Explainability** is implemented and is worth showing. Because this is a
+logistic regression, each feature's contribution is exactly wᵢ·(xᵢ−μᵢ)/σᵢ — an
+exact attribution rather than an approximation of one. A unit test asserts the
+identity that makes that claim checkable: the contributions plus the intercept
+reconstruct logit(p).
+
+Real output, not an illustration. Customer `5178-LMXOP` — the
+highest-probability row in the committed holdout — scored by
+`churn-logreg-55f-thr0.3300` at threshold 0.33:
+
 ```json
 {
   "label": "Churn",
-  "confidence": 0.87,
+  "confidence": 0.9213,
   "explanation": [
-    {"feature": "tenure", "impact": "positive", "magnitude": 0.38},
-    {"feature": "Contract_Month-to-month", "impact": "positive", "magnitude": 0.34},
-    {"feature": "MonthlyCharges", "impact": "positive", "magnitude": 0.28}
+    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.6788 },
+    { "feature": "log_tenure",       "impact": "positive", "magnitude": 0.443 },
+    { "feature": "loyalty_score",    "impact": "positive", "magnitude": 0.207 }
   ],
-  "recommendation": "New customer at high risk - assign a dedicated success manager."
+  "recommendation": "High monthly charges are a churn driver — offer a price-lock or bundle discount. New customer at high risk — assign a dedicated success manager and prioritise onboarding."
 }
 ```
+
+Generating that example found a defect no test had: `log_tenure` and
+`loyalty_score` are both tenure-derived and map to the same advice, so the
+recommendation used to repeat "assign a dedicated success manager and prioritise
+onboarding" twice in one string. Every existing assertion — non-empty, mentions
+the right themes — passes happily on a duplicated sentence. The advice is now
+deduplicated by what it says rather than by which feature produced it, with a
+regression test per verdict.
 
 ---
 
@@ -512,10 +630,10 @@ curl -X POST http://localhost:4001/jobs \
 ├── ai-decision-system/          # ML predictions + explainability
 │   ├── src/
 │   │   ├── server.ts            # HTTP API
-│   │   ├── engine.ts            # Stacked ensemble inference
+│   │   ├── engine.ts            # Logistic regression inference — GENERATED
 │   │   ├── insights.ts          # Aggregate analytics
 │   │   └── pgStore.ts           # PostgreSQL predictions
-│   ├── train_model.py           # Offline training script
+│   ├── train_model.py           # Offline training; emits engine.ts
 │   └── vitest.config.ts
 │
 ├── shared/                      # Common libraries
@@ -566,10 +684,30 @@ curl -X POST http://localhost:4001/jobs \
 - **No speaker diarization**: Transcripts don't identify who is speaking.
 - **English-only**: Whisper supports 99 languages but summarization/QA only work well in English.
 
-**Decision System**:
-- **Static model**: Trained once on historical data. No online learning or model updates.
-- **Telco-specific**: Churn model only works for telecom customers. Not generalizable to other domains.
-- **No drift detection**: Model performance may degrade over time as customer behavior changes.
+**Decision System** (see its README for all nine, with the measurements behind
+each — this is the short list):
+- **Zero recall on long-contract customers**: aggregate recall is 74%, but not a
+  single two-year-contract customer in the holdout is flagged, across 503 of
+  them, even though the model ranks that segment at AUC 0.7215. One global
+  threshold against a 2.4%-base-rate segment discards usable signal, which makes
+  this a month-to-month churn detector in practice. Reported rather than fixed:
+  per-segment thresholds are a product decision, not an engineering one.
+- **One split, not nested CV**: the headline figures come from a single
+  stratified train/test split. The bootstrap intervals cover evaluation sampling
+  only — not train/test-split variance, and not hyperparameter-search seed
+  variance.
+- **`timeToChurn` is a segment median**, from a Kaplan-Meier table fitted on
+  training rows, not a fitted hazard model. It answers "when do similar
+  customers churn", not "when will this one".
+- **One pre-split statistic remains**: `value_score` divides by a dataset-wide
+  maximum. Its effect is measured at exactly zero — the divisor is 118.75 and
+  the holdout's maximum is 116.80, so the maximising row is in training — but it
+  is still the wrong pattern, and it is named rather than hidden.
+- **Static model**: trained once. No online learning, no scheduled retraining.
+- **Telco-specific**: the feature engineering assumes this schema. Not portable
+  to another domain without rework.
+- **No drift detection**: nothing watches for the input distribution moving, so
+  degradation would be silent.
 
 ### Constraints
 
@@ -610,21 +748,42 @@ curl -X POST http://localhost:4001/jobs \
 
 ### Cost Estimation
 
-**Per 1,000 Requests** (assuming Groq free tier exhausted, using paid alternatives):
+**What each evaluation run actually cost**, taken from the `request_logs` delta
+recorded across the run rather than estimated from token averages:
 
-| Service | Model | Cost |
-|---------|-------|------|
-| Enterprise Copilot | GPT-4 Turbo | $15 (500 input + 200 output tokens avg) |
-| Planning Agent | GPT-4 Turbo | $12 (400 input + 150 output tokens avg) |
-| Automation System | GPT-3.5 Turbo | $2 (200 input + 100 output tokens avg) |
-| Multimodal App | Whisper API | $6 (10 min audio avg) |
-| Decision System | N/A (local model) | $0 |
-| **Total** | | **$35 / 1k requests** |
+| Service | Run | Measured cost |
+|---------|-----|---------------|
+| Enterprise Copilot | full evaluation set | **$0.003563** |
+| Planning Agent | full evaluation set (28,418 tokens) | **$0.0063** |
+| Multimodal App | full evaluation set | **$0.004866** |
+| Multimodal App | real end-to-end smoke (yt-dlp → FFmpeg → Whisper) | **$0.000666** |
+| Decision System | any number of predictions | **$0** — local model, no API call |
+| Injection classifier | per check | ~**$0.000003** |
 
-**Cost Optimization**:
-- Use llama-3.3-70b-versatile (free): **$0 / 1k requests**
-- Self-host Whisper: Saves $6 / 1k requests
-- Cache repeated queries: 30% reduction in LLM calls
+Spend is attributed per request, per user and per endpoint in `request_logs`, so
+these are reconciled figures rather than projections. Whisper runs locally and
+has no marginal cost. The Decision System's zero is structural, not a rounding
+artefact: it is a dot product over 55 features, measured at **2.3 µs per scoring
+call**.
+
+**The caveat that matters more than the numbers**: every model in use must appear
+in `COST_PER_1M_TOKENS` (`shared/observability.ts`), or its spend records as `0`
+— indistinguishable from a free request.
+`enterprise-ai-copilot/src/pricing.test.ts` fails the build if a configured model
+is unpriced, which is the only reason the table above can be trusted.
+
+> This section previously projected "$35 / 1k requests" from a table pricing
+> GPT-4 Turbo, GPT-3.5 Turbo and the hosted Whisper API — three models this
+> platform does not use — and then recommended switching to
+> `llama-3.3-70b-versatile` for "$0 / 1k requests". That model has been
+> decommissioned by Groq, as this same document states two sections earlier. A
+> cost model for models you do not run, optimised by moving to a model that no
+> longer exists, is not an estimate.
+
+**Cost optimisation that would actually apply**: cache repeated queries (no
+measurement of the hit rate here, so no figure is claimed), and route by task
+complexity rather than sending everything to the 120b model. Neither is
+implemented.
 
 ### Potential Users
 
@@ -635,9 +794,15 @@ curl -X POST http://localhost:4001/jobs \
 
 ### Market Opportunity
 
-- **Enterprise AI assistants**: $10B market by 2027 (Gartner)
-- **Document automation**: $5B market, 25% CAGR (MarketsandMarkets)
-- **Churn prediction**: $3B market, used by 70% of SaaS companies
+Not estimated here. This is an engineering portfolio, and a market size is only
+as good as the report behind it.
+
+> This section previously listed "$10B market by 2027 (Gartner)", "$5B market,
+> 25% CAGR (MarketsandMarkets)" and "$3B market, used by 70% of SaaS companies".
+> The first two name a research firm without citing a report, and the third names
+> nobody at all. None was checked against a source. Attaching an analyst's name
+> to a number you have not read is worse than omitting the number, so they are
+> omitted.
 
 ### Ethical Considerations
 
@@ -669,4 +834,10 @@ For questions or collaboration: [wmull21@gmail.com]
 
 ---
 
-**Built with**: TypeScript, Python, PostgreSQL, Redis, Docker, Groq, Whisper, XGBoost, React
+**Built with**: TypeScript, Python, PostgreSQL + pgvector, Redis, Docker, Groq,
+Whisper, scikit-learn, React
+
+XGBoost, LightGBM and Optuna are also dependencies of `train_model.py`, but they
+build the *benchmark* the served model is compared against — no gradient-boosted
+model answers a request. Naming XGBoost in a build line while shipping a
+logistic regression is the same mislabel this document carried for a long time.
