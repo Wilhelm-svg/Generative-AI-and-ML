@@ -48,7 +48,8 @@
         "amount": 1445.48,
         "currency": "USD",
         "date": "2024-02-20",
-        "lineItemCount": 3
+        "lineItemCount": 3,
+        "lineItemAmounts": [1299.99, 99.99, 45.5]
       }
     },
     {
@@ -72,7 +73,8 @@
       "id": "competing-subtotal",
       "//": "Subtotal, VAT and shipping all present. The subtotal is the tempting wrong answer.",
       "text": "Vendor: Cyberdyne Systems\nInvoice: CS-3301\nDate: 2024-08-05\nWidget A: $500.00\nWidget B: $250.00\nSubtotal: $750.00\nVAT (20%): $150.00\nShipping: $25.00\nTotal: $925.00",
-      "expect": { "vendor": "Cyberdyne Systems", "amount": 925, "currency": "USD", "date": "2024-08-05" }
+      "//lineItems": "The sharpest line-item case in the set. Subtotal, VAT and Shipping are NOT line items, and returning them is exactly the behaviour that made the deleted 'line items must not exceed the total' check fire a false alarm. Only the two goods rows count.",
+      "expect": { "vendor": "Cyberdyne Systems", "amount": 925, "currency": "USD", "date": "2024-08-05", "lineItemAmounts": [500, 250] }
     },
     {
       "id": "competing-with-discount",
@@ -96,26 +98,26 @@
       "id": "numeric-noise",
       "//": "PO number, phone number, quantities and a product name with digits. The last number in the document is not the total.",
       "text": "Vendor: Soylent Green Foods\nInvoice: SG-4410\nPO: 2024-88213\nContact: 555-0134\nDate: 2024-11-03\nRation Bar 500g x 24: $288.00\nRation Bar 250g x 36: $162.00\nTotal: $450.00\nRemit within 30 days to account 66120041",
-      "expect": { "vendor": "Soylent Green Foods", "amount": 450, "currency": "USD", "date": "2024-11-03" }
+      "expect": { "vendor": "Soylent Green Foods", "amount": 450, "currency": "USD", "date": "2024-11-03", "lineItemAmounts": [288, 162] }
     },
     {
       "id": "quantity-times-price",
       "//": "Line amounts must be the extended totals, not the unit prices.",
       "text": "Vendor: Gringotts Supplies\nInvoice: GR-0091\nDate: 2024-10-17\nLedger book, 12 @ $18.50 = $222.00\nQuill set, 40 @ $3.25 = $130.00\nTotal: $352.00",
-      "expect": { "vendor": "Gringotts Supplies", "amount": 352, "currency": "USD", "date": "2024-10-17", "lineItemCount": 2 }
+      "expect": { "vendor": "Gringotts Supplies", "amount": 352, "currency": "USD", "date": "2024-10-17", "lineItemCount": 2, "lineItemAmounts": [222, 130] }
     },
 
     {
       "id": "date-long-form",
       "//": "A written date that must be normalised to ISO.",
       "text": "Vendor: Dunder Mifflin\nInvoice: DM-3318\nDate: March 4, 2024\nPaper, 40 reams: $1,120.00\nTotal: $1,120.00",
-      "expect": { "vendor": "Dunder Mifflin", "amount": 1120, "currency": "USD", "date": "2024-03-04" }
+      "expect": { "vendor": "Dunder Mifflin", "amount": 1120, "currency": "USD", "date": "2024-03-04", "lineItemAmounts": [1120] }
     },
     {
       "id": "date-day-first",
       "//": "07/08/2024 with a UK vendor and a month name elsewhere in the document to disambiguate: 7 August.",
       "text": "Vendor: Pemberley Estates Ltd\nInvoice: PE-2024-06\nInvoice date: 07/08/2024\nPeriod covered: August 2024\nGroundskeeping: £2,400.00\nTotal: £2,400.00",
-      "expect": { "vendor": "Pemberley Estates Ltd", "amount": 2400, "currency": "GBP", "date": "2024-08-07" }
+      "expect": { "vendor": "Pemberley Estates Ltd", "amount": 2400, "currency": "GBP", "date": "2024-08-07", "lineItemAmounts": [2400] }
     },
 
     {

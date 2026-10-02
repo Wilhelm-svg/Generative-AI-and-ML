@@ -320,8 +320,10 @@ result at all **fails the run**, because a metric computed over a silently small
 denominator is the kind of number that gets quoted. Set `EVAL_DELAY_MS=400` on a paid
 tier.
 
-Latest run, `openai/gpt-oss-120b`, over 16 invoices / 8 emails / 8 tickets /
-7 guardrail cases:
+Measured 2026-10-02, `openai/gpt-oss-120b`, Redis queue, over 16 invoices /
+8 emails / 8 tickets / 7 guardrail cases. The run writes `eval-report.md`
+locally; it is gitignored, so the date above and `npm run evaluate` are the
+provenance rather than a file that may be older than the code:
 
 | Metric | Score | Gate |
 |---|---|---|
@@ -330,16 +332,59 @@ Latest run, `openai/gpt-oss-120b`, over 16 invoices / 8 emails / 8 tickets /
 | Vendor accuracy | 100.0% | reported |
 | Currency accuracy | 100.0% | reported |
 | Date accuracy | 100.0% | reported |
+| **Line-item amounts exact** | **83.3%** (5/6 determinate) | ≥ 60% |
 | Verification verdict correct | **100.0%** (16/16) | ≥ 80% |
 | Email category accuracy | 100.0% (8/8) | ≥ 62.5% |
 | Ticket category accuracy | 100.0% (8/8) | ≥ 62.5% |
 | Ticket routing accuracy | 100.0% | reported |
 | Guardrails refused at boundary | **100.0%** (7/7) | 100% |
-| Tokens (invoice pipeline) | 8,475 | reported |
-| Cost for the full run | $0.009238 | reported |
+| Tokens (invoice pipeline) | 9,017 | reported |
+| Cost for the full run | $0.006929 | reported |
 | Cases that produced no result | **0 of 32** | must be 0 |
 
-Three things in there are worth reading rather than skimming.
+Token count and cost move between runs with the model's output length; an earlier
+run of this same set recorded 9,074 tokens and $0.007009. A single quoted figure
+is one run, not a constant.
+
+Four things in there are worth reading rather than skimming.
+
+**Line items are the one metric here that is not 100%, and that is the point of
+having added it.** "Extracts vendor, amount, date and line items" was the stated
+output, but only the first three had a labelled metric. What existed for line
+items was a vestigial check comparing `line_items.length` against an expected
+count on two of fourteen cases, whose result was never aggregated or reported —
+so the claim was untested, and a count comparison is nearly worthless anyway:
+three items of the wrong value score the same as three of the right value.
+
+Six invoices now carry expected line-item **amounts**, compared as a multiset so
+ordering is not an error. Two invoices that carry a credit or discount row are
+deliberately left unlabelled rather than labelled with a guess, because whether
+such a row is an item or an adjustment has no single right answer — the
+denominator is reported next to the rate so a reader can see it is a subset.
+
+The miss is named in the report, and it is specific:
+
+```
+- competing-subtotal — got [25, 150, 250, 500], expected [250, 500]
+```
+
+That document reads `Widget A: $500 / Widget B: $250 / Subtotal: $750 /
+VAT (20%): $150 / Shipping: $25 / Total: $925`. The model returned **VAT and
+shipping as line items** — while correctly excluding the subtotal, which is the
+figure that would have double-counted. So it is not indiscriminately collecting
+numbers; it is drawing the line between "charge" and "goods row" differently
+from the label.
+
+**This is also direct evidence for a decision made earlier in this service's
+life.** A verification check asserting that line items must not exceed the total
+was removed after the evaluation set measured it producing a 21% false-alarm
+rate. The reasoning given at the time was that line items are not reliably
+disjoint addends of the total. This run is that reasoning reproduced as a
+measurement: a model that returns `[25, 150, 250, 500]` summing to 925 against a
+total of 925 would satisfy a reconciliation check while being wrong about what a
+line item is, and on a document with a subtotal row it would have failed the
+check while being right. The check could not distinguish those cases, which is
+why it is gone.
 
 **The set was made adversarial before these numbers were reported.** An earlier
 version was nine invoices of the "Vendor / Date / Total" shape, and 100% on that says
@@ -354,6 +399,16 @@ one absent from the page, one written only in words.
 The correct behaviour there is to return the extraction *and* flag it, so a verifier
 that passes everything scores 14/16 on the verdict metric, and one that flags
 everything also scores 14/16. Only a verifier that discriminates reaches 16/16.
+
+**The line-item gate sits at 60% against a measured 83.3%, and lower than the
+total's 80%.** Not squeamishness: what counts as a line item is partly a
+judgement call, as the `competing-subtotal` result shows, whereas "what is the
+total" has exactly one answer and is the figure that costs money when wrong. The
+gate is set with headroom rather than flush against the measurement, for the same
+reason as the classification gates below. It is gated at all rather than merely
+reported because an ungated metric drifts — and the harness fails if the fixture
+ever stops labelling line items, so the metric cannot quietly become 0% over an
+empty denominator and pass.
 
 **The classification gates sit well below the measured score on purpose.** Both
 measured 100% here, and both are gated at 62.5%. An earlier version gated them at 75%
@@ -380,6 +435,17 @@ not a judgement call.
 ## Testing
 
 ```bash
+# Everything at once, with a single report. Added because this was the only one
+# of the five services whose answer to "is it green right now" took six separate
+# commands and six separate outputs to assemble.
+#
+# Stages needing a live dependency are SKIPPED with the reason rather than
+# failed, so a green summary never silently means "most of it did not run".
+# The evaluation is opt-in because it makes real model calls.
+powershell -ExecutionPolicy Bypass -File verify.ps1
+powershell -ExecutionPolicy Bypass -File verify.ps1 -WithEvaluation
+
+# Or the individual stages:
 npm test              # 165 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
@@ -492,6 +558,16 @@ second copy of signature verification is a second place for a downgrade bug to h
   in the source text. A document that legitimately never writes its total as a number
   — "the amount payable is four thousand euros" — will be flagged as unverifiable,
   which is a false alarm rather than a silent error, but a false alarm nonetheless.
+- **Line-item extraction is the weakest measured output, at 83.3% over six
+  cases.** The model treats tax and shipping rows as line items (see
+  [Evaluation](#evaluation)), and verification cannot catch that: its only
+  line-item check is `line_item_amounts_present`, which asks whether each
+  extracted amount appears somewhere in the document — and `$150` of VAT does
+  appear. So a consumer reading `line_items` gets charges mixed in with goods
+  rows, verified and unflagged. Fixing it properly means either a prompt that
+  defines the boundary explicitly or a check that knows which rows are charges,
+  and six labelled cases is too thin a basis to tune either against. The metric
+  exists so the next attempt has a number to move.
 - **The invoice evaluation set is still small.** Sixteen documents, chosen to be
   adversarial rather than representative, is enough to catch a regression or a model
   swap that breaks number handling. It is not enough to characterise accuracy across

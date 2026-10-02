@@ -102,9 +102,22 @@ gate-done.txt
 fmt-done.txt
 eval-report.md
 *-eval-report.md
-# Written by ai-decision-system/verify.ps1, which is committed.
+# Written by ai-decision-system/verify.ps1 and ai-automation-system/verify.ps1,
+# both of which are committed.
 verify-report.txt
 holdout-run.txt
+# Written by multimodal-intelligence-app/scripts/smoke.py.
+#
+# Added late, and it was briefly committed before this entry existed — which
+# made the policy above true of two artefacts out of three and false of the
+# first one anybody would look at. Either every run output belongs in the
+# repository or none does; the rule here is none, because a report naming
+# C:\Users\... paths and a timestamp is stale the moment the next run happens,
+# and a stale artefact beside a current README is worse than no artefact.
+#
+# What makes the figures checkable is not the file: it is that each README
+# states the date it measured and the one command that reproduces it.
+smoke-report.md
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Docker Volumes (Local data)

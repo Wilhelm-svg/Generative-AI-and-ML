@@ -365,7 +365,8 @@ quietly drift.
 Measured 2026-10-02 against the containerised service, `openai/gpt-oss-120b`,
 judge `openai/gpt-oss-20b`, embedder `all-MiniLM-L6-v2` (384d, semantic). Set:
 3 transcripts, **24 answerable questions, 12 unanswerable**, 3 injection
-transcripts, 10 guardrail cases. Recorded in `eval-report.md`.
+transcripts, 10 guardrail cases. The run writes `eval-report.md` locally; it is
+gitignored, so the date above and the command below are the provenance.
 
 | Metric | Score | Gate | Measured via |
 |---|---|---|---|
@@ -529,7 +530,11 @@ by-product of a run that was happening anyway. The reference transcript lives in
 `tests/fixtures/transcription-reference.json`, so changing the clip and changing
 its reference are the same edit.
 
-From the run recorded in `smoke-report.md`:
+Measured 2026-10-02 by `scripts/smoke.py`, which writes `smoke-report.md`
+locally. The reference transcript is committed; the report is not — every
+evaluation output in this repository is gitignored because it names local paths
+and goes stale the moment anything changes, so the date and the reproducing
+command are what make the figure checkable.
 
 | Metric | Measured | Gate |
 |---|---|---|

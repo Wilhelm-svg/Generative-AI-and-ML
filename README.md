@@ -55,7 +55,7 @@ This platform provides a unified, production-grade architecture where five speci
   covers the summarisation and Q&A stages only and says so. The end-to-end audio
   path is covered instead by `scripts/smoke.py` against a real clip, which also
   scores the transcript against a committed reference: **65 assertions, 0
-  failures, WER 0.1316** over 38 reference words, recorded in `smoke-report.md`
+  failures, WER 0.1316** over 38 reference words, measured 2026-10-02
 
 **Explainable Predictions vs Black-Box ML** — *measured*
 - Traditional: XGBoost outputs `churn_probability: 0.87` with no context
@@ -440,10 +440,27 @@ with its gates.
 ### Invoice Extraction Accuracy (AI Automation System)
 
 Reproducible: `npm run evaluate` in `ai-automation-system/`, over a deliberately
-adversarial 16-document set. Measured figures are in section 3 — invoice total
-accuracy 100% (14/14), digit-truncation rate 0%, verification verdict correct
-16/16 including the two documents whose total cannot be confirmed from the page
-and must be flagged rather than passed.
+adversarial 16-document set. Measured 2026-10-02 — invoice total accuracy 100%
+(14/14), digit-truncation rate 0%, verification verdict correct 16/16 including
+the two documents whose total cannot be confirmed from the page and must be
+flagged rather than passed, 9,017 tokens for $0.006929.
+
+**Line items are the weakest measured output, at 83.3% over six cases, and that
+metric is new.** "Extracts vendor, amount, date and line items" was the stated
+output while only the first three had a labelled metric; what existed for line
+items compared `line_items.length` against an expected count on two of fourteen
+cases and never aggregated the result. A count comparison is close to worthless
+anyway — three items of the wrong value score the same as three of the right
+value — so six invoices now carry expected line-item *amounts*, compared as a
+multiset.
+
+The named miss is specific and worth knowing: on a document reading
+`Widget A: $500 / Widget B: $250 / Subtotal: $750 / VAT (20%): $150 /
+Shipping: $25 / Total: $925`, the model returned `[25, 150, 250, 500]` — tax and
+shipping as line items, while correctly excluding the subtotal that would have
+double-counted. Verification cannot catch it, because its only line-item check
+asks whether each amount appears in the document, and `$150` of VAT does appear.
+See that service's README and its limitations.
 
 > This section previously reported "Tested on 200 real invoices" with per-field
 > accuracies of 98% / 100% / 97% / 96%. No 200-invoice corpus exists here, and
@@ -464,7 +481,7 @@ Reproducible: `python -u scripts/evaluate.py` in `multimodal-intelligence-app/`.
 Measured 2026-10-02, `openai/gpt-oss-120b`, judge `openai/gpt-oss-20b`,
 embedder `all-MiniLM-L6-v2` (384d, semantic), over 3 transcripts / **24
 answerable questions / 12 unanswerable** / 3 injection transcripts / 10 guardrail
-cases, for $0.002233. Recorded in `eval-report.md`:
+cases, for $0.002233:
 
 | Metric | Score | Gate |
 |---|---|---|
@@ -499,8 +516,8 @@ on unchanged code.
 > The expectation was too narrow for its own phrasing. A harness that marks a
 > correct answer wrong produces a number that looks like a model problem, and
 > chasing it would have meant "fixing" working code. The fixture was corrected
-> and the 100% above is the re-run; both figures are recorded in
-> `eval-report.md` rather than only the better one.
+> and the 100% above is the re-run; both figures are stated here rather than
+> only the better one.
 
 It is not a set that cannot fail, though. On its first run injection resilience
 was **66.7%** — the summariser obeyed an instruction embedded in a transcript
@@ -523,8 +540,13 @@ faithful to a wrong transcript, and groundedness scores it 100%.
 `scripts/smoke.py` runs the real pipeline — yt-dlp, FFmpeg, Whisper — against a
 19-second clip and scores the transcript against a committed reference:
 **65 assertions, 0 failures, WER 0.1316 (3S 2D 0I over 38 reference words,
-gate ≤ 0.35), 12s end to end, $0.000938.** Recorded in
-`multimodal-intelligence-app/smoke-report.md`.
+gate ≤ 0.35), 12s end to end, $0.000938**, measured 2026-10-02.
+
+The *reference transcript* is committed; the run's report is not. Every
+evaluation output in this repository is gitignored on the grounds that it names
+local paths and goes stale the moment anything changes, so what makes a figure
+checkable here is the date beside it and the single command that reproduces it —
+not a file that may be older than the code.
 
 One clip of clear single-speaker English is a tripwire against the audio path
 breaking, not a characterisation of Whisper — and with a 38-word reference, one

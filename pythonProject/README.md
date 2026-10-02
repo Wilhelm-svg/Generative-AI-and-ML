@@ -399,6 +399,15 @@ and run `npm run evaluate` in that workspace to reproduce it.
 > those figures contradicted the measured ones quoted in section 3 of this same
 > document. Removed.
 
+**Line items are the weakest measured output, at 83.3% over six cases, and that
+metric is new.** "Extracts vendor, amount, date and line items" was the stated
+output while only the first three had a labelled metric. On a document reading
+`Widget A: $500 / Widget B: $250 / Subtotal: $750 / VAT (20%): $150 /
+Shipping: $25 / Total: $925`, the model returns `[25, 150, 250, 500]` — tax and
+shipping as line items, while correctly excluding the subtotal that would have
+double-counted. Verification cannot catch it: its only line-item check asks
+whether each amount appears in the document, and `$150` of VAT does appear.
+
 **The digit-truncation fix is real and worth keeping**: the model read
 `Office 365 License x1 @ $99.99` as `0.99` until the prompt was given explicit
 wrong/correct examples. What makes the current number trustworthy is not the

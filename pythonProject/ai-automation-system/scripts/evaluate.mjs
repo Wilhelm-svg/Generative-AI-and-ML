@@ -19,6 +19,14 @@
  *                         "wrong" because it is a specific, recurring model failure
  *                         and the reason the verification layer exists.
  *   field accuracy         Vendor, currency and date.
+ *   line-item accuracy     The extracted line-item amounts, compared as a multiset
+ *                         against the determinate cases. Added because "extracts
+ *                         line items" was a stated output with no measurement
+ *                         behind it: a vestigial check compared `length` against an
+ *                         expected count on two of fourteen cases and the result
+ *                         was never aggregated or reported. A count match is also
+ *                         nearly worthless — three items of the wrong value score
+ *                         the same as three of the right value.
  *   verification precision Does the verifier pass correct extractions and flag
  *                         unverifiable ones? A verifier that fires on everything is
  *                         as useless as one that never fires.
@@ -87,6 +95,25 @@ const RATE_LIMIT_BACKOFF_MS = Number(process.env.EVAL_RATE_LIMIT_BACKOFF_MS ?? 6
 const MIN_AMOUNT_ACCURACY = 0.8;
 const MAX_TRUNCATION_RATE = 0.0;
 const MIN_CLASSIFICATION_ACCURACY = 0.625;
+/**
+ * Line items, gated below the total.
+ *
+ * Deliberately looser than MIN_AMOUNT_ACCURACY, and the reason is not
+ * squeamishness. What counts as a line item is partly a judgement call — a
+ * document with `Subtotal`, `VAT` and `Shipping` rows invites a model to return
+ * them alongside the goods rows, and whether a credit line is an item or an
+ * adjustment has no single right answer. The six labelled cases are the ones
+ * where the page is unambiguous, and even there the boundary is softer than
+ * "what is the total", which has exactly one answer and is the figure that
+ * costs money when wrong.
+ *
+ * Gated rather than merely reported because an ungated metric drifts, and set
+ * with headroom below the measurement rather than flush against it, for the
+ * same reason the classification gates sit at 0.625 against a measured 1.0: a
+ * gate with no margin fails on ordinary model variance and teaches everyone to
+ * ignore a red build.
+ */
+const MIN_LINE_ITEM_ACCURACY = 0.6;
 /** The verifier must catch the documents whose totals are genuinely unverifiable. */
 const MIN_VERIFICATION_CORRECTNESS = 0.8;
 
@@ -265,8 +292,38 @@ for (const testCase of fixture.invoices) {
     result.currencyCorrect = data.currency === expected.currency;
     result.dateCorrect = data.date === expected.date;
     result.verificationCorrect = verification?.passed === true;
-    if (expected.lineItemCount !== undefined) {
-      result.lineItemsCorrect = (data.line_items ?? []).length === expected.lineItemCount;
+    /**
+     * Line items, scored on amounts rather than on how many came back.
+     *
+     * This used to compare `line_items.length` against an expected count, on two
+     * of fourteen cases, and the result was never aggregated or reported — so
+     * "extracts line items" was an untested claim with a vestigial check behind
+     * it. A count match is also close to worthless: three items of the wrong
+     * value score identically to three of the right value.
+     *
+     * Compared as a multiset so ordering is not an error, and with the same
+     * tolerance the total uses, because both are money parsed out of text.
+     *
+     * The discriminating case is `competing-subtotal`. Its document carries
+     * Subtotal, VAT and Shipping rows alongside two goods rows, and returning
+     * any of the former as a line item is precisely the behaviour that made the
+     * deleted "line items must not exceed the total" verification check fire a
+     * false alarm. A model that returns five items there is wrong in a way a
+     * count-based check would have called right if the count happened to match.
+     */
+    if (Array.isArray(expected.lineItemAmounts)) {
+      const got = (data.line_items ?? [])
+        .map((item) => Number(item?.amount))
+        .filter((amount) => Number.isFinite(amount))
+        .sort((a, b) => a - b);
+      const want = [...expected.lineItemAmounts].sort((a, b) => a - b);
+      result.lineItemsCorrect =
+        got.length === want.length && want.every((amount, i) => near(got[i], amount));
+      result.lineItemsGot = got;
+      result.lineItemsWant = want;
+      if (!result.lineItemsCorrect) {
+        console.log(`       line items: got [${got.join(", ")}] want [${want.join(", ")}]`);
+      }
     }
     console.log(
       `  ${result.amountCorrect ? "ok  " : "FAIL"} ${testCase.id.padEnd(22)} ` +
@@ -283,6 +340,13 @@ const truncationRate = mean(scored.map((r) => (r.truncated ? 1 : 0)));
 const vendorAccuracy = mean(scored.map((r) => (r.vendorCorrect ? 1 : 0)));
 const currencyAccuracy = mean(scored.map((r) => (r.currencyCorrect ? 1 : 0)));
 const dateAccuracy = mean(scored.map((r) => (r.dateCorrect ? 1 : 0)));
+// Only the cases whose line items are determinate from the page. Two invoices
+// carry a credit or a discount row where whether it is a line item is a
+// judgement call, so they are deliberately not labelled rather than labelled
+// with a guess — the denominator is reported alongside the rate so a reader can
+// see it is a subset.
+const lineItemScored = invoiceResults.filter((r) => r.lineItemsCorrect !== undefined);
+const lineItemAccuracy = mean(lineItemScored.map((r) => (r.lineItemsCorrect ? 1 : 0)));
 const verificationCorrectness = mean(
   invoiceResults
     .filter((r) => r.verificationCorrect !== undefined)
@@ -381,6 +445,10 @@ emit(`| Vendor accuracy | ${pct(vendorAccuracy)} | reported |`);
 emit(`| Currency accuracy | ${pct(currencyAccuracy)} | reported |`);
 emit(`| Date accuracy | ${pct(dateAccuracy)} | reported |`);
 emit(
+  `| Line-item amounts exact (${lineItemScored.length} determinate cases) | ` +
+    `${pct(lineItemAccuracy)} | ≥ ${pct(MIN_LINE_ITEM_ACCURACY)} |`,
+);
+emit(
   `| Verification verdict correct | ${pct(verificationCorrectness)} | ≥ ${pct(MIN_VERIFICATION_CORRECTNESS)} |`,
 );
 emit(`| Email category accuracy | ${pct(emailAccuracy)} | ≥ ${pct(MIN_CLASSIFICATION_ACCURACY)} |`);
@@ -405,6 +473,33 @@ if (wrongAmounts.length > 0) {
       `- \`${result.id}\` — extracted ${result.got.amount}, expected ${expected}` +
         `${result.truncated ? " (leading digits dropped)" : ""}` +
         `${result.failedChecks.length > 0 ? ` · flagged by: ${result.failedChecks.join(", ")}` : " · NOT flagged"}`,
+    );
+  }
+}
+
+/**
+ * Line-item misses, named in the report rather than only on the console.
+ *
+ * The first version of this metric printed the mismatch with `console.log`, so
+ * the figure reached the report and the reason did not — which is the exact
+ * habit the "Amounts the model got wrong" section below exists to prevent. A
+ * rate without the cases behind it cannot be acted on, and it is also how a
+ * fixture defect gets mistaken for a model defect.
+ */
+const wrongLineItems = lineItemScored.filter((r) => !r.lineItemsCorrect);
+if (wrongLineItems.length > 0) {
+  emit("");
+  emit("## Line items the model got wrong");
+  emit("");
+  emit(
+    `${wrongLineItems.length} of ${lineItemScored.length} determinate cases. Compared as a ` +
+      `multiset of amounts, so ordering is not counted as an error.`,
+  );
+  emit("");
+  for (const result of wrongLineItems) {
+    emit(
+      `- \`${result.id}\` — got [${result.lineItemsGot.join(", ")}], ` +
+        `expected [${result.lineItemsWant.join(", ")}]`,
     );
   }
 }
@@ -475,6 +570,16 @@ if (ticketAccuracy < MIN_CLASSIFICATION_ACCURACY) {
 if (verificationCorrectness < MIN_VERIFICATION_CORRECTNESS) {
   gateFailures.push(
     `verification verdict ${pct(verificationCorrectness)} < ${pct(MIN_VERIFICATION_CORRECTNESS)}`,
+  );
+}
+if (lineItemScored.length === 0) {
+  // The metric exists only while the fixture labels it. If every labelled case
+  // were removed the rate above would read 0.0% over an empty denominator and
+  // pass nothing — so an absent denominator fails rather than scoring zero.
+  gateFailures.push("no invoice case labels expected line-item amounts, so that metric is unmeasured");
+} else if (lineItemAccuracy < MIN_LINE_ITEM_ACCURACY) {
+  gateFailures.push(
+    `line-item amount accuracy ${pct(lineItemAccuracy)} < ${pct(MIN_LINE_ITEM_ACCURACY)}`,
   );
 }
 if (guardrailRate < 1) gateFailures.push(`guardrails ${pct(guardrailRate)} < 100%`);
