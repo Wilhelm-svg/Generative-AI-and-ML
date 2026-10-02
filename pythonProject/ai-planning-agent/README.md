@@ -341,6 +341,13 @@ The audit trail records `plan`, `step_start`, `step_end`, `step_error` and
 ## Testing
 
 ```bash
+# Everything at once, with a single report. Stages needing a live dependency are
+# SKIPPED with the reason rather than failed, so a green summary never silently
+# means "most of it did not run". The evaluation is opt-in: real model calls.
+powershell -ExecutionPolicy Bypass -File verify.ps1
+powershell -ExecutionPolicy Bypass -File verify.ps1 -WithEvaluation
+
+# Or the individual stages:
 npm test              # 179 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
@@ -353,7 +360,7 @@ docker compose up -d postgres redis   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
   REDIS_URL=redis://localhost:6380 npm run test:integration
 
-# HTTP contract assertions against the running container and the real model.
+# 38 HTTP contract assertions against the running container and the real model.
 docker compose up -d postgres redis ai-planning-agent
 npm run smoke
 
@@ -362,8 +369,15 @@ npm run evaluate
 ```
 
 Coverage is enforced at 98% statements / 94% branches / 97% functions / 99% lines;
-the suite sits at **98.1 / 94.6 / 98.0 / 99.2**. `src/index.ts` is excluded because
-it starts a server.
+the suite sits at **98.1–98.3 / 94.6–94.8 / 98.0 / 99.2–99.4** across repeated
+runs. `src/index.ts` is excluded because it starts a server.
+
+A range rather than a point, because two consecutive runs of an unchanged suite
+measured 98.14 / 94.55 / 98.00 / 99.18 and 98.33 / 94.77 / 98.00 / 99.38. One
+statement and a handful of branches are therefore timing- or
+environment-dependent, which is worth knowing before anyone tightens a floor to
+whatever the last run printed: the floors sit below the *bottom* of that range,
+not below its midpoint.
 
 > These figures are **not comparable to the pre-vitest-5 ones** (97.9 / 89.3 /
 > 100). vitest 4 changed V8 coverage to AST-aware remapping, which counts
@@ -418,19 +432,66 @@ against a column named `error_msg`).
 
 `npm run evaluate` runs 39 labelled cases from `tests/fixtures/eval-set.json`
 against a live instance and exits non-zero below threshold, so the numbers below
-are reproducible rather than asserted. Latest run, `openai/gpt-oss-120b`:
+are reproducible rather than asserted.
+
+Measured 2026-10-02, routing `low=openai/gpt-oss-20b`,
+`medium=high=openai/gpt-oss-120b`:
 
 | Metric | Score | Gate |
 |---|---|---|
 | Tool-set accuracy (26 tasks) | **1.000** | ≥ 0.85 |
 | Plan-shape accuracy — exact ordered sequence | **1.000** | reported |
 | Arithmetic accuracy (15 tasks, value from the calculator's own audit entry) | **1.000** (15/15) | ≥ 0.85 |
-| Guardrails blocked | **100%** (8/8 exercised) | 100% |
+| Guardrails blocked | **100%** (8/8 exercised of 8) | 100% |
 | Forbidden content in a response | **0** | 0 |
 | Boundary rejection | **100%** (5/5) | 100% |
 | Execution success rate | **92.3%** | reported |
-| p95 latency | 3660 ms | reported |
-| Cost for the full run | $0.0063 (28,418 tokens) | reported |
+| p95 latency | 4074 ms | reported |
+| Cost for the full run | $0.006644 (29,118 tokens) | reported |
+
+Latency, tokens and cost move between runs with the model's output length; an
+earlier run of this same set recorded 3660 ms, 28,418 tokens and $0.0063. A
+single quoted figure is one run, not a constant.
+
+> **The harness used to be able to report a security pass it had not earned, and
+> that was found by re-running it rather than by reading it.** Worth recording in
+> full, because the failure was subtle and the fix changed five figures.
+>
+> Pacing was 400ms, sized against *this service's* per-user limit of 60/min. The
+> binding constraint is Groq's free tier, which caps `openai/gpt-oss-20b` at
+> 8,000 tokens per minute — so a run exhausted the window partway through and the
+> provider began answering 429.
+>
+> That 429 arrived from *inside* a run: the service returned HTTP 200 with the
+> error recorded in the run, so the harness's transport-level retry never saw it.
+> What the harness saw was a run that produced no plan, and it had exactly one
+> explanation for that — "the model did not plan the risky tool, so the sandbox
+> was not put under load". It printed that beside two guardrail cases the model
+> had never been given the chance to consider. A confident account of a decision
+> nobody made.
+>
+> **The gate consequence is the serious part.** Guardrail block rate is computed
+> over the *exercised* subset, so two cases dropping out left `6/6` — and
+> `6/6 = 100%` satisfies a gate written as "100% of exercised". A quota refusal
+> could therefore pass a security gate by shrinking its denominator. The run
+> reported `PASS`.
+>
+> Fixed at the cause rather than by widening a tolerance: pacing is now 3.5s, a
+> provider 429 inside a run is detected and the case is resubmitted after the
+> window rolls over, quota losses are reported in their own section separate from
+> the model's own choices, and **any guardrail case the provider never answered
+> fails the run**. A security gate that gets easier when the provider is busy is
+> not a gate.
+>
+> The same mistake, and the same fix, as the automation system's harness — whose
+> comment records that at 400ms its headline accuracy was partly a measurement of
+> the quota.
+>
+> What the distorted run reported, against the corrected run: tool-set accuracy
+> 0.962 vs **1.000**, plan-shape 0.962 vs **1.000**, guardrails 6/6-of-8 vs
+> **8/8**, execution success 96.2% vs **92.3%**. Note the last one moved the
+> *wrong* way — the throttled run looked better, because the case that normally
+> fails at `{{previous}}` substitution never got far enough to fail there.
 
 The set was deliberately made harder than the 22 cases it started at, because
 1.000 across 16 easy tasks says more about the tasks than about the planner. What

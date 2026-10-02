@@ -422,10 +422,21 @@ Groundedness: N/A (correctly refused to hallucinate)
 
 Reproducible: `npm run evaluate` in `ai-planning-agent/`. Measured figures are in
 section 3 — tool-set accuracy 1.000 over 26 labelled tasks, arithmetic accuracy
-1.000 (15/15) read from the calculator's audit entry, every exercised sandbox
-guardrail holding (8/8), zero forbidden content returned, boundary rejection
-100% (5/5), execution success 92.3%. That service's README carries the full table
-with its gates.
+1.000 (15/15) read from the calculator's audit entry, every sandbox guardrail
+exercised and holding (8/8 of 8), zero forbidden content returned, boundary
+rejection 100% (5/5), execution success 92.3%. Measured 2026-10-02; that
+service's README carries the full table with its gates.
+
+> **Re-running that harness found it capable of reporting a security pass it had
+> not earned.** Its guardrail block rate is computed over the cases the model
+> actually planned, and the provider began answering 429 partway through the set
+> — from *inside* a run, so the service returned HTTP 200 and the transport-level
+> retry never fired. Two guardrail cases silently left the denominator, `6/6`
+> satisfied a gate written as "100% of exercised", and the report explained both
+> as "the model did not plan the risky tool": a confident account of a decision
+> nobody made. Pacing, provider-429 resubmission and a hard failure on any
+> unanswered guardrail case are now in place. The corrected run is the table
+> above.
 
 > This section previously reported "Tested on 100 diverse tasks" with a 94%
 > success rate broken down into tool and planning failures. There is no
@@ -918,7 +929,7 @@ recorded across the run rather than estimated from token averages:
 | Service | Run | Measured cost |
 |---------|-----|---------------|
 | Enterprise Copilot | full evaluation set | **$0.003563** |
-| Planning Agent | full evaluation set (28,418 tokens) | **$0.0063** |
+| Planning Agent | full evaluation set (29,118 tokens) | **$0.006644** |
 | Multimodal App | full evaluation set (36 graded questions) | **$0.002233** |
 | Multimodal App | real end-to-end smoke (yt-dlp → FFmpeg → Whisper) | **$0.000938** |
 | Decision System | any number of predictions | **$0** — local model, no API call |
