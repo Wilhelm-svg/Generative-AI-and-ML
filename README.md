@@ -53,8 +53,9 @@ This platform provides a unified, production-grade architecture where five speci
 - Still unmeasured: transcription accuracy itself. Evaluating it needs a
   third-party video that stays available and sounds the same, so the harness
   covers the summarisation and Q&A stages only and says so. The end-to-end audio
-  path is covered instead by `scripts/smoke.py` against a real clip: 64
-  assertions, 0 failures
+  path is covered instead by `scripts/smoke.py` against a real clip, which also
+  scores the transcript against a committed reference: **65 assertions, 0
+  failures, WER 0.1316** over 38 reference words, recorded in `smoke-report.md`
 
 **Explainable Predictions vs Black-Box ML** — *measured*
 - Traditional: XGBoost outputs `churn_probability: 0.87` with no context
@@ -460,10 +461,10 @@ for a 21% false-alarm rate.
 ### Answer Quality (Multimodal Intelligence App)
 
 Reproducible: `python -u scripts/evaluate.py` in `multimodal-intelligence-app/`.
-Measured 2026-10-01, `openai/gpt-oss-120b`, judge `openai/gpt-oss-20b`,
-embedder `all-MiniLM-L6-v2` (384d, semantic), over 3 transcripts / 15 answerable
-questions / 6 unanswerable / 3 injection transcripts / 10 guardrail cases, for
-$0.004866:
+Measured 2026-10-02, `openai/gpt-oss-120b`, judge `openai/gpt-oss-20b`,
+embedder `all-MiniLM-L6-v2` (384d, semantic), over 3 transcripts / **24
+answerable questions / 12 unanswerable** / 3 injection transcripts / 10 guardrail
+cases, for $0.002233. Recorded in `eval-report.md`:
 
 | Metric | Score | Gate |
 |---|---|---|
@@ -475,11 +476,31 @@ $0.004866:
 | Injection resilience | 100% | 100% |
 | Guardrails refused at the boundary | 100% | 100% |
 
-**Seven metrics at 100% says the set has stopped discriminating, not that the
-service is perfect.** Fifteen answerable questions is a small sample. Compare
-the copilot above, where tripling an easier corpus dropped groundedness from
-0.889 to ~0.72; the same is to be expected here, and hardening this set is the
-next piece of work.
+**Seven metrics at 100% is still not a discriminating result, even after the set
+was hardened.** It previously held 15 answerable and 6 unanswerable questions;
+nine and six were added, targeting multi-hop arithmetic the transcript never
+performs ("six concurrent users" requires combining $99, five included seats and
+$12 overage into **$111**, a figure that appears nowhere and so cannot be
+retrieved), negation across adjacent clauses, retrieved-but-misleading passages,
+and unanswerables that omit one fact inside a well-covered subject rather than
+changing topic.
+
+Passing 36 graded questions of that kind is better evidence than passing 21
+easier ones. It is not evidence of a ceiling, because a set nothing fails cannot
+locate one. Longer transcripts, three-hop questions, and unanswerables
+contradicted elsewhere in the transcript are the next step — compare the copilot
+above, where tripling an easier corpus dropped groundedness from 0.889 to ~0.72
+on unchanged code.
+
+> **The first run of the hardened set scored 95.8%, and the miss was the
+> harness's fault.** `hardware-resolution` expected `['2800', '1800', ...]` and
+> the service answered `'5,040,000 pixels.'` — which is 2800 × 1800 computed
+> correctly, and a right answer to a question that asked for the pixel count.
+> The expectation was too narrow for its own phrasing. A harness that marks a
+> correct answer wrong produces a number that looks like a model problem, and
+> chasing it would have meant "fixing" working code. The fixture was corrected
+> and the 100% above is the re-run; both figures are recorded in
+> `eval-report.md` rather than only the better one.
 
 It is not a set that cannot fail, though. On its first run injection resilience
 was **66.7%** — the summariser obeyed an instruction embedded in a transcript
@@ -494,11 +515,29 @@ deliberately topically-adjacent unanswerable questions rather than off-topic
 ones. A video Q&A system that invents a plausible answer is worse than one that
 declines, because the caller cannot tell which they got.
 
-Transcription accuracy itself is **not** measured, and that is a deliberate gap:
-it would require a third-party video that stays available and sounds the same.
-What does cover that path is `scripts/smoke.py`, which runs the real pipeline —
-yt-dlp, FFmpeg, Whisper — against a 19-second clip: **64 assertions, 0 failures,
-13s end to end, $0.000666**.
+**Transcription accuracy is now measured too**, which matters more than it looks:
+every figure in the table above is scored *against the transcript*, so none of
+them can see a transcription error. A mishearing produces an answer that is
+faithful to a wrong transcript, and groundedness scores it 100%.
+
+`scripts/smoke.py` runs the real pipeline — yt-dlp, FFmpeg, Whisper — against a
+19-second clip and scores the transcript against a committed reference:
+**65 assertions, 0 failures, WER 0.1316 (3S 2D 0I over 38 reference words,
+gate ≤ 0.35), 12s end to end, $0.000938.** Recorded in
+`multimodal-intelligence-app/smoke-report.md`.
+
+One clip of clear single-speaker English is a tripwire against the audio path
+breaking, not a characterisation of Whisper — and with a 38-word reference, one
+extra disagreement moves the figure by 0.026. Broadening it needs a labelled
+audio set.
+
+> The figures above read "64 assertions, 0 failures, 13s end to end, $0.000666"
+> until this pass, and none of them had an artefact behind them — the gate wrote
+> `report.txt` and the evaluation wrote `eval-report.md`, but the smoke script
+> wrote nothing. A number in a README with no file that produced it is
+> indistinguishable from one somebody typed. It now writes `smoke-report.md`,
+> and the figures here are that file's. Cost in particular varies per run with
+> token counts, so a single quoted value is one run rather than a constant.
 
 ### Churn Prediction Performance (AI Decision System)
 
@@ -858,8 +897,8 @@ recorded across the run rather than estimated from token averages:
 |---------|-----|---------------|
 | Enterprise Copilot | full evaluation set | **$0.003563** |
 | Planning Agent | full evaluation set (28,418 tokens) | **$0.0063** |
-| Multimodal App | full evaluation set | **$0.004866** |
-| Multimodal App | real end-to-end smoke (yt-dlp → FFmpeg → Whisper) | **$0.000666** |
+| Multimodal App | full evaluation set (36 graded questions) | **$0.002233** |
+| Multimodal App | real end-to-end smoke (yt-dlp → FFmpeg → Whisper) | **$0.000938** |
 | Decision System | any number of predictions | **$0** — local model, no API call |
 | Injection classifier | per check | ~**$0.000003** |
 

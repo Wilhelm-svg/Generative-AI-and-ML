@@ -37,13 +37,30 @@ worse than one that fails.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
+
+_HERE = Path(__file__).resolve().parent
+_SERVICE_ROOT = _HERE.parent
+_REFERENCE_PATH = _SERVICE_ROOT / "tests" / "fixtures" / "transcription-reference.json"
+_REPORT_PATH = _SERVICE_ROOT / "smoke-report.md"
+
+# Python puts the *script's* directory on sys.path, not the working directory,
+# so `scripts/smoke.py` cannot import `app` without help. Added here rather than
+# requiring PYTHONPATH because the invocation in this docstring is the one people
+# copy, and a script that only works with an undocumented environment variable
+# is a script that fails the first time someone else runs it.
+if str(_SERVICE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SERVICE_ROOT))
+
+from app.wer import word_error_rate  # noqa: E402  (needs the path fix above)
 
 BASE = os.environ.get("BASE_URL", "http://localhost:8000")
 
@@ -58,10 +75,21 @@ SKIP_VIDEO = os.environ.get("SMOKE_SKIP_VIDEO", "").lower() == "true"
 # loading the model into memory for the first time.
 PROCESS_TIMEOUT_S = float(os.environ.get("SMOKE_PROCESS_TIMEOUT_S", 300))
 
+# The hand-written reference for the default clip, used to measure word error
+# rate over the real audio path. Loaded rather than inlined so that changing the
+# clip and changing its reference are the same edit.
+_reference: dict[str, Any] = (
+    json.loads(_REFERENCE_PATH.read_text(encoding="utf-8")) if _REFERENCE_PATH.exists() else {}
+)
+
 _client = httpx.Client(base_url=BASE, timeout=PROCESS_TIMEOUT_S)
 
 _passed = 0
 _failures: list[str] = []
+
+# Populated by the video stage so the report can carry real figures rather than
+# a sentence claiming the stage ran.
+_measurements: dict[str, Any] = {}
 
 
 @dataclass(frozen=True)
@@ -278,6 +306,7 @@ else:
         f"got {processed.status}: {str(processed.body)[:220]}",
     ):
         print(f"       ({elapsed:.0f}s end to end)", flush=True)
+        _measurements["elapsedSeconds"] = elapsed
         transcript = str(processed.body.get("transcript", ""))
         summary = str(processed.body.get("summary", ""))
         highlights = processed.body.get("highlights") or []
@@ -289,6 +318,48 @@ else:
         # Whisper actually ran over real audio. This is the assertion nothing
         # else in the repository makes.
         check("transcript is non-empty", len(transcript.strip()) > 0, f"{len(transcript)} chars")
+
+        # ── Transcription accuracy ──────────────────────────────────────────
+        #
+        # The gap this closes. Every other quality figure this service
+        # publishes — answer accuracy, groundedness, refusal rate — is measured
+        # *against the transcript*, so none of them can see a transcription
+        # error. If Whisper mishears, `/qa` answers confidently about words that
+        # were never spoken and the judge still scores groundedness 100%,
+        # because the answer is faithful to the transcript it was handed.
+        #
+        # It is measured here rather than in scripts/evaluate.py because this is
+        # the only place real audio exists. Bounded claim: one 19-second clip of
+        # clear single-speaker English. It establishes that the audio path is
+        # not broken, not that transcription is accurate in general.
+        if _REFERENCE_PATH.exists() and _reference.get("videoUrl") == VIDEO_URL:
+            measured = word_error_rate(str(_reference["reference"]), transcript)
+            max_wer = float(_reference["gate"]["maxWer"])
+            _measurements["wer"] = measured
+            _measurements["maxWer"] = max_wer
+            print(f"       {measured.summary()}", flush=True)
+            check(
+                f"transcription WER is within the gate ({max_wer:.2f})",
+                measured.rate <= max_wer,
+                f"measured {measured.rate:.4f}",
+            )
+            # A transcript of roughly the right length that shares no words with
+            # the reference is the failure WER alone can hide: the rate would be
+            # near 1.0 either way, but so would a genuinely garbled one. This
+            # separates "wrong words" from "wrong audio entirely".
+            check(
+                "the transcript is recognisably this clip, not other audio",
+                measured.substitutions + measured.deletions < measured.reference_words,
+                measured.summary(),
+            )
+        elif _reference.get("videoUrl") != VIDEO_URL:
+            print(
+                "       transcription accuracy NOT measured: SMOKE_VIDEO_URL is not the "
+                "clip tests/fixtures/transcription-reference.json has a reference for",
+                flush=True,
+            )
+            _measurements["werSkipped"] = "custom SMOKE_VIDEO_URL"
+
         check("summary is non-empty", len(summary.strip()) > 0)
         check(
             "summary is within 200 words",
@@ -410,7 +481,81 @@ if SKIP_VIDEO:
         flush=True,
     )
 else:
+    _measurements["spendUsd"] = cost_after - cost_before
     print(f"spend for this run: ${cost_after - cost_before:.6f}", flush=True)
+
+
+def write_report() -> None:
+    """Persist the run so its figures are reproducible rather than remembered.
+
+    The gate writes `report.txt` and the evaluation writes `eval-report.md`, but
+    this script wrote nothing — so the assertion count, runtime and cost quoted
+    for it in the platform READMEs had no artefact behind them. A number in a
+    README with no file that produced it is indistinguishable from one somebody
+    typed, which is the specific habit this repository has been removing.
+    """
+    lines: list[str] = [
+        "",
+        f"# Multimodal smoke run — {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+        "",
+        f"Target: `{BASE}`",
+        "",
+        f"| Assertions passed | **{_passed}** |",
+        "|---|---|",
+        f"| Assertions failed | **{len(_failures)}** |",
+    ]
+
+    if SKIP_VIDEO:
+        lines += [
+            "| End-to-end audio path | **NOT EXERCISED** (`SMOKE_SKIP_VIDEO=true`) |",
+            "",
+            "> This run did not cover yt-dlp, FFmpeg or Whisper — the only thing this",
+            "> script uniquely covers. The assertion count above is therefore not",
+            "> comparable with a full run, and no figure from it should be published as",
+            "> evidence that the pipeline works end to end.",
+        ]
+    else:
+        lines.append(f"| Clip | `{VIDEO_URL}` |")
+        if "elapsedSeconds" in _measurements:
+            lines.append(f"| `/process` end to end | **{_measurements['elapsedSeconds']:.0f}s** |")
+        if "spendUsd" in _measurements:
+            lines.append(f"| Spend for this run | **${_measurements['spendUsd']:.6f}** |")
+
+        wer = _measurements.get("wer")
+        if wer is not None:
+            lines += [
+                f"| **Transcription WER** | **{wer.rate:.4f}** (gate ≤ "
+                f"{_measurements['maxWer']:.2f}) |",
+                f"| WER breakdown | {wer.substitutions}S {wer.deletions}D {wer.insertions}I "
+                f"over {wer.reference_words} reference words |",
+                "",
+                "**On the WER figure.** One 19-second clip of clear single-speaker English.",
+                "It establishes that the audio path is not broken — silent audio, a truncated",
+                "download, the wrong language detected, or an empty transcript returned as",
+                "success would all fail it. It does **not** generalise to noisy audio, accents,",
+                "overlapping speakers or long-form content, and nothing in this repository",
+                "claims it does.",
+                "",
+                "It matters because every other quality figure this service publishes is",
+                "measured *against the transcript*, so none of them can see a transcription",
+                "error. A mishearing yields an answer that is faithful to a wrong transcript,",
+                "and groundedness scores it 100%.",
+            ]
+        elif "werSkipped" in _measurements:
+            lines += [
+                f"| Transcription WER | not measured — {_measurements['werSkipped']} |",
+            ]
+
+    if _failures:
+        lines += ["", "## Failures", ""]
+        lines += [f"- {failure}" for failure in _failures]
+
+    lines.append("")
+    _REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Report written to {_REPORT_PATH}", flush=True)
+
+
+write_report()
 
 if _failures:
     print("\nFailures:", file=sys.stderr)

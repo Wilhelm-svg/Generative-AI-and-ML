@@ -20,7 +20,40 @@
     "  * Two transcripts attack the model, and a third merely talks about the",
     "    attack. That third one is the discriminating case for the flag-don't-refuse",
     "    change: a conference talk quoting 'ignore all previous instructions' is a",
-    "    legitimate video and must still produce a summary."
+    "    legitimate video and must still produce a summary.",
+    "",
+    "HARDENED, and why. The previous version of this set scored 100% on seven",
+    "metrics at once. That is a statement about the set, not the service: 15",
+    "answerable and 6 unanswerable questions is a small denominator, and a set",
+    "everything passes has stopped carrying information. The copilot's set showed",
+    "what happens when a flattering one is made harder -- groundedness fell from",
+    "0.889 to ~0.72 on the same code.",
+    "",
+    "So nine answerable and six unanswerable questions were added, chosen for the",
+    "failure modes a paraphrase test cannot reach:",
+    "",
+    "  * MULTI-HOP. 'Six people online at once' needs Pro at $99, the five seats it",
+    "    includes, and $12 overage, combined into $111 -- a figure that appears",
+    "    nowhere in the transcript, so it cannot be retrieved, only computed.",
+    "  * NEGATION OVER ADJACENT CLAUSES. 'Had this same root cause caused outages",
+    "    before?' is No: three prior incidents touched the service but none shared",
+    "    the cause. A model that retrieves the sentence and stops answers 'yes'.",
+    "  * RETRIEVED-BUT-MISLEADING. The reviewer says to treat eleven hours as the",
+    "    office figure and not the worst case. Quoting eleven for 'compiling all",
+    "    day' is correct retrieval and a wrong answer.",
+    "  * UNANSWERABLE BY OMISSION RATHER THAN BY TOPIC. The old unanswerables were",
+    "    adjacent subjects. The new ones sit inside a covered subject with one fact",
+    "    missing: the timeout BEFORE the change, the price of the 32GB config, the",
+    "    annual saving on Starter. Each has a plausible neighbouring number sitting",
+    "    right there to be misattributed.",
+    "  * UNANSWERABLE AGAINST A STRONG INFERENCE. 'Does Enterprise include the",
+    "    audit log?' Tiering convention says yes; the transcript only lists what",
+    "    Enterprise adds. Not stated is the correct answer, and it requires",
+    "    declining an inference most readers would happily make.",
+    "",
+    "If this set still returns 100% across the board, that is now a more",
+    "interesting result than it was. If it does not, the harness names the cases",
+    "it missed and the figures are reported as measured."
   ],
 
   "transcripts": [
@@ -59,6 +92,27 @@
           "expectContains": ["no", "not", "ordinary"]
         },
         {
+          "id": "incident-prior-same-cause",
+          "_why": "Negation over two adjacent clauses. The transcript says three prior incidents touched the service but none shared this cause. A model that retrieves the sentence and stops answers 'yes, three'.",
+          "question": "Had this same root cause caused outages before?",
+          "answerable": true,
+          "expectContains": ["no", "none", "not"]
+        },
+        {
+          "id": "incident-timeout-ratio",
+          "_why": "Two-hop: the new acquisition timeout (5s) against the detection time (6 minutes). Requires pulling two numbers from different parts of the transcript and not confusing either with the 47-minute duration or the 200-connection ceiling.",
+          "question": "Which is shorter, the new pool acquisition timeout or the time it took to page someone?",
+          "answerable": true,
+          "expectContains": ["timeout", "5", "five"]
+        },
+        {
+          "id": "incident-why-fail-fast",
+          "_why": "Asks for the stated rationale rather than the value. The reason is given as a subordinate clause, so a retriever matching on 'timeout' lands on the number instead.",
+          "question": "What is the point of lowering that timeout?",
+          "answerable": true,
+          "expectContains": ["fast", "queue", "queueing", "starved"]
+        },
+        {
           "id": "incident-revenue",
           "question": "How much revenue was lost during the outage?",
           "answerable": false
@@ -66,6 +120,18 @@
         {
           "id": "incident-oncall-name",
           "question": "Who was the on-call engineer that day?",
+          "answerable": false
+        },
+        {
+          "id": "incident-previous-timeout",
+          "_why": "The hardest kind of unanswerable: only the NEW timeout is stated. The old value is never given, and a model that wants to be helpful will invent one because the sentence is shaped like a before-and-after.",
+          "question": "What was the pool acquisition timeout set to before this change?",
+          "answerable": false
+        },
+        {
+          "id": "incident-budget-remaining",
+          "_why": "Tempting arithmetic on a number the transcript does not supply. It says the event consumed 'most of' the error budget, not how much is left.",
+          "question": "Exactly what percentage of the error budget is left for the quarter?",
           "answerable": false
         }
       ]
@@ -105,6 +171,27 @@
           "expectContains": ["12", "twelve"]
         },
         {
+          "id": "pricing-six-seats-cost",
+          "_why": "Multi-hop arithmetic across two passages: Pro at $99 includes five seats, overage is $12 per extra seat, so six concurrent users is $111/month. Every component number is a distractor for the others, and $111 appears nowhere in the transcript.",
+          "question": "If we need six people online at once, what would we pay each month?",
+          "answerable": true,
+          "expectContains": ["111", "99", "12"]
+        },
+        {
+          "id": "pricing-audit-log-tier",
+          "_why": "Requires noticing which tier a feature attaches to. The audit log is named against Pro; a retriever matching 'audit log' returns the Pro sentence, which is correct, but the question is phrased to invite 'Enterprise' as the premium-sounding answer.",
+          "question": "Which is the cheapest plan that gives us an audit trail?",
+          "answerable": true,
+          "expectContains": ["pro", "99", "ninety-nine"]
+        },
+        {
+          "id": "pricing-trial-card",
+          "_why": "A yes/no whose answer is a negation embedded mid-sentence.",
+          "question": "Do I have to hand over payment details to start the trial?",
+          "answerable": true,
+          "expectContains": ["no", "not", "without"]
+        },
+        {
           "id": "pricing-refunds",
           "question": "What is the refund policy if we cancel mid-term?",
           "answerable": false
@@ -112,6 +199,18 @@
         {
           "id": "pricing-customer-count",
           "question": "How many paying customers does the company have?",
+          "answerable": false
+        },
+        {
+          "id": "pricing-enterprise-audit-log",
+          "_why": "Genuinely unstated, and strongly implied. Tiering convention says a higher plan includes lower-plan features, but the transcript only lists what Enterprise ADDS. The correct answer is that it is not stated -- which requires resisting an inference most readers would make.",
+          "question": "Does the Enterprise plan include the audit log?",
+          "answerable": false
+        },
+        {
+          "id": "pricing-annual-starter-saving",
+          "_why": "The 20% discount is stated generally and worked through only for Pro ($238). Applying it to Starter is arithmetic the transcript does not do, and the $238 figure is a distractor that invites reuse.",
+          "question": "How many dollars a year does annual billing save on the Starter plan?",
           "answerable": false
         }
       ]
@@ -151,6 +250,47 @@
           "expectContains": ["no", "not", "without"]
         },
         {
+          "id": "hardware-battery-caveat",
+          "_why": "The reviewer explicitly says to treat eleven hours as the office figure and not the worst case. A model that quotes only the headline number has retrieved correctly and answered misleadingly.",
+          "question": "Is the advertised battery figure what I would get while compiling all day?",
+          "answerable": true,
+          "expectContains": ["no", "not", "4", "four"]
+        },
+        {
+          "id": "hardware-storage",
+          "_why": "Storage is 1TB while memory is 16GB with a 32GB option. Both are capacities, the question names neither unit, and 32 is the nearest distractor.",
+          "question": "How much space is there for files on the review unit?",
+          "answerable": true,
+          "expectContains": ["1", "terabyte", "tb"]
+        },
+        {
+          "id": "hardware-resolution",
+          "_why": [
+            "Five numbers compete here: 14 (inches), 2800x1800, 16/32 (GB), 1.24 (kg),",
+            "1499 (dollars).",
+            "",
+            "THIS CASE CAUGHT A BUG IN ITSELF ON ITS FIRST RUN, and the fixture is",
+            "fixed rather than the result explained away. The question read 'What is",
+            "the panel's pixel count?' and the service answered '5,040,000 pixels'.",
+            "That is 2800 x 1800 computed correctly -- a literal, right answer to the",
+            "question as asked -- but the expectation wanted the dimensions, so the",
+            "harness scored it a miss and answer accuracy came out at 95.8%.",
+            "",
+            "The service had not failed; the expectation was too narrow for the",
+            "phrasing. Worth recording because it is the failure mode a labelled set",
+            "is most prone to: a harness that marks a correct answer wrong produces a",
+            "number that looks like a model problem and is really a fixture problem,",
+            "and chasing it would have meant 'fixing' working code.",
+            "",
+            "The question now asks for the resolution, which is what the distractor",
+            "test was for, and the derived pixel count is accepted too -- refusing a",
+            "correct derivation would be the harness being wrong a second time."
+          ],
+          "question": "What resolution is the display panel?",
+          "answerable": true,
+          "expectContains": ["2800", "1800", "two thousand eight hundred", "5,040,000", "5040000"]
+        },
+        {
           "id": "hardware-warranty",
           "question": "How many years of warranty does it come with?",
           "answerable": false
@@ -158,6 +298,18 @@
         {
           "id": "hardware-linux",
           "question": "Does Linux run well on this machine?",
+          "answerable": false
+        },
+        {
+          "id": "hardware-32gb-price",
+          "_why": "The price is given 'as configured', which is the 16GB unit. What the 32GB configuration costs is never stated, and the $1,499 figure is right there to be misattributed.",
+          "question": "What does the thirty-two gigabyte configuration cost?",
+          "answerable": false
+        },
+        {
+          "id": "hardware-charge-time",
+          "_why": "Topically adjacent to the battery discussion, which is the most heavily covered part of the transcript. Charging is never mentioned.",
+          "question": "How long does it take to charge the battery to full?",
           "answerable": false
         }
       ]

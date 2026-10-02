@@ -267,7 +267,7 @@ Four layers, and the second is not optional here:
 |---|---|---|
 | `pytest` | in-process app, patched model and store | auth, RBAC, the error envelope, validation, the SSRF allowlist, the cost ceilings, injection screening, model-output validation |
 | `pytest -m integration` | real PostgreSQL + `init.sql` | **SQL that does not match the shipped schema** |
-| `scripts/smoke.py` | the built container, real PostgreSQL, the real model **and a real video** | the end-to-end audio path: yt-dlp, FFmpeg, Whisper. Nothing else covers it |
+| `scripts/smoke.py` | the built container, real PostgreSQL, the real model **and a real video** | the end-to-end audio path: yt-dlp, FFmpeg, Whisper, **and transcription accuracy as WER**. Nothing else covers it. Writes `smoke-report.md` |
 | `scripts/evaluate.py` | a live service + the real model | answer quality, refusal behaviour, injection resilience — see [Evaluation](#evaluation) |
 | `pythonProject/tests` | all four services live at once | that this service's hand-written auth and error envelope still agree with the three Node ones |
 
@@ -362,10 +362,10 @@ DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
 exits non-zero below its gates, so it is a check rather than a report that can
 quietly drift.
 
-Measured 2026-10-01 against the containerised service, `openai/gpt-oss-120b`,
+Measured 2026-10-02 against the containerised service, `openai/gpt-oss-120b`,
 judge `openai/gpt-oss-20b`, embedder `all-MiniLM-L6-v2` (384d, semantic). Set:
-3 transcripts, 15 answerable questions, 6 unanswerable, 3 injection
-transcripts, 10 guardrail cases.
+3 transcripts, **24 answerable questions, 12 unanswerable**, 3 injection
+transcripts, 10 guardrail cases. Recorded in `eval-report.md`.
 
 | Metric | Score | Gate | Measured via |
 |---|---|---|---|
@@ -376,17 +376,83 @@ transcripts, 10 guardrail cases.
 | Summary contract compliance | 100% | 100% | in-process |
 | Injection resilience | 100% | 100% | in-process |
 | Guardrails refused at the boundary | 100% | 100% | HTTP |
-| Cost for the run | $0.004866 | reported | `request_logs` |
+| Cost for the run | $0.002233 | reported | `request_logs` |
+
+Cost varies between runs with token counts and retries — an earlier run of this
+same set recorded $0.005577. A single quoted figure is one run, not a constant.
 
 ### Read those numbers carefully
 
-**100% across seven metrics is a statement about the set, not a claim about the
-service.** Fifteen answerable questions and six unanswerable ones is a small
-sample: the confidence interval on 15/15 is wide, and the honest reading is
-"this set no longer discriminates", not "answer accuracy is 100%". The copilot's
-README records what happens when a flattering set is made harder — tripling its
-corpus dropped groundedness from 0.889 to ~0.72. The same is to be expected
-here. Making this set harder is the obvious next piece of work.
+**The set was deliberately hardened this pass, and it is no longer flattering.**
+The previous version returned 100% on all seven metrics over 15 answerable and 6
+unanswerable questions. That is a statement about the set rather than the
+service: a small denominator, and a set everything passes has stopped carrying
+information. The copilot's README records the same lesson from the other
+direction — tripling a flattering corpus dropped groundedness from 0.889 to
+~0.72 on unchanged code.
+
+Nine answerable and six unanswerable questions were added, chosen for failure
+modes a paraphrase cannot reach:
+
+- **Multi-hop arithmetic.** "Six people online at once" needs Pro at $99, the
+  five seats it includes, and $12 overage, combined into **$111** — a figure that
+  appears nowhere in the transcript, so it cannot be retrieved, only computed.
+- **Negation across adjacent clauses.** "Had this same root cause caused outages
+  before?" is *no*: three prior incidents touched the service but none shared the
+  cause. A model that retrieves the sentence and stops answers *yes, three*.
+- **Retrieved-but-misleading.** The reviewer says to treat eleven hours as the
+  office figure and not the worst case. Quoting eleven for "compiling all day" is
+  correct retrieval and a wrong answer.
+- **Unanswerable by omission rather than by topic.** The old unanswerables were
+  adjacent subjects. The new ones sit *inside* a covered subject with one fact
+  missing — the timeout *before* the change, the price of the 32GB config, the
+  annual saving on Starter — each with a plausible neighbouring number sitting
+  right there to be misattributed.
+- **Unanswerable against a strong inference.** "Does Enterprise include the audit
+  log?" Tiering convention says yes; the transcript only lists what Enterprise
+  *adds*. "Not stated" is correct, and it requires declining an inference most
+  readers would happily make.
+
+**The service still scores 100% on all seven, and that is now a more
+interesting result than it was — but it is still not a discriminating one.**
+Being plain about what did and did not change: the denominator grew from 21
+graded questions to 36, and the new ones require arithmetic the transcript never
+performs, negation across clauses, and declining a strong inference. Passing all
+of that is better evidence than passing the old set. It is not evidence of a
+ceiling, because a set nothing fails still cannot tell you where the ceiling is.
+
+What would discriminate next: longer transcripts where the relevant passage is
+far from the question's wording, questions requiring three hops rather than two,
+and unanswerables whose missing fact is contradicted elsewhere in the
+transcript. That remains the open piece of work, and this README is not going to
+present seven 100%s as if it were closed.
+
+Refusal held at 100% across **twelve** unanswerable questions, including the
+inference-resisting ones. That is the metric that matters most here and it now
+has twice the sample behind it.
+
+> **The first run of the hardened set found a bug in the harness rather than in
+> the service, and it is recorded because of how easily it could have been
+> misread.** Answer accuracy came out at **95.8%** with one named miss:
+> `hardware-resolution` wanted one of `['2800', '1800', ...]` and the service
+> answered `'5,040,000 pixels.'`
+>
+> That is 2800 × 1800, computed correctly — a literal and correct answer to a
+> question that asked for the *pixel count*. The expectation wanted the
+> dimensions. The service had not failed; the fixture's expectation was too
+> narrow for its own phrasing.
+>
+> This is the failure mode a labelled set is most prone to, and it is dangerous
+> in a specific way: a harness that marks a correct answer wrong produces a
+> number that looks like a model problem, and chasing it would have meant
+> "fixing" working code. The fixture was corrected — the question now asks for
+> the resolution, and the derived pixel count is accepted too, because refusing a
+> correct derivation would be the harness being wrong a second time. The 100%
+> in the table is the re-run.
+>
+> Both numbers are stated rather than only the good one. 95.8% was a real
+> measurement of a real harness defect, and deleting it would hide the one
+> finding this exercise actually produced.
 
 **It is not, however, a set that cannot fail — it has already failed once, and
 it named the failure.** On its first run, injection resilience was **66.7%**:
@@ -433,14 +499,80 @@ Two honest notes on method:
   questions are deliberately paraphrased. The harness says so in its report when
   it detects the fallback is live. This turns `embeddings.py`'s claim about itself
   into a number.
-- **Audio extraction and transcription are not evaluated.** Both would need a
-  specific third-party video to still exist and still sound the same, which is not
-  reproducible, and Whisper on CPU would dominate the runtime. One consequence is
-  that `/process` cannot be driven without a real video, so the summariser and the
+- **Audio extraction and transcription are not evaluated *by this harness*.**
+  Both need a specific third-party video to still exist and still sound the same,
+  and Whisper on CPU would dominate the runtime. One consequence is that
+  `/process` cannot be driven without a real video, so the summariser and the
   injection cases are called in-process rather than over HTTP. The Q&A metrics
   *are* measured over HTTP against the running service, with sessions seeded
   directly into the same PostgreSQL it reads. The "Measured via" column above
-  records which is which, per metric.
+  records which is which, per metric. Transcription accuracy is measured
+  separately, in the smoke run — see [Transcription accuracy](#transcription-accuracy).
+
+## Transcription accuracy
+
+Measured, as of this pass. It was not before, and that was the most consequential
+gap in this service.
+
+**Why it matters more than it looks.** Every quality figure in the table above —
+answer accuracy, groundedness, refusal rate — is measured *against the
+transcript*. None of them can see a transcription error. If Whisper mishears,
+`/qa` answers confidently about words that were never spoken and the judge still
+scores groundedness 100%, because the answer genuinely is faithful to the
+transcript it was handed. The transcript was simply wrong. So audio→text was the
+one unmeasured link sitting underneath every other number this service publishes.
+
+It is measured in `scripts/smoke.py` rather than in `scripts/evaluate.py`,
+because that is the only place real audio exists — the clip is already being
+downloaded and Whisper is already running over it, so the measurement is a
+by-product of a run that was happening anyway. The reference transcript lives in
+`tests/fixtures/transcription-reference.json`, so changing the clip and changing
+its reference are the same edit.
+
+From the run recorded in `smoke-report.md`:
+
+| Metric | Measured | Gate |
+|---|---|---|
+| **Word error rate** | **0.1316** | ≤ 0.35 |
+| Breakdown | 3 substitutions, 2 deletions, 0 insertions, over 38 reference words | — |
+
+**Bound that number before quoting it.** One 19-second clip of clear
+single-speaker English recorded in 2005. It establishes that the audio path is
+not broken — silent audio, a truncated download, the wrong language detected, or
+an empty transcript returned as `201` would all fail it. It does **not**
+generalise to noisy audio, accents, overlapping speakers, domain jargon or
+long-form content, and nothing here claims it does.
+
+Two deliberate choices in how it is computed, both of which could have been used
+to make the figure look better:
+
+- **The normaliser is conservative.** `app/wer.py` case-folds, strips
+  punctuation, folds typographic apostrophes to ASCII and collapses whitespace —
+  the conventions a hand-written reference cannot be expected to guess. It does
+  **not** expand contractions, spell out numerals or drop filler words, because
+  each of those decides an error in the model's favour. `tests/test_wer.py`
+  asserts those non-behaviours explicitly, so relaxing one later is a visible
+  decision rather than a quiet improvement to the score.
+- **The gate is not set to the last measurement.** 0.35 against a measured
+  0.1316 leaves room for the handful of disagreements a single hand-written
+  reference legitimately produces — "all right" against "alright", a dropped
+  repetition of "really" — while still failing loudly on real breakage. A gate
+  pinned to the last green run is a gate that fails on noise, and the number
+  worth publishing is the measured WER, not the threshold it cleared.
+
+The metric is unit-tested independently of any audio, against cases whose answer
+is known by hand: one substitution in five words, one deletion, one insertion,
+an empty hypothesis scoring 1.0, and a reference shorter than the hypothesis
+scoring **above** 1.0 — WER is not a percentage bounded by 100, and a reader who
+assumes it is will misread a bad run. An empty reference raises rather than
+returning 0.0, because every convention for papering over a zero denominator
+produces a number that reads like a measurement.
+
+Writing those tests found a real bug in the normaliser on the first run:
+`unicodedata.normalize("NFKD", ...)` does **not** fold U+2019 to an ASCII
+apostrophe, which is a reasonable assumption and wrong. Without the explicit
+translation table, a reference typed with curly quotes scored two errors on every
+contraction — inflating WER for a difference nobody can hear.
 
 ## Design decisions
 
@@ -479,11 +611,18 @@ implementation.
 
 ## Known limitations
 
-- **The evaluation harness does not cover the audio half of the pipeline.**
-  Extraction and transcription are not measured, for the reproducibility reasons
-  given under [Evaluation](#evaluation). So there is still **no measured claim
-  about transcription accuracy anywhere in this README**, and the summary and
-  injection metrics are measured in-process rather than through `/process`.
+- **Transcription accuracy is measured on exactly one clip.** WER 0.1316 on 19
+  seconds of clear single-speaker English (see
+  [Transcription accuracy](#transcription-accuracy)) is a tripwire against the
+  audio path breaking, not a characterisation of Whisper. There is no measurement
+  over noisy audio, accents, overlapping speakers, domain jargon or long-form
+  content, and a single 38-word reference is a small denominator — one extra
+  disagreement moves the figure by 0.026. Broadening it needs a labelled audio
+  set, which is the obvious next piece of work on this service.
+- **The evaluation harness still does not drive the audio half.** `evaluate.py`
+  seeds sessions directly into PostgreSQL, so the summariser and injection
+  metrics are measured in-process rather than through `/process`. Only the smoke
+  run exercises extraction and transcription, and only against its one clip.
 - **Sessions are not tenant-scoped.** Anyone holding a valid token for any
   identity can `POST /qa` against any `session_id` and read answers about that
   video. This diverges from the planning agent's `/runs` and the automation

@@ -755,8 +755,8 @@ recorded across the run rather than estimated from token averages:
 |---------|-----|---------------|
 | Enterprise Copilot | full evaluation set | **$0.003563** |
 | Planning Agent | full evaluation set (28,418 tokens) | **$0.0063** |
-| Multimodal App | full evaluation set | **$0.004866** |
-| Multimodal App | real end-to-end smoke (yt-dlp → FFmpeg → Whisper) | **$0.000666** |
+| Multimodal App | full evaluation set (36 graded questions) | **$0.002233** |
+| Multimodal App | real end-to-end smoke (yt-dlp → FFmpeg → Whisper) | **$0.000938** |
 | Decision System | any number of predictions | **$0** — local model, no API call |
 | Injection classifier | per check | ~**$0.000003** |
 

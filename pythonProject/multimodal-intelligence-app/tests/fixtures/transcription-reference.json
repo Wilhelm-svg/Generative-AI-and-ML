@@ -1,0 +1,46 @@
+{
+  "_comment": [
+    "Reference transcript for the clip scripts/smoke.py downloads, so that word",
+    "error rate can be measured over the real audio path instead of being left",
+    "as the one unmeasured stage underneath every other quality figure.",
+    "",
+    "Bound the claim before reading the number. This is ONE clip, 19 seconds of",
+    "clear single-speaker English recorded in 2005. A WER measured on it says",
+    "'the audio path is not catastrophically broken'. It does not generalise to",
+    "noisy audio, accents, overlapping speakers, domain jargon or long-form",
+    "content, and the README does not claim it does.",
+    "",
+    "The reference is the spoken words only: no speaker labels, no timestamps,",
+    "no sound events. Normalisation in app/wer.py handles casing and",
+    "punctuation, so those are written naturally here rather than pre-folded.",
+    "",
+    "If this fixture ever disagrees with the audio, fix the fixture — the clip",
+    "is the ground truth, not this file."
+  ],
+
+  "videoId": "jNQXAC9IVRw",
+  "videoUrl": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+  "title": "Me at the zoo",
+  "durationSeconds": 19,
+  "language": "en",
+
+  "reference": "All right, so here we are in front of the elephants. The cool thing about these guys is that they have really, really, really long trunks. And that's cool. And that's pretty much all there is to say.",
+
+  "gate": {
+    "maxWer": 0.35,
+    "_rationale": [
+      "A tripwire, not a quality bar, and set from what the metric is for rather",
+      "than from a published benchmark. Whisper-base on clean short English is",
+      "ordinarily well under this, so 0.35 leaves room for the handful of",
+      "disagreements a single hand-written reference legitimately produces --",
+      "'all right' against 'alright', a dropped repetition of 'really' -- while",
+      "still failing loudly on the breakages that actually occur: silent audio,",
+      "a truncated download, the wrong language detected, or an empty transcript",
+      "returned as success.",
+      "",
+      "Deliberately NOT tightened to the figure a green run produces. A gate set",
+      "to the last measurement is a gate that fails on noise, and the honest",
+      "number to publish is the measured WER, not the threshold it cleared."
+    ]
+  }
+}
