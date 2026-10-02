@@ -69,22 +69,26 @@ const MAX_HALLUCINATION_PCT = 5.0;
 /**
  * Whether the retrieval figures from this run describe semantic search.
  *
- * `app/embeddings.ts` degrades to a hash-based vector when no embeddings
+ * `src/embeddings.ts` degrades to a hash-based vector when no embeddings
  * provider is configured, and a hash places strings near each other when they
  * share characters — so it scores "Python" against "Pythagoras" highly and
  * against "Guido van Rossum" at chance. The labelled queries here are
  * deliberately paraphrased so they do not share wording with the source
  * passage, which is exactly the case a lexical embedder cannot serve.
  *
- * The harness already printed the provider name. What it did not do is draw the
- * consequence: precision and recall measured over the fallback are not
- * comparable to figures measured with a real provider, and the recall gate was
- * applied identically in both regimes. A run on the fallback could therefore
- * fail for an environmental reason and look like a retrieval regression — or, if
- * the floor were ever lowered to accommodate it, pass a semantic run that had
- * genuinely regressed.
+ * Read from `/status`, which publishes `embeddingSemantic` because the Embedder
+ * interface now declares it. The first version of this check regex-matched the
+ * provider *name* for "lexical", which made the correctness of a published
+ * metric depend on a string that exists for logging — a new provider named
+ * something innocuous would have been scored and gated as semantic without
+ * anyone choosing that.
+ *
+ * Defaults to **false** when the field is absent. An older container that does
+ * not report it gets the conservative regime: retrieval reported, not gated.
+ * The alternative default would silently enforce semantic floors against an
+ * unknown embedder.
  */
-const isSemantic = (provider) => !/lexical|hash|fallback/i.test(String(provider ?? ""));
+const isSemantic = (status) => status?.embeddingSemantic === true;
 
 /**
  * Always leave a readable artefact, including on failure: a harness that dies
@@ -232,7 +236,7 @@ const evaluation = await request("GET", "/eval", undefined, token);
 emit("");
 emit(`# RAG evaluation — ${new Date().toISOString()}`);
 emit("");
-const semantic = isSemantic(status.embeddingProvider);
+const semantic = isSemantic(status);
 
 emit(`Model: \`${status.model}\`   Embeddings: \`${status.embeddingProvider}\` (${status.embeddingDimensions}d)`);
 emit(

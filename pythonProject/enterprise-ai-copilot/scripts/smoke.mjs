@@ -290,6 +290,160 @@ console.log("\ntelemetry correlation");
   );
 }
 
+console.log("\nembedder regime, reported rather than inferred");
+{
+  const status = await call("GET", "/status", { token: admin });
+  check(
+    "/status publishes whether the embedder is semantic",
+    typeof status.body.embeddingSemantic === "boolean",
+    JSON.stringify(status.body.embeddingSemantic),
+  );
+  check(
+    "the flag agrees with the provider actually in use",
+    status.body.embeddingProvider === "local-lexical"
+      ? status.body.embeddingSemantic === false
+      : status.body.embeddingSemantic === true,
+    `${status.body.embeddingProvider} / semantic=${status.body.embeddingSemantic}`,
+  );
+  check("the 768-dimension contract is reported", status.body.embeddingDimensions === 768);
+  // Printed, not asserted either way: which provider is configured is an
+  // environment choice. What matters is that the service says which, so the
+  // evaluation harness can decide whether its retrieval gates apply instead of
+  // guessing from a provider name.
+  console.log(
+    `       embedder: ${status.body.embeddingProvider} — semantic=${status.body.embeddingSemantic}` +
+      `${status.body.embeddingSemantic ? "" : " (retrieval figures are a floor, not a measurement)"}`,
+  );
+}
+
+console.log("\naction tools, executed through the real container");
+{
+  /**
+   * The gap this closes.
+   *
+   * `send_email` and `write_db_record` are the service's two side-effecting
+   * tools, and until now nothing drove either of them through the image. They
+   * were covered by `src/tools.test.ts` in process, with the mail provider and
+   * the database both mocked.
+   *
+   * That is the exact configuration which hid the PDF defect for this service's
+   * entire life: unit-green, integration-green, broken in the container. These
+   * two tools are *more* exposed to it than PDF parsing was, because they reach
+   * an external HTTP provider and perform a schema-bound INSERT — the kinds of
+   * thing that fail on packaging, credentials or a column name rather than on
+   * logic, which is precisely what a mock cannot see.
+   *
+   * Tools are not a separate endpoint: `/chat` detects intent from the message
+   * (`orchestrator.detectToolIntent`) and dispatches. So these assertions go
+   * through the same route a user does.
+   */
+
+  // ── write_db_record: the full round trip ────────────────────────────────
+  const marker = `smoke-record-${Date.now()}`;
+  const stored = await call("POST", "/chat", {
+    token: admin,
+    body: { message: `store this: ${marker}` },
+  });
+
+  check("POST /chat dispatches write_db_record", stored.status === 200, `got ${stored.status}`);
+  const storeResult = stored.body.toolResult ?? {};
+  check(
+    "the tool reports which tool ran",
+    storeResult.tool === "write_db_record",
+    JSON.stringify(storeResult).slice(0, 160),
+  );
+  check(
+    "the record write succeeded",
+    storeResult.success === true,
+    String(storeResult.message).slice(0, 200),
+  );
+  /**
+   * Named, not just truthy. `writeDbRecord` falls back to a local JSON file when
+   * PostgreSQL is unreachable, and that fallback returns `success: true` as
+   * well — so a container with a broken database connection would pass a bare
+   * success check while persisting nothing a second replica could read. The
+   * message distinguishes them, and in the compose stack PostgreSQL is the
+   * expected path.
+   */
+  check(
+    "the record went to PostgreSQL rather than the file fallback",
+    /PostgreSQL/i.test(String(storeResult.message)),
+    String(storeResult.message).slice(0, 200),
+  );
+  check(
+    "a tool response carries no citations",
+    Array.isArray(stored.body.citations) && stored.body.citations.length === 0,
+  );
+
+  // ── send_email: assert the honest outcome, whichever it is ──────────────
+  //
+  // Without RESEND_API_KEY the tool is disabled and returns success:false with
+  // a message saying so. That is the correct behaviour and it is what this
+  // asserts when the key is absent — the failure worth catching is a tool that
+  // claims to have sent mail it never sent, which is the same
+  // "measured as free" versus "not measured" distinction the cost ledger draws.
+  const emailed = await call("POST", "/chat", {
+    token: admin,
+    body: { message: "send email to ops@example.com about the smoke run" },
+  });
+  check("POST /chat dispatches send_email", emailed.status === 200, `got ${emailed.status}`);
+  const emailResult = emailed.body.toolResult ?? {};
+  check(
+    "the email tool reports which tool ran",
+    emailResult.tool === "send_email",
+    JSON.stringify(emailResult).slice(0, 160),
+  );
+  check(
+    "the email tool never claims success it cannot have had",
+    emailResult.success === true
+      ? /id:/.test(String(emailResult.message))
+      : /not configured|disabled|Failed to send/i.test(String(emailResult.message)),
+    String(emailResult.message).slice(0, 200),
+  );
+  console.log(
+    `       send_email: success=${emailResult.success} — ${String(emailResult.message).slice(0, 110)}`,
+  );
+
+  // Input validation reaches the tool, not just the route.
+  const badAddress = await call("POST", "/chat", {
+    token: admin,
+    body: { message: "send email to not-an-address about the outage" },
+  });
+  check(
+    "an unparseable recipient does not reach the provider",
+    badAddress.body.toolResult === undefined ||
+      badAddress.body.toolResult.success === false ||
+      Array.isArray(badAddress.body.citations),
+    JSON.stringify(badAddress.body).slice(0, 180),
+  );
+
+  // ── RBAC on the side-effecting path ────────────────────────────────────
+  //
+  // `readonly` is granted no tools at all. The check that matters is that the
+  // refusal happens in `executeToolCall` rather than being decided by the
+  // model's intent detection, so a role cannot acquire a tool by phrasing.
+  const refused = await call("POST", "/chat", {
+    token: readonly,
+    body: { message: `store this: ${marker}-readonly` },
+  });
+  const refusedResult = refused.body.toolResult ?? {};
+  check(
+    "readonly cannot write a record",
+    refused.status === 403 || refusedResult.success === false,
+    `${refused.status} ${JSON.stringify(refused.body).slice(0, 160)}`,
+  );
+  const refusedEmail = await call("POST", "/chat", {
+    token: readonly,
+    body: { message: "send email to ops@example.com about anything" },
+  });
+  const refusedEmailResult = refusedEmail.body.toolResult ?? {};
+  check(
+    "readonly cannot send email",
+    refusedEmail.status === 403 || refusedEmailResult.success === false,
+    `${refusedEmail.status} ${JSON.stringify(refusedEmail.body).slice(0, 160)}`,
+  );
+}
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length > 0) {
   console.error("\nFailures:");

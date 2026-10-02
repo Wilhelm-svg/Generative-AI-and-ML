@@ -319,6 +319,7 @@ describe("embedding contract enforcement during ingest", () => {
     // instead of surfacing a raw dimension error from the driver.
     const wrongWidth = {
       name: "broken",
+      semantic: false,
       dimensions: 768,
       maxCosineDistance: 0.75,
       embed: async () => new Array<number>(384).fill(0.1),
@@ -341,6 +342,7 @@ describe("embedding contract enforcement during ingest", () => {
     // return confident nonsense.
     const shortCount = {
       name: "short",
+      semantic: false,
       dimensions: 768,
       maxCosineDistance: 0.75,
       embed: async () => new Array<number>(768).fill(0.1),

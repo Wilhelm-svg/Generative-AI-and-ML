@@ -605,9 +605,10 @@ npm run build
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration
 
-# 44 HTTP contract assertions against the running container, including a real
-# PDF upload — the one check a unit test cannot make, because it verifies pdf.js
-# can find its bundled fonts under the image's production-only layout.
+# 58 HTTP contract assertions against the running container, including a real
+# PDF upload and both side-effecting tools — the checks a unit test cannot make,
+# because they verify behaviour that depends on the image's layout, its
+# installed native binaries and a live database rather than on logic.
 docker compose up -d postgres redis enterprise-ai-copilot   # from pythonProject/
 npm run smoke
 ```
@@ -718,6 +719,26 @@ action the user cannot fix.
 
 ## Known limitations
 
+- **Semantic retrieval has never been measured.** Every retrieval figure for this
+  service, including the historical 0.941, was produced by the `local-lexical`
+  fallback — a feature-hashing projection that matches shared characters, not
+  meaning. The hybrid architecture's keyword leg is therefore measured and its
+  vector leg is not, which for a service whose headline is hybrid search is the
+  gap that matters most. Closing it needs an `EMBEDDINGS_BASE_URL` pointing at
+  any OpenAI-compatible 768-dimension endpoint; the harness is ready for it and
+  will enforce the retrieval gates once the embedder reports itself semantic.
+  Until then the figures are labelled as a floor, in the report and here.
+- **The action tools were unit-tested only until this pass.** `send_email` and
+  `write_db_record` are the two side-effecting tools, and nothing drove either
+  through the image — `src/tools.test.ts` covered them in process with the mail
+  provider and the database mocked. That is the same configuration that hid the
+  PDF defect below, and these two are more exposed to it, because they reach an
+  external HTTP provider and perform a schema-bound `INSERT`: failures of
+  packaging, credentials or a column name, none of which a mock can see. The
+  smoke run now dispatches both through `/chat`, asserts the record reaches
+  **PostgreSQL specifically** rather than the local-file fallback that also
+  returns `success: true`, asserts the email tool never claims a success it
+  cannot have had, and asserts `readonly` is refused both.
 - **PDF ingest was broken in the shipped image until this pass, and nothing but
   the smoke run could have found it.** Two defects stacked. First, `npm ci`
   installs strictly from the lockfile, and the lockfile — generated on Windows —

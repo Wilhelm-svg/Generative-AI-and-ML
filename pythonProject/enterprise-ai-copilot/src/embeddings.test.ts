@@ -198,3 +198,58 @@ describe("remote embedder", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("the semantic flag is declared, not inferred", () => {
+  /**
+   * Why this matters more than it looks.
+   *
+   * Every retrieval figure this service publishes depends on which provider was
+   * live: the fallback matches shared characters while the evaluation queries
+   * are deliberately paraphrased, so precision and recall mean different things
+   * in the two regimes. `scripts/evaluate.mjs` therefore enforces its retrieval
+   * gates only when the embedder is semantic.
+   *
+   * It used to determine that by regex-matching the provider *name* for
+   * "lexical". That made the correctness of a gated metric depend on a string
+   * that exists for logging — and a new provider named something innocuous
+   * would have been scored and gated as semantic without anyone deciding so.
+   *
+   * The flag is now a property of the Embedder, which means adding a provider
+   * forces the question to be answered, and these tests fail if either existing
+   * answer is changed by accident.
+   */
+  it("reports the local fallback as not semantic", () => {
+    const embedder = createEmbedder({} as NodeJS.ProcessEnv);
+    expect(embedder.name).toBe("local-lexical");
+    expect(embedder.semantic).toBe(false);
+  });
+
+  it("reports a configured remote endpoint as semantic", () => {
+    const embedder = createEmbedder({
+      EMBEDDINGS_BASE_URL: "http://localhost:11434/v1",
+      EMBEDDINGS_MODEL: "nomic-embed-text-v1.5",
+    } as NodeJS.ProcessEnv);
+    expect(embedder.name).toContain("remote");
+    expect(embedder.semantic).toBe(true);
+  });
+
+  it("treats a blank base URL as absent rather than as a configured provider", () => {
+    // docker-compose forwards unset variables as the empty string, which is how
+    // a whole service once read "" instead of its defaults. A blank value here
+    // must fall back to the lexical embedder and report semantic: false — not
+    // claim a remote provider that was never configured.
+    const embedder = createEmbedder({ EMBEDDINGS_BASE_URL: "" } as NodeJS.ProcessEnv);
+    expect(embedder.semantic).toBe(false);
+    expect(embedder.name).toBe("local-lexical");
+  });
+
+  it("keeps the flag consistent with the 768-dimension contract", () => {
+    // Both providers must satisfy the vector(768) column regardless of regime.
+    for (const env of [
+      {} as NodeJS.ProcessEnv,
+      { EMBEDDINGS_BASE_URL: "http://localhost:11434/v1" } as NodeJS.ProcessEnv,
+    ]) {
+      expect(createEmbedder(env).dimensions).toBe(EMBEDDING_DIMENSIONS);
+    }
+  });
+});

@@ -38,8 +38,28 @@ Set-Content -Path $report -Value "VERIFY enterprise-ai-copilot  $(Get-Date -Form
 # helper would return an array of its own log lines with the exit code appended
 # and every stage would compare unequal to 0.
 function Add-Line($text) {
+  # Console first, file second, and a file that cannot be written must not stop
+  # the run.
+  #
+  # On Windows an editor holding verify-report.txt open locks the stream, and
+  # `Add-Content` then throws "Stream was not readable". That happened during a
+  # real run: every stage had already been appended, the summary had not, and the
+  # file was left recording eight stages with no verdict — the one line anyone
+  # actually reads. Worse, the throw happened *after* the console had printed
+  # PASSED, so the report and the terminal disagreed.
+  #
+  # The console output is the authoritative copy, so a failed append is degraded
+  # output rather than a failed verification.
   Write-Host $text
-  Add-Content -Path $report -Value $text -Encoding utf8
+  try {
+    Add-Content -Path $report -Value $text -Encoding utf8 -ErrorAction Stop
+  } catch {
+    if (-not $script:reportWriteFailed) {
+      $script:reportWriteFailed = $true
+      Write-Host "  [verify] cannot append to $report ($($_.Exception.Message.Trim()))."
+      Write-Host "  [verify] the console output above is complete; the file is not."
+    }
+  }
 }
 
 function Invoke-Stage($name, $scriptBlock) {

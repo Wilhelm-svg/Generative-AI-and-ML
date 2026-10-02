@@ -589,6 +589,16 @@ async function handleStatus(
     service: PROJECT,
     model: deps.model,
     embeddingProvider: deps.embedder.name,
+    /**
+     * Published so the claim is checkable rather than inferred from the name.
+     *
+     * Every retrieval figure depends on which provider was live, and the
+     * evaluation harness previously decided that by regex-matching
+     * `embeddingProvider` for "lexical" — making a published metric's
+     * correctness depend on a string that exists for logging. The harness now
+     * reads this flag.
+     */
+    embeddingSemantic: deps.embedder.semantic,
     embeddingDimensions: deps.embedder.dimensions,
     llmCircuit: circuitState("groq-chat"),
     database: corpus.ok ? "connected" : "unavailable",

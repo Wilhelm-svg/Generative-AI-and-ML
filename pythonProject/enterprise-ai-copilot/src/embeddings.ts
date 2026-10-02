@@ -34,6 +34,22 @@ const MAX_BATCH_SIZE = 32;
 export interface Embedder {
   /** Identifier recorded in logs and returned by /status. */
   readonly name: string;
+  /**
+   * Whether this provider does semantic encoding, declared rather than inferred.
+   *
+   * Every retrieval figure this service publishes depends on which provider was
+   * live, because the fallback matches on shared characters while the evaluation
+   * queries are deliberately paraphrased. The harness therefore has to know the
+   * regime — and it used to work that out by regex-matching the provider *name*
+   * for "lexical", which makes the correctness of a published metric depend on a
+   * string that exists for logging.
+   *
+   * A new provider named something innocuous would have been scored as semantic
+   * and gated as semantic without anyone choosing that. The property is set at
+   * the point where the provider is constructed, so adding one forces the
+   * question to be answered.
+   */
+  readonly semantic: boolean;
   readonly dimensions: number;
   /**
    * Cosine-distance ceiling for a chunk to count as relevant.
@@ -128,6 +144,10 @@ function resolveMaxDistance(env: NodeJS.ProcessEnv, fallback: number): number {
 function createLocalEmbedder(maxCosineDistance: number): Embedder {
   return {
     name: "local-lexical",
+    // Feature-hashing bag-of-ngrams. It captures lexical overlap, which is not
+    // meaning: it scores "Python" against "Pythagoras" highly and against
+    // "Guido van Rossum" at chance.
+    semantic: false,
     dimensions: EMBEDDING_DIMENSIONS,
     maxCosineDistance,
     // Synchronous work behind an async interface: `Promise.resolve` rather than
@@ -223,6 +243,13 @@ function createRemoteEmbedder(
 
   return {
     name: `remote:${model}`,
+    // A configured endpoint is taken to be a real encoder. This is the one
+    // assumption left in the flag: the service cannot inspect what is behind
+    // someone's URL, so pointing EMBEDDINGS_BASE_URL at something that is not a
+    // sentence encoder would be reported as semantic. /status publishes both the
+    // name and this flag so a reader can judge, which is the most the service
+    // can honestly do.
+    semantic: true,
     dimensions: EMBEDDING_DIMENSIONS,
     maxCosineDistance,
     async embed(text) {
