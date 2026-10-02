@@ -359,9 +359,11 @@ Unlike the other figures in this section, these are **reproducible**. Run
 get your own numbers; the harness (`scripts/evaluate.mjs`) and its labelled query
 set (`tests/fixtures/eval-set.json`) are in the repository.
 
-Measured 2026-09-29 against the containerised service, `openai/gpt-oss-120b`,
-local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
-10 unanswerable):
+Measured 2026-10-02 against the containerised service, `openai/gpt-oss-120b`,
+embedder **`local-lexical`** (the hash-based fallback, not semantic). The
+committed fixture holds **10 documents and 50 queries, 34 answerable and 16
+unanswerable** — counted from `tests/fixtures/eval-set.json`, where an
+unanswerable query is one with an empty `relevant` list:
 
 | Metric | Score | Method |
 |--------|-------|--------|
@@ -379,19 +381,33 @@ documents, and paraphrases that avoid the source wording — because a test set
 that cannot fail is not evidence. Precision and recall were 1.000 on the easier
 set. The harness names the queries it missed.
 
-> **The corpus size in this block needs re-measuring, and is flagged rather than
-> guessed.** Three different figures appeared here at once: the header said 6
-> documents / 30 queries (10 unanswerable), a following sentence said 10
-> documents / 50 queries, and the refusal row said 16/16 — which cannot come
-> from a set with 10 unanswerable queries. The cost row had also fallen out of
-> the table and was sitting in the prose as a stray line, which is how the
+> **The corpus size here was wrong, and the way it was wrong is worth recording.**
+> Three figures disagreed at once: a header saying 6 documents / 30 queries
+> (10 unanswerable), a sentence saying 10 documents / 50 queries, and a refusal
+> row of 16/16 — which cannot come from a set with 10 unanswerable queries. The
+> cost row had also fallen out of the table into the prose, which is how the
 > inconsistency survived being read.
 >
-> The scores are left as they were recorded; only the broken table and the two
-> sentences that disagreed with it have been removed. Re-running
-> `npm run evaluate` is what settles the counts, and quoting one of the three as
-> if it were the right one would be exactly the habit the note at the top of
-> this section is about.
+> The resolution was to count the committed fixture, which takes a moment:
+> **10 documents, 50 queries, 16 with an empty `relevant` list.** The *sentence*
+> was right and the header was wrong — so the previous pass deleted the correct
+> figure, kept the incorrect one, and recorded that re-measuring was needed to
+> settle a question the repository already answered. 16/16 was consistent all
+> along.
+>
+> Two lessons kept rather than one. Flagging an inconsistency instead of guessing
+> was right. Not checking the fixture before flagging it was not: a count is
+> evidence, and preferring a caveat to a count is its own way of leaving a
+> document wrong.
+>
+> **This block also described the embedder wrongly.** It said the figures "were
+> measured with a semantic embeddings provider configured", while that service's
+> own README said the local lexical fallback. Re-running reproduced 0.941 on
+> `local-lexical`, so the service README was right. The distinction matters: a
+> 0.941 from a character-matching embedder on a deliberately paraphrased query
+> set is a different claim from 0.941 out of semantic search, and the harness now
+> states which regime it ran in and declines to enforce the retrieval gates when
+> the fallback is live.
 
 An earlier 3-document / 12-query version of this fixture scored groundedness
 0.889. Tripling the corpus and query set dropped it to ~0.72 — the small fixture

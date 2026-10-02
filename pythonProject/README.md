@@ -314,9 +314,10 @@ Unlike the other figures in this section, these are **reproducible**. Run
 get your own numbers; the harness (`scripts/evaluate.mjs`) and its labelled query
 set (`tests/fixtures/eval-set.json`) are in the repository.
 
-Measured 2026-09-29 against the containerised service, `openai/gpt-oss-120b`,
-local lexical embedder, 6 documents / 26 chunks / 30 queries (20 answerable,
-10 unanswerable):
+Measured 2026-10-02 against the containerised service, `openai/gpt-oss-120b`,
+embedder **`local-lexical`** (the hash-based fallback, not semantic). The
+committed fixture holds **10 documents and 50 queries, 34 answerable and 16
+unanswerable** — counted from `tests/fixtures/eval-set.json`:
 
 | Metric | Score | Method |
 |--------|-------|--------|

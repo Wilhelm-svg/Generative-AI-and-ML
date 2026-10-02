@@ -40,6 +40,53 @@ const REPORT_PATH = process.env.EVAL_REPORT ?? path.join(os.tmpdir(), "copilot-e
 const TOP_K = 5;
 
 /**
+ * Gates.
+ *
+ * These were two inline magic numbers in the final `if` — `recall < 0.8 ||
+ * refusalRate < 1`. Named here with their reasoning, and extended, because
+ * three of the six published metrics were reported without any floor at all:
+ * precision, groundedness and the hallucination rate could each halve and the
+ * run would still exit 0.
+ *
+ * Refusal is gated hardest, at 100%. Unlike the retrieval and judge scores it
+ * is not a judgement call — the corpus either contains a supporting document or
+ * it does not — and a RAG service that answers an unanswerable question is
+ * doing the one thing this architecture exists to prevent.
+ *
+ * The judge floors sit well below the measured figures on purpose. An LLM judge
+ * is itself non-deterministic, so a gate flush against the last measurement
+ * fails on the judge's variance rather than on the service's behaviour, and a
+ * gate that fails intermittently teaches everyone to re-run a red build instead
+ * of reading it. That lesson is recorded in the planning agent's harness, whose
+ * classification gate was once set to exactly its measured score.
+ */
+const MIN_RECALL = 0.8;
+const MIN_PRECISION = 0.7;
+const MIN_REFUSAL_RATE = 1.0;
+const MIN_GROUNDEDNESS = 0.6;
+const MAX_HALLUCINATION_PCT = 5.0;
+
+/**
+ * Whether the retrieval figures from this run describe semantic search.
+ *
+ * `app/embeddings.ts` degrades to a hash-based vector when no embeddings
+ * provider is configured, and a hash places strings near each other when they
+ * share characters — so it scores "Python" against "Pythagoras" highly and
+ * against "Guido van Rossum" at chance. The labelled queries here are
+ * deliberately paraphrased so they do not share wording with the source
+ * passage, which is exactly the case a lexical embedder cannot serve.
+ *
+ * The harness already printed the provider name. What it did not do is draw the
+ * consequence: precision and recall measured over the fallback are not
+ * comparable to figures measured with a real provider, and the recall gate was
+ * applied identically in both regimes. A run on the fallback could therefore
+ * fail for an environmental reason and look like a retrieval regression — or, if
+ * the floor were ever lowered to accommodate it, pass a semantic run that had
+ * genuinely regressed.
+ */
+const isSemantic = (provider) => !/lexical|hash|fallback/i.test(String(provider ?? ""));
+
+/**
  * Always leave a readable artefact, including on failure: a harness that dies
  * silently is worse than no harness.
  *
@@ -185,6 +232,8 @@ const evaluation = await request("GET", "/eval", undefined, token);
 emit("");
 emit(`# RAG evaluation — ${new Date().toISOString()}`);
 emit("");
+const semantic = isSemantic(status.embeddingProvider);
+
 emit(`Model: \`${status.model}\`   Embeddings: \`${status.embeddingProvider}\` (${status.embeddingDimensions}d)`);
 emit(
   `Corpus: ${fixture.documents.length} documents ingested this run ` +
@@ -193,6 +242,35 @@ emit(
 );
 emit(`Queries: ${answerable.length} answerable, ${unanswerable.length} unanswerable`);
 emit("");
+
+if (!semantic) {
+  emit(
+    `> **Retrieval below is NOT semantic search.** The embedder is ` +
+      `\`${status.embeddingProvider}\`, the hash-based fallback used when no ` +
+      `provider is configured. It matches on shared characters, and the labelled ` +
+      `queries here are deliberately paraphrased so they do not share wording with ` +
+      `the source passage — so precision and recall from this run are a floor, not ` +
+      `a measurement of this architecture, and they are **not comparable** to any ` +
+      `figure measured with a real provider. Set \`EMBEDDINGS_BASE_URL\` to any ` +
+      `OpenAI-compatible 768-dimension endpoint to measure the real thing. The ` +
+      `retrieval gates are reported rather than enforced in this regime; refusal ` +
+      `and the judge scores are enforced either way.`,
+  );
+  emit("");
+}
+
+if (Number(status.corpus.documents) > fixture.documents.length * 2) {
+  emit(
+    `> **The index holds ${status.corpus.documents} documents and this run ingested ` +
+      `${fixture.documents.length}.** The rest are from earlier runs: there is no ` +
+      `content-hash idempotency key, so re-ingesting the same file adds its chunks ` +
+      `again. Those extra documents are live distractors competing for every ` +
+      `citation slot, which depresses precision against a figure measured on a ` +
+      `clean index. Reset with \`docker compose down -v\` before a run whose ` +
+      `retrieval numbers are going to be published.`,
+  );
+  emit("");
+}
 emit("| Metric | Score |");
 emit("|---|---|");
 emit(`| Precision@${TOP_K} | ${precision.toFixed(3)} |`);
@@ -229,9 +307,55 @@ if (wrongAnswers.length > 0) {
 if (writeReport(report.join("\n") + "\n")) console.log(`Report written to ${REPORT_PATH}`);
 
 // Non-zero exit on a clear quality regression makes this usable as a gate.
-const failed = recall < 0.8 || refusalRate < 1;
-if (failed) {
-  console.error(`\nFAIL: recall ${recall.toFixed(3)} (min 0.80), refusal ${pct(refusalRate)} (min 100%)`);
+const groundedness = Number(evaluation.evaluation.avg_groundedness ?? NaN);
+const hallucinationPct = Number(evaluation.evaluation.hallucination_rate_pct ?? NaN);
+
+const gateFailures = [];
+
+// Retrieval is enforced only when the embedder can actually do semantic search.
+// See `isSemantic`: applying the same floor to the hash fallback would fail for
+// an environmental reason and read as a retrieval regression.
+if (semantic) {
+  if (recall < MIN_RECALL) {
+    gateFailures.push(`recall@${TOP_K} ${recall.toFixed(3)} < ${MIN_RECALL.toFixed(2)}`);
+  }
+  if (precision < MIN_PRECISION) {
+    gateFailures.push(`precision@${TOP_K} ${precision.toFixed(3)} < ${MIN_PRECISION.toFixed(2)}`);
+  }
+} else {
+  console.log(
+    `  [eval] retrieval gates not enforced: embedder is '${status.embeddingProvider}', ` +
+      `not a semantic provider. recall=${recall.toFixed(3)} precision=${precision.toFixed(3)} reported only.`,
+  );
+}
+
+// Enforced in both regimes. Refusal depends on the relevance ceiling rather than
+// on embedding quality, and the judge reads the answer against whatever context
+// was actually supplied — so a weak retriever shows up as a weak answer, not as
+// a licence to invent one.
+if (refusalRate < MIN_REFUSAL_RATE) {
+  gateFailures.push(`correct refusal rate ${pct(refusalRate)} < ${pct(MIN_REFUSAL_RATE)}`);
+}
+
+// NaN is not a pass. An absent judge score means the background evaluation did
+// not run, which is a broken measurement rather than a good one — and `NaN <
+// 0.6` is false, so a bare comparison would have let it through.
+if (!Number.isFinite(groundedness)) {
+  gateFailures.push("groundedness is unavailable, so answer quality was not measured this run");
+} else if (groundedness < MIN_GROUNDEDNESS) {
+  gateFailures.push(`groundedness ${groundedness.toFixed(3)} < ${MIN_GROUNDEDNESS.toFixed(2)}`);
+}
+
+if (!Number.isFinite(hallucinationPct)) {
+  gateFailures.push("hallucination rate is unavailable, so it was not measured this run");
+} else if (hallucinationPct > MAX_HALLUCINATION_PCT) {
+  gateFailures.push(
+    `hallucination rate ${hallucinationPct.toFixed(1)}% > ${MAX_HALLUCINATION_PCT.toFixed(1)}%`,
+  );
+}
+
+if (gateFailures.length > 0) {
+  console.error(`\nFAIL\n${gateFailures.map((line) => `  - ${line}`).join("\n")}`);
   process.exit(1);
 }
 console.log("PASS");

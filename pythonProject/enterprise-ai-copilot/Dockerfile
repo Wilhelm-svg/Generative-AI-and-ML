@@ -45,11 +45,53 @@ COPY tests/package.json ./tests/
 
 # --omit=dev, not the deprecated --only=production. Scoped to this one workspace so
 # the image does not carry its siblings' dependencies.
+#
+# `npm ci` installs strictly from the lockfile, which is the detail that broke PDF
+# parsing in this image for its entire life. `pdfjs-dist` pulls `@napi-rs/canvas`
+# to supply the DOM geometry classes it needs outside a browser, and that package
+# ships its native binary as eleven platform-specific optionalDependencies. npm
+# records in the lockfile only the ones matching the machine that ran the install
+# — this lockfile was generated on Windows, so it held
+# `@napi-rs/canvas-win32-x64-msvc` and nothing else.
+#
+# On Alpine, `npm ci` therefore installed the JS wrapper with no binary behind it,
+# silently, because an unmatched optional dependency is not an error. pdf.js then
+# failed with "DOMMatrix is not defined" on every PDF.
+#
+# The fix is in enterprise-ai-copilot/package.json, which now declares the two
+# musl binaries as direct optionalDependencies so the lockfile records them for
+# every platform. Note that a base-image change would NOT have fixed this: `npm
+# ci` would still have had nothing to install.
 RUN npm ci --omit=dev --ignore-scripts --workspace=enterprise-ai-copilot
 
-# dist/ mirrors the source layout and contains both enterprise-ai-copilot/src
-# and shared/, hence the nested entrypoint path.
-COPY --from=builder /workspace/enterprise-ai-copilot/dist ./dist
+# dist/ goes INSIDE the workspace directory, not beside it, and that placement is
+# load-bearing rather than tidiness.
+#
+# `npm ci --workspace=enterprise-ai-copilot` hoists what it can to
+# /app/node_modules, but it cannot hoist `pdfjs-dist`: that package carries a
+# platform-specific `@napi-rs` optional native dependency, so npm installs it
+# workspace-locally at /app/enterprise-ai-copilot/node_modules/pdfjs-dist.
+#
+# Node resolves bare imports by walking *up* from the importing file looking for
+# node_modules. With dist at /app/dist, the walk from
+# /app/dist/enterprise-ai-copilot/src/vectordb.js goes
+#
+#     /app/dist/enterprise-ai-copilot/node_modules
+#     /app/dist/node_modules
+#     /app/node_modules          <- pg and redis live here, so they resolved
+#
+# and never visits /app/enterprise-ai-copilot/node_modules. So PDF ingest failed
+# in the image with "Cannot find package 'pdfjs-dist'" while every other
+# dependency worked, the build was green, the unit suite was green, and
+# `POST /ingest` returned `unparsable_document` for every PDF a user submitted.
+#
+# Putting dist inside the workspace directory makes the walk pass through both
+# locations: /app/enterprise-ai-copilot/node_modules for the unhoistable
+# package, then /app/node_modules for the hoisted ones.
+#
+# `scripts/smoke.mjs` is the only thing that found this, because it is the only
+# layer that ingests a real PDF through the real image.
+COPY --from=builder /workspace/enterprise-ai-copilot/dist ./enterprise-ai-copilot/dist
 
 # Writable location for the no-database record fallback.
 RUN mkdir -p /app/data && chown -R node:node /app/data
@@ -62,4 +104,4 @@ EXPOSE 4002
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://localhost:4002/health || exit 1
 
-CMD ["node", "dist/enterprise-ai-copilot/src/index.js"]
+CMD ["node", "enterprise-ai-copilot/dist/enterprise-ai-copilot/src/index.js"]

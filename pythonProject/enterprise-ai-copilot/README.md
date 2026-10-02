@@ -430,30 +430,85 @@ labelled query set (`tests/fixtures/eval-set.json`) against a live instance:
 ```bash
 docker compose up -d          # from pythonProject/
 npm run evaluate
+
+# Or the whole gate at once, with a single report. Stages needing a live
+# dependency are SKIPPED with the reason rather than failed, so a green summary
+# never silently means "most of it did not run".
+powershell -ExecutionPolicy Bypass -File verify.ps1
+powershell -ExecutionPolicy Bypass -File verify.ps1 -WithEvaluation
 ```
 
-The fixture holds three policy documents and twelve queries — nine answerable,
-three deliberately unanswerable. Unanswerable queries are scored **separately** as
-a refusal rate rather than averaged into precision, because a system that answers
-them is hallucinating and averaging would hide that. The script exits non-zero
-below its thresholds, so it works as a CI gate.
+> **Reset the index before a run whose retrieval numbers you intend to publish:**
+> `docker compose down -v`. There is no content-hash idempotency key, so
+> re-ingesting the same file adds its chunks again — the index held 71 documents
+> when this was last measured against a fixture of 10, and the surplus are live
+> distractors competing for every citation slot. The harness now warns when the
+> index is more than twice the size of the set it just ingested.
 
-Measured 2026-09-29 against the containerised service with `openai/gpt-oss-120b`
-and the **local lexical** embedder (6 documents, 30 queries — 20 answerable, 10
-unanswerable):
+The fixture holds **10 policy documents and 50 queries — 34 answerable and 16
+deliberately unanswerable**, counted from `tests/fixtures/eval-set.json`, where
+an unanswerable query is one with an empty `relevant` list. Unanswerable queries
+are scored **separately** as a refusal rate rather than averaged into precision,
+because a system that answers them is hallucinating and averaging would hide
+that. The script exits non-zero below its thresholds, so it works as a CI gate.
 
-| Metric | Score |
-|---|---|
-| Recall@5 | 0.941 |
-| Precision@5 | 0.941 |
-| Correct refusal rate | 100.0% (16/16) |
-| Groundedness (LLM judge) | 0.741 |
-| Answer relevance (LLM judge) | 0.791 |
-| Hallucination rate | 0.5% |
-| p95 latency | 1923 ms |
-| Cost for the full run | $0.007486 |
+> **This file previously stated the set's size three different ways in eleven
+> lines** — "three policy documents and twelve queries", then "6 documents, 30
+> queries — 20 answerable, 10 unanswerable", then "10 documents and 50 queries
+> (34 answerable, 16 unanswerable)" — and the platform READMEs carried a fourth.
+> Only the last was right, and counting the committed fixture settles it in a
+> moment. A figure that appears in four places will disagree with itself in four
+> places; the fixture is the only copy that cannot drift.
 
-Measured over **10 documents and 50 queries** (34 answerable, 16 unanswerable).
+Measured 2026-10-02 against the containerised service, `openai/gpt-oss-120b`,
+embedder `local-lexical` (768d), over the full 10-document / 50-query set:
+
+| Metric | Score | Gate |
+|---|---|---|
+| Recall@5 | 0.941 | ≥ 0.80 *(semantic runs only)* |
+| Precision@5 | 0.941 | ≥ 0.70 *(semantic runs only)* |
+| Correct refusal rate | **100.0%** (16/16) | 100% |
+| Groundedness (LLM judge) | 0.750 | ≥ 0.60 |
+| Answer relevance (LLM judge) | 0.783 | reported |
+| Hallucination rate | 1.5% | ≤ 5.0% |
+| p95 latency (service, all time) | 2160 ms | reported |
+| Cost for this run | $0.007382 | reported |
+
+**Read the retrieval rows with their caveat.** This run used the hash-based
+fallback embedder, which matches on shared characters — and the queries here are
+deliberately paraphrased so they do *not* share wording with the passage that
+answers them. So 0.912 is a floor for this architecture, not a measurement of it,
+and the harness now says so in its own report and declines to enforce the
+retrieval gates in that regime. Configure `EMBEDDINGS_BASE_URL` against any
+OpenAI-compatible 768-dimension endpoint to measure semantic retrieval.
+
+The misses are named in the report, and they are the same shape every time — a
+paraphrase sharing no vocabulary with the passage that answers it, which is
+exactly what a character-matching embedder cannot serve:
+
+```
+- "Is MFA required for internet-facing systems?"    expected security.txt, got nothing
+- "Who do I tell if I get a suspicious message?"    expected security.txt, got nothing
+```
+
+**Retrieval varies between runs on an unreset index.** An earlier run the same
+day scored 0.912 with three misses, the extra one being "What mileage rate
+applies to agency staff?" — the index had accumulated more distractors by then.
+Two runs, two figures, same code. That is the argument for `docker compose
+down -v` before publishing a retrieval number, and the reason the harness now
+warns when the index is more than twice the size of the set it ingested.
+
+> **Which embedder produced the published 0.941 was contradicted between two
+> documents, and this run settles it.** This file said "the **local lexical**
+> embedder"; the platform README said the figures "were measured with a semantic
+> embeddings provider configured". Those cannot both be true, and the difference
+> decides whether 0.941 is a decent result or a mediocre one.
+>
+> Re-running reproduced **exactly 0.941 on `local-lexical`**, so this file was
+> right and the platform README was wrong — now corrected there. The honest
+> reading of 0.941 is therefore that it is a *lexical* score on a paraphrased
+> set, which is better than expected and still not a measurement of semantic
+> retrieval. The gates reflect that: they do not fire in this regime.
 
 > **These numbers used to be 1.000 and 1.000, and that was a criticism of the test
 > set rather than a compliment to the retriever.** Every answerable query was a
@@ -570,7 +625,17 @@ entire unit and integration suite crash-looped on startup because it could not
 resolve its database host — a failure invisible to any in-process test.
 
 Coverage is enforced in CI at 98% statements / 91% branches / 97% functions / 99%
-lines; the suite sits at **98.6 / 91.9 / 97.6 / 99.6**. Thresholds are set just
+lines; the suite sits at **98.6–98.7 / 91.9–92.3 / 97.6 / 99.6** across repeated
+runs.
+
+A range rather than a point, because two consecutive runs of an unchanged suite
+measured 98.60 / 91.93 / 97.56 / 99.57 and 98.72 / 92.33 / 97.56 / 99.57 — one
+statement and two branches are timing- or environment-dependent. The planning
+agent's suite behaves the same way. The floors sit below the *bottom* of that
+range rather than below its midpoint, which is the detail that matters the next
+time somebody tightens a threshold to whatever the last green run printed.
+
+Thresholds are set just
 under the achieved numbers on purpose — one set far below never fires, and one set
 above fails the build until somebody lowers it. `src/index.ts` is excluded because
 it starts a server on import.
@@ -653,6 +718,24 @@ action the user cannot fix.
 
 ## Known limitations
 
+- **PDF ingest was broken in the shipped image until this pass, and nothing but
+  the smoke run could have found it.** Two defects stacked. First, `npm ci`
+  installs strictly from the lockfile, and the lockfile — generated on Windows —
+  recorded only `@napi-rs/canvas-win32-x64-msvc` of the eleven platform binaries
+  `pdfjs-dist` needs for its DOM geometry classes. On Alpine that installed the
+  JS wrapper with no binary behind it, silently, because an unmatched optional
+  dependency is not an error, and pdf.js failed with `DOMMatrix is not defined`.
+  Second, even once resolvable, `pdfjs-dist` cannot be hoisted to
+  `/app/node_modules` precisely *because* it carries a platform-specific native
+  dependency — so it sat in the workspace's own `node_modules` while the compiled
+  output sat at `/app/dist`, and Node's upward resolution never visits a sibling
+  directory. `pg` and `redis` worked throughout because they hoist.
+  Both are fixed: the musl binaries are declared as direct
+  `optionalDependencies` so the lockfile records them for every platform, and
+  `dist` is copied inside the workspace directory. The build, the 230-test unit
+  suite and the integration suite were green for the entire time this was broken.
+  A base-image change would not have fixed it — `npm ci` would still have had
+  nothing to install.
 - **Regex injection detection.** Pattern matching catches common phrasings and
   will miss obfuscated or novel ones. Groq now serves
   `meta-llama/llama-prompt-guard-2-86m`, a dedicated classifier, which would be
