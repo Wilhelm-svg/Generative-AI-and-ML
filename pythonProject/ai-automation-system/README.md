@@ -446,14 +446,14 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 powershell -ExecutionPolicy Bypass -File verify.ps1 -WithEvaluation
 
 # Or the individual stages:
-npm test              # 165 unit tests, no external dependencies
+npm test              # 166 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint
 npm run format:check
 npm run build
 
-# 15 integration tests against real Postgres and the shipped schema.
+# 18 integration tests against real Postgres and the shipped schema.
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration
 

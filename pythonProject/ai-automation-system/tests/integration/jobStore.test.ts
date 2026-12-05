@@ -313,7 +313,83 @@ describeIfDb("PgJobStore against the shipped schema", () => {
     });
     await expect(store.claimJob(created.job_id)).resolves.toBeDefined();
     await expect(store.failJob(created.job_id, "x", { retryable: false })).resolves.toBeDefined();
-    await expect(store.completeJob(created.job_id, output(1))).resolves.toBeDefined();
+
+    const other = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "x",
+    });
+    await store.claimJob(other.job_id);
+    await expect(store.completeJob(other.job_id, output(1))).resolves.toBeDefined();
+  });
+
+  it("returns a pending job whose queue entry was lost", async () => {
+    // An enqueue that failed, or a Redis flush, leaves a `pending` row nothing
+    // will ever dequeue. The sweep has to hand it back for re-enqueue.
+    const lost = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "x",
+    });
+    const fresh = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "y",
+    });
+    const db = await getDbAsync();
+    await db.query(`UPDATE jobs SET created_at = NOW() - INTERVAL '10 minutes' WHERE job_id = $1`, [
+      lost.job_id,
+    ]);
+
+    const recovered = (await store.recoverStalledJobs(60_000)).map((job) => job.job_id);
+
+    expect(recovered).toContain(lost.job_id);
+    expect(recovered).not.toContain(fresh.job_id);
+    expect((await store.getJob(lost.job_id, "it-alice"))?.status).toBe("pending");
+  });
+
+  it("fails a job whose worker died during its final attempt", async () => {
+    // `attempts` increments on claim, so this row is `processing` with the budget
+    // spent. The requeue skips it, and before the fix nothing else matched it.
+    const created = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "x",
+    });
+    const db = await getDbAsync();
+    await db.query(
+      `UPDATE jobs SET status = 'processing', attempts = $2,
+                       started_at = NOW() - INTERVAL '10 minutes'
+       WHERE job_id = $1`,
+      [created.job_id, MAX_ATTEMPTS],
+    );
+
+    const recovered = await store.recoverStalledJobs(60_000);
+
+    expect(recovered.map((job) => job.job_id)).not.toContain(created.job_id);
+    const read = await store.getJob(created.job_id, "it-alice");
+    expect(read?.status).toBe("failed");
+    expect(read?.error).toBe("worker lost during final attempt");
+    expect(read?.completed_at).toBeDefined();
+  });
+
+  it("does not let a worker that lost its claim overwrite the new owner's result", async () => {
+    const created = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "x",
+    });
+    await store.claimJob(created.job_id);
+    await store.completeJob(created.job_id, output(1));
+
+    // The first worker finally finishes, after the job already completed.
+    expect(await store.completeJob(created.job_id, output(999))).toBeUndefined();
+    expect(await store.failJob(created.job_id, "late", { retryable: true })).toBeUndefined();
+
+    const read = await store.getJob(created.job_id, "it-alice");
+    expect(read?.status).toBe("completed");
+    expect(read?.result?.data).toMatchObject({ amount: 1 });
+    expect(read?.error).toBeUndefined();
   });
 
   it("accepts every pipeline type the service can dispatch", async () => {

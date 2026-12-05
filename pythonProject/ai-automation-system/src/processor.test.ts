@@ -99,6 +99,22 @@ describe("processJob", () => {
     expect(failJob).not.toHaveBeenCalled();
   });
 
+  it("does not re-queue a failure when the claim was taken over", async () => {
+    // `failJob` returns undefined once another worker owns the job; re-queuing
+    // from here would add a duplicate entry for work that is already running.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    failJob.mockResolvedValue(undefined);
+    const queue = new InMemoryJobQueue();
+    const enqueue = vi.spyOn(queue, "enqueue");
+    const failing: ExtractFn = () => Promise.reject(new GroqApiError(503, "upstream down"));
+
+    const processor = new Processor(store, queue, { extract: failing });
+    await processor.processJob("job-1");
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+  });
+
   it("re-queues a retryable failure and counts the attempt", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const queue = new InMemoryJobQueue();

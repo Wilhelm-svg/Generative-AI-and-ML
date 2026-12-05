@@ -118,7 +118,13 @@ export class PgJobStore {
     return result.rows[0] ? mapRow(result.rows[0] as Row) : undefined;
   }
 
-  /** Record a successful result and stamp completion. */
+  /**
+   * Record a successful result and stamp completion.
+   *
+   * Only a `processing` job is updated. A worker whose claim was taken over by the
+   * stalled-job sweep would otherwise overwrite the new owner's result; it gets
+   * `undefined` back instead, the same as a job that does not exist.
+   */
   async completeJob(jobId: string, result: StructuredOutput): Promise<Job | undefined> {
     const db = await getDbAsync();
     const updated = await db.query(
@@ -126,7 +132,7 @@ export class PgJobStore {
                        result = $2::jsonb,
                        error_msg = NULL,
                        completed_at = NOW()
-       WHERE job_id = $1
+       WHERE job_id = $1 AND status = 'processing'
        RETURNING ${COLUMNS}`,
       [jobId, JSON.stringify(result)],
     );
@@ -144,6 +150,9 @@ export class PgJobStore {
    * `error_msg` is assigned, not COALESCEd. The old statement used
    * `COALESCE($4, error)`, which meant a message could be set but never cleared —
    * so a job that failed and later succeeded on retry kept its stale error text.
+   *
+   * As with `completeJob`, only a `processing` job is updated; `undefined` means
+   * this worker no longer owns the job.
    */
   async failJob(
     jobId: string,
@@ -157,7 +166,7 @@ export class PgJobStore {
                        error_msg = $4,
                        completed_at = CASE WHEN attempts >= $3 OR $2 = 'failed'
                                            THEN NOW() ELSE NULL END
-       WHERE job_id = $1
+       WHERE job_id = $1 AND status = 'processing'
        RETURNING ${COLUMNS}`,
       [jobId, status, MAX_ATTEMPTS, reason.slice(0, 2000)],
     );
@@ -193,15 +202,41 @@ export class PgJobStore {
    */
   async recoverStalledJobs(olderThanMs: number): Promise<Job[]> {
     const db = await getDbAsync();
+    const threshold = Math.max(1000, Math.floor(olderThanMs));
+
+    // A worker that died during its final attempt has `attempts = MAX_ATTEMPTS`,
+    // so the requeue below can never match it. Left alone it stays `processing`
+    // forever; it is parked as failed instead.
+    await db.query(
+      `UPDATE jobs SET status = 'failed',
+                       error_msg = 'worker lost during final attempt',
+                       completed_at = NOW()
+       WHERE status = 'processing'
+         AND attempts >= $2
+         AND started_at < NOW() - ($1::int * INTERVAL '1 millisecond')`,
+      [threshold, MAX_ATTEMPTS],
+    );
+
+    // Pending rows whose queue entry was lost. Read before the requeue below so
+    // a row it has just returned to `pending` is not reported twice. The row is
+    // not changed: `claimJob` is idempotent, so a duplicate queue entry is safe.
+    // `created_at` stands in for a job that has never been claimed.
+    const lost = await db.query(
+      `SELECT ${COLUMNS} FROM jobs
+       WHERE status = 'pending'
+         AND COALESCE(started_at, created_at) < NOW() - ($1::int * INTERVAL '1 millisecond')`,
+      [threshold],
+    );
+
     const result = await db.query(
       `UPDATE jobs SET status = 'pending'
        WHERE status = 'processing'
          AND attempts < $2
          AND started_at < NOW() - ($1::int * INTERVAL '1 millisecond')
        RETURNING ${COLUMNS}`,
-      [Math.max(1000, Math.floor(olderThanMs)), MAX_ATTEMPTS],
+      [threshold, MAX_ATTEMPTS],
     );
-    return (result.rows as Row[]).map(mapRow);
+    return [...(lost.rows as Row[]), ...(result.rows as Row[])].map(mapRow);
   }
 
   /** Counts by status, for /status. */

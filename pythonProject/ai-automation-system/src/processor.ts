@@ -176,11 +176,19 @@ export class Processor {
             this.options.jobTimeoutMs,
           ),
       );
-      await this.store.completeJob(jobId, output);
+      const completed = await this.store.completeJob(jobId, output);
+      if (!completed) {
+        console.warn(`[processor] job ${jobId} was taken over; result discarded`);
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : "unknown processing error";
       const retryable = isRetryableFailure(error) && job.attempts < MAX_ATTEMPTS;
-      await this.store.failJob(jobId, reason, { retryable });
+      const failed = await this.store.failJob(jobId, reason, { retryable });
+      if (!failed) {
+        // Another worker owns the job now; re-queuing it here would be a duplicate.
+        console.warn(`[processor] job ${jobId} was taken over; failure discarded: ${reason}`);
+        return;
+      }
 
       if (retryable) {
         console.warn(

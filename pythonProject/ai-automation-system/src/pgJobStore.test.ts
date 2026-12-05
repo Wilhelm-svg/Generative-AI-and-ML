@@ -254,10 +254,11 @@ describe("listing and recovery", () => {
   });
 
   it("re-queues only jobs that are actually stalled and still have attempts left", async () => {
-    responses = [[row({ status: "pending" })]];
+    // Statements run in order: fail the exhausted, read lost pending, re-queue.
+    responses = [[], [], [row({ status: "pending" })]];
     const recovered = await store.recoverStalledJobs(120_000);
 
-    const [sweep] = queries;
+    const sweep = queries[2];
     expect(sweep.sql).toMatch(/status = 'processing'/);
     expect(sweep.sql).toMatch(/attempts < \$2/);
     expect(sweep.values).toEqual([120_000, MAX_ATTEMPTS]);
