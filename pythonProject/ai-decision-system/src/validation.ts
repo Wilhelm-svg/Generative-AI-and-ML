@@ -48,6 +48,9 @@ const NUMERIC_FIELDS: Readonly<Record<string, { min: number; max: number; intege
   SeniorCitizen: { min: 0, max: 1, integer: true },
 };
 
+/** Digits with an optional fraction; no sign, exponent, hex or whitespace. */
+const PLAIN_DECIMAL = /^\d+(\.\d+)?$/;
+
 /**
  * Categorical fields and their permitted values.
  *
@@ -116,12 +119,19 @@ export function findInputProblems(body: unknown): FieldProblem[] {
       continue;
     }
     // A numeric string is accepted — CSV and form sources produce them — but a
-    // non-numeric one is rejected rather than coerced to 0.
-    const value = typeof raw === "number" ? raw : Number(raw);
+    // non-numeric one is rejected rather than coerced to 0. A string must be a
+    // plain decimal: `Number("   ")` is 0, `Number("0x10")` is 16 and
+    // `Number("1e1")` is 10, so `tenure: " "` scored as a brand-new customer.
+    // No numeric field permits a negative, so there is no leading minus.
     if (typeof raw !== "number" && typeof raw !== "string") {
       problems.push({ field, problem: "must be a number" });
       continue;
     }
+    if (typeof raw === "string" && !PLAIN_DECIMAL.test(raw)) {
+      problems.push({ field, problem: `must be a number, received ${JSON.stringify(raw)}` });
+      continue;
+    }
+    const value = Number(raw);
     if (!Number.isFinite(value)) {
       problems.push({ field, problem: `must be a number, received ${JSON.stringify(raw)}` });
       continue;

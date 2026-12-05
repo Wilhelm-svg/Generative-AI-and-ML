@@ -311,7 +311,15 @@ async function handle(
 
     const byId = /^\/predictions\/(.+)$/.exec(path);
     if (method === "GET" && byId) {
-      await handlePredictionById(req, res, store, requestId, decodeURIComponent(byId[1]));
+      // Decoded before authorize(), so a malformed escape such as `%E0%A4%A`
+      // threw URIError and surfaced as a 500 with a stack trace.
+      let id: string;
+      try {
+        id = decodeURIComponent(byId[1]);
+      } catch {
+        throw new HttpError(400, "invalid_path", "Malformed percent-encoding in path");
+      }
+      await handlePredictionById(req, res, store, requestId, id);
       return;
     }
 

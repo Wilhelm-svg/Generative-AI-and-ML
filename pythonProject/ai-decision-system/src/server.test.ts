@@ -269,6 +269,14 @@ describe("error envelope", () => {
     expect(((await response.json()) as Record<string, unknown>).code).toBe("invalid_json");
   });
 
+  it("malformed percent-encoding in a path is 400 invalid_path, not a 500", async () => {
+    // `decodeURIComponent` threw URIError in the router, before authorize().
+    const reply = await call("GET", "/predictions/%E0%A4%A");
+    expect(reply.status).toBe(400);
+    expect(reply.body.code).toBe("invalid_path");
+    expect(Object.keys(reply.body)).toEqual(expect.arrayContaining(["error", "code", "requestId"]));
+  });
+
   it("an oversized body is 413 before it is parsed", async () => {
     const reply = await call("POST", "/predict", {
       token: userToken(),
@@ -367,6 +375,33 @@ describe("input validation", () => {
     expect(reply.status).toBe(400);
     expect(reply.body.code).toBe("invalid_field");
     expect(String(reply.body.error)).toContain("tenure");
+  });
+
+  it.each(["   ", "", "0x10", "1e1", " 5", "5 "])(
+    "rejects the non-decimal string %j for a numeric field",
+    async (value) => {
+      // `Number("   ")` is 0, `Number("0x10")` is 16 and `Number("1e1")` is 10,
+      // so each used to pass as a finite number.
+      const reply = await call("POST", "/predict", {
+        token: userToken(),
+        body: { fields: validFields({ MonthlyCharges: value }) },
+      });
+      expect(reply.status).toBe(400);
+      expect(reply.body.code).toBe("invalid_field");
+      expect(String(reply.body.error)).toContain("MonthlyCharges");
+    },
+  );
+
+  it.each<[string, number | string]>([
+    ["a plain integer string", "5"],
+    ["a plain decimal string", "5.5"],
+    ["a JSON number", 5],
+  ])("accepts %s for a numeric field", async (_label, value) => {
+    const reply = await call("POST", "/predict", {
+      token: userToken(),
+      body: { fields: validFields({ MonthlyCharges: value }) },
+    });
+    expect(reply.status).toBe(201);
   });
 
   it("rejects a tenure outside the trained range", async () => {
