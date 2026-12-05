@@ -26,6 +26,12 @@ export interface AutoReplyRequest {
   summary: string;
   /** Cancels the send when the job that asked for it times out. */
   signal?: AbortSignal;
+  /**
+   * Sent as Resend's `Idempotency-Key`, so a re-run of the same job does not send a
+   * second email. Resend remembers a key for 24 hours; after that a repeat sends.
+   * https://resend.com/docs/dashboard/emails/idempotency-keys
+   */
+  idempotencyKey?: string;
 }
 
 export type EmailSender = (request: AutoReplyRequest) => Promise<EmailResult>;
@@ -62,6 +68,9 @@ const TEMPLATES: Record<string, { subject: string; body: (summary: string) => st
   },
 };
 
+/** Own keys only: a Map has no prototype chain to fall through. */
+const TEMPLATE_BY_CATEGORY = new Map(Object.entries(TEMPLATES));
+
 /**
  * Strip anything that could terminate a header or inflate the value.
  *
@@ -87,14 +96,23 @@ export async function sendAutoReply(request: AutoReplyRequest): Promise<EmailRes
     return { sent: false, error: "EMAIL_RECIPIENT is not configured — no verified mailbox to use" };
   }
 
-  const template = TEMPLATES[request.category] ?? TEMPLATES.other;
+  // A Map, not `TEMPLATES[category] ?? other`: the category is model output, and
+  // "constructor" or "toString" resolve through the prototype to a function with no
+  // `body`, which threw below and lost the email.
+  const template = TEMPLATE_BY_CATEGORY.get(request.category) ?? TEMPLATES.other;
   const from = process.env.EMAIL_FROM?.trim() || "AI Automation <onboarding@resend.dev>";
   const claimedSender = headerSafe(request.replyTo);
 
   try {
     const response = await fetch(RESEND_ENDPOINT, {
       method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        ...(request.idempotencyKey === undefined
+          ? {}
+          : { "Idempotency-Key": request.idempotencyKey }),
+      },
       body: JSON.stringify({
         from,
         to: [recipient],

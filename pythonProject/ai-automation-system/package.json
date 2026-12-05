@@ -18,6 +18,7 @@
     "coverage": "vitest --run --coverage",
     "smoke": "node scripts/smoke.mjs",
     "evaluate": "node scripts/evaluate.mjs",
+    "evaluate:verifier": "tsc && node scripts/verifier-eval.mjs",
     "lint": "eslint .",
     "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\""
   },

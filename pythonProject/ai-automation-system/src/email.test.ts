@@ -90,6 +90,65 @@ describe("recipient control", () => {
   });
 });
 
+describe("idempotency", () => {
+  // https://resend.com/docs/dashboard/emails/idempotency-keys: the key goes in the
+  // `Idempotency-Key` header, 1-256 characters, remembered for 24 hours.
+  it("sends the key as the Idempotency-Key header", async () => {
+    const fetchMock = stubFetch(okResponse());
+
+    await sendAutoReply({ ...request, idempotencyKey: "email-reply/job-1/email_classification" });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const headers = init.headers as Record<string, string>;
+    expect(headers["Idempotency-Key"]).toBe("email-reply/job-1/email_classification");
+    expect(headers.Authorization).toBe("Bearer re_test");
+  });
+
+  it("sends the same key on a repeat of the same job", async () => {
+    const fetchMock = stubFetch(okResponse());
+    const key = "email-reply/job-1/email_classification";
+
+    await sendAutoReply({ ...request, idempotencyKey: key });
+    await sendAutoReply({ ...request, idempotencyKey: key });
+
+    const keys = fetchMock.mock.calls.map(
+      ([, init]) => ((init as RequestInit).headers as Record<string, string>)["Idempotency-Key"],
+    );
+    expect(keys).toEqual([key, key]);
+  });
+
+  it("omits the header when no key is given", async () => {
+    const fetchMock = stubFetch(okResponse());
+    await sendAutoReply(request);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.headers as Record<string, string>).not.toHaveProperty("Idempotency-Key");
+  });
+
+  it("keeps a key for a real job id inside Resend's 256-character limit", async () => {
+    const { sideEffectKey } = await import("./idempotency.js");
+    const key = sideEffectKey(
+      "123e4567-e89b-12d3-a456-426614174000",
+      "email_classification",
+      "email-reply",
+    );
+    expect(key.length).toBeGreaterThanOrEqual(1);
+    expect(key.length).toBeLessThanOrEqual(256);
+  });
+
+  it("reports Resend's 409 for a reused key with a different payload, and does not throw", async () => {
+    // `invalid_idempotent_request`: the earlier attempt's email already exists, and
+    // re-running the model produced a different summary. Resend refuses to send it.
+    stubFetch(
+      new Response(JSON.stringify({ name: "invalid_idempotent_request" }), { status: 409 }),
+    );
+
+    const result = await sendAutoReply({ ...request, idempotencyKey: "email-reply/job-1/x" });
+
+    expect(result.sent).toBe(false);
+    expect(result.error).toMatch(/409/);
+  });
+});
+
 describe("header injection", () => {
   it("strips newlines from the claimed address before it reaches a header", async () => {
     // The extracted value was interpolated straight into `subject`. A newline there
@@ -134,6 +193,20 @@ describe("templates and failure handling", () => {
       const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
       const { text } = JSON.parse(String(init.body)) as { text: string };
       expect(text, category).toContain(marker);
+    }
+  });
+
+  it("does not throw on a category that names an Object.prototype member", async () => {
+    // `TEMPLATES["constructor"]` resolves to `Object`, which has no `body`, so
+    // building the message threw and the email was lost. The category is model
+    // output, so any string can arrive here.
+    for (const category of ["constructor", "toString", "__proto__", "hasOwnProperty", "valueOf"]) {
+      const fetchMock = stubFetch(okResponse());
+      const result = await sendAutoReply({ ...request, category });
+      expect(result.sent, category).toBe(true);
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      const { text } = JSON.parse(String(init.body)) as { text: string };
+      expect(text, category).toContain("Thank you for your message");
     }
   });
 

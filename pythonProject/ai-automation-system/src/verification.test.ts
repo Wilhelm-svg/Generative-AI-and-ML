@@ -329,6 +329,220 @@ Amount Due: $4,320.00`;
   });
 });
 
+describe("the total must be the amount on a total label", () => {
+  const BREAKDOWN = "Vendor: Acme Corp\nDate: 2024-03-15\nSubtotal $750\nVAT $150\nTotal $925 USD";
+  const verdict = (
+    amount: number,
+    text: string,
+    extra: Partial<InvoiceData> = {},
+  ): ReturnType<typeof verifyInvoice> => verifyInvoice(invoice({ amount, ...extra }), text);
+  const check = (
+    report: ReturnType<typeof verifyInvoice>,
+    name: string,
+  ): { passed: boolean; detail?: string } | undefined =>
+    report.checks.find((entry) => entry.name === name);
+
+  it("fails the VAT or the subtotal returned as the total, though both numbers are in the document", () => {
+    // `amountAppearsIn` only asked whether the number occurs anywhere, so a model
+    // total of 150 or 750 was reported as verified.
+    for (const wrong of [150, 750]) {
+      expect(amountAppearsIn(wrong, BREAKDOWN), `${wrong} occurs in the text`).toBe(true);
+      const report = verdict(wrong, BREAKDOWN);
+      expect(report.passed, String(wrong)).toBe(false);
+      expect(check(report, "total_present_in_document")?.passed).toBe(false);
+    }
+    // 925 is on the total label, but 750 + 150 is 900: the labelled figure does not
+    // reconcile with the parts the document states, and is flagged for that reason.
+    const report = verdict(925, BREAKDOWN);
+    expect(check(report, "total_present_in_document")?.passed).toBe(true);
+    expect(check(report, "subtotal_plus_tax_matches_total")?.passed).toBe(false);
+    // With the missing 25 stated, the same total is confirmed.
+    expect(verdict(925, BREAKDOWN.replace("VAT $150", "VAT $150\nShipping $25")).passed).toBe(true);
+  });
+
+  it("fails a total that is a different line item's amount", () => {
+    const text = `Vendor: Acme Corp\nDate: 2024-03-15\nWidget A: $500.00\nWidget B: $250.00\nTotal: $750.00`;
+    expect(verdict(500, text).passed).toBe(false);
+    expect(verdict(750, text).passed).toBe(true);
+  });
+
+  it("flags a document with no total label rather than passing it", () => {
+    const text = "Vendor: Acme Corp\nDate: 2024-03-15\nConsulting: $1,200.00";
+    const report = verdict(1200, text);
+    expect(report.passed).toBe(false);
+    expect(check(report, "total_present_in_document")?.detail).toMatch(/no total label/);
+  });
+
+  it("flags a total that is one cent off", () => {
+    expect(verdict(925.01, BREAKDOWN).passed).toBe(false);
+    expect(verdict(924.99, BREAKDOWN).passed).toBe(false);
+  });
+
+  it.each([
+    ["Total: $925.00", "total"],
+    ["Grand Total $925.00", "grand total"],
+    ["Amount Due: $925.00", "amount due"],
+    ["Balance due $925.00", "balance due"],
+    ["Total amount due: $925.00", "total amount due"],
+    ["Gesamt: 925,00 EUR", "German gesamt"],
+    ["Gesamtbetrag 925,00 EUR", "German gesamtbetrag"],
+    ["Rechnungsbetrag: 925,00 EUR", "German rechnungsbetrag"],
+    ["Montant total: 925,00 EUR", "French"],
+    ["Importe total: 925,00 EUR", "Spanish"],
+    ["Total:\n$925.00", "amount on the next line"],
+    ["The amount payable for the quarter is $925.00, covering services.", "prose"],
+  ])("confirms the amount on %j (%s)", (line, _name) => {
+    const text = `Vendor: Acme Corp\nDate: 2024-03-15\nConsulting: $100.00\n${line}`;
+    expect(verdict(925, text).passed).toBe(true);
+  });
+
+  it("does not read a subtotal, a tax total or an ex-tax total as the invoice total", () => {
+    for (const line of [
+      "Subtotal: $925.00",
+      "Sub-total: $925.00",
+      "Sub total: $925.00",
+      "Zwischensumme: 925,00 EUR",
+      "Total VAT: $925.00",
+      "VAT total: $925.00",
+      "Total excl. VAT: $925.00",
+      "Total before tax: $925.00",
+      "Net total: $925.00",
+    ]) {
+      const text = `Vendor: Acme Corp\nDate: 2024-03-15\n${line}`;
+      expect(verdict(925, text).passed, line).toBe(false);
+    }
+  });
+
+  it("takes the first amount after the label, so a table row cannot match by accident", () => {
+    const text = "Vendor: Acme Corp\nDate: 2024-03-15\nTotal  $750.00  $150.00  $925.00";
+    expect(verdict(925, text).passed).toBe(false);
+    expect(verdict(750, text).passed).toBe(true);
+  });
+
+  it("skips a percentage between the label and the amount", () => {
+    const text = "Vendor: Acme Corp\nDate: 2024-03-15\nTotal incl. VAT (20%): $925.00";
+    expect(verdict(925, text).passed).toBe(true);
+    expect(verdict(20, text).passed).toBe(false);
+  });
+
+  describe("subtotal + tax reconciliation", () => {
+    it("fails a total that is labelled but does not equal subtotal + tax", () => {
+      // 880 is on a total label, so the label check alone passes it.
+      const text = "Vendor: Acme Corp\nDate: 2024-03-15\nSubtotal $750\nVAT $150\nTotal $880 USD";
+      const report = verdict(880, text);
+      expect(check(report, "total_present_in_document")?.passed).toBe(true);
+      expect(check(report, "subtotal_plus_tax_matches_total")?.passed).toBe(false);
+      expect(report.passed).toBe(false);
+    });
+
+    it("passes when the parts add up, and counts shipping and discount lines", () => {
+      const withShipping =
+        "Vendor: Acme Corp\nDate: 2024-03-15\nSubtotal: $750.00\nVAT (20%): $150.00\n" +
+        "Shipping: $25.00\nTotal: $925.00";
+      expect(check(verdict(925, withShipping), "subtotal_plus_tax_matches_total")?.passed).toBe(
+        true,
+      );
+      const withDiscount =
+        "Vendor: Acme Corp\nDate: 2024-03-15\nSubtotal: $800.00\nDiscount: -$100.00\n" +
+        "VAT: $140.00\nTotal: $840.00";
+      expect(check(verdict(840, withDiscount), "subtotal_plus_tax_matches_total")?.passed).toBe(
+        true,
+      );
+    });
+
+    it("allows a cent or two of tax rounding", () => {
+      const text = "Vendor: Acme Corp\nDate: 2024-03-15\nSubtotal $33.33\nVAT $6.67\nTotal $40.01";
+      expect(check(verdict(40.01, text), "subtotal_plus_tax_matches_total")?.passed).toBe(true);
+    });
+
+    it("is not run without both a subtotal and a tax line", () => {
+      const text = "Vendor: Acme Corp\nDate: 2024-03-15\nSubtotal $750\nTotal $925 USD";
+      expect(check(verdict(925, text), "subtotal_plus_tax_matches_total")).toBeUndefined();
+      expect(check(verdict(925, SOURCE), "subtotal_plus_tax_matches_total")).toBeUndefined();
+    });
+
+    it("does not read a tax id or a total-including-tax line as a component", () => {
+      const text =
+        "Vendor: Acme Corp\nTax ID: 12345678\nDate: 2024-03-15\nSubtotal $750\n" +
+        "VAT $150\nTotal incl. VAT $900 USD";
+      expect(check(verdict(900, text), "subtotal_plus_tax_matches_total")?.passed).toBe(true);
+    });
+
+    it("does not reconcile when there are several subtotals", () => {
+      const text =
+        "Vendor: Acme Corp\nDate: 2024-03-15\nSubtotal A $100\nSubtotal B $200\nVAT $60\nTotal $360";
+      expect(check(verdict(360, text), "subtotal_plus_tax_matches_total")).toBeUndefined();
+    });
+  });
+});
+
+describe("space and apostrophe digit grouping", () => {
+  // Written as escapes: a literal NBSP is invisible in a diff and easily normalised
+  // to a plain space by an editor.
+  const NBSP = "\u00A0";
+  const NNBSP = "\u202F";
+  const RIGHT_QUOTE = "\u2019";
+
+  it("reads each grouping as one number, not as two", () => {
+    for (const [text, value] of [
+      ["Total: 1 299,99 EUR", 1299.99],
+      [`Total: 1${NBSP}299,99 EUR`, 1299.99],
+      [`Total: 1${NNBSP}299,99 EUR`, 1299.99],
+      ["Total: 1'299.00", 1299],
+      [`Total: 1${RIGHT_QUOTE}299.00`, 1299],
+      ["Total: 12 845,07 EUR", 12845.07],
+      [`Total: 1${NNBSP}234${NNBSP}567,89 EUR`, 1234567.89],
+      ["Total: 1'234'567.89", 1234567.89],
+    ] as const) {
+      const amounts = monetaryAmounts(text);
+      expect(amounts, text).toContain(value);
+      expect(amounts, text).toHaveLength(1);
+    }
+  });
+
+  it("flags the truncated total under every grouping style", () => {
+    for (const [text, truncated, whole] of [
+      ["Total: 1 299,99 EUR", 299.99, 1299.99],
+      [`Total: 1${NBSP}299,99 EUR`, 299.99, 1299.99],
+      [`Total: 1${NNBSP}299,99 EUR`, 299.99, 1299.99],
+      ["Total: 1'299.00", 299, 1299],
+      [`Total: 1${RIGHT_QUOTE}299.00`, 299, 1299],
+    ] as const) {
+      expect(looksTruncated(truncated, text), text).toBe(whole);
+      const report = verifyInvoice(invoice({ amount: truncated, currency: "EUR" }), text);
+      expect(report.passed, text).toBe(false);
+      expect(report.checks.find((entry) => entry.name === "total_not_truncated")?.passed).toBe(
+        false,
+      );
+    }
+  });
+
+  it("confirms the whole amount under every grouping style", () => {
+    for (const text of [
+      "Total: 1 299,99 EUR",
+      `Total: 1${NBSP}299,99 EUR`,
+      `Total: 1${NNBSP}299,99 EUR`,
+      "Total: 1'299.99 EUR",
+      `Total: 1${RIGHT_QUOTE}299.99 EUR`,
+    ]) {
+      const report = verifyInvoice(
+        invoice({ amount: 1299.99, currency: "EUR" }),
+        `Vendor: Acme Corp\nDate: 2024-03-15\n${text}`,
+      );
+      expect(report.passed, text).toBe(true);
+    }
+  });
+
+  it("does not merge digits across a longer run or a newline", () => {
+    expect(monetaryAmounts("Total: 12 3456")).not.toContain(123456);
+    expect(monetaryAmounts("Qty 2\n500.00")).toEqual([500]);
+  });
+
+  it("reads a bare grouped total next to a currency code as money", () => {
+    expect(monetaryAmounts("PO 15 and 1 299 EUR")).toContain(1299);
+  });
+});
+
 describe("verification properties", () => {
   it("never reports a faithfully copied amount as absent", () => {
     // The property that matters for trust: the verifier must not produce false

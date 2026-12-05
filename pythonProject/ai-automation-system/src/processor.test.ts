@@ -445,47 +445,165 @@ describe("stalled-job recovery", () => {
 });
 
 describe("lifecycle", () => {
-  it("drains the job in flight before stop resolves", async () => {
-    // `stop()` used to set a flag and return, so a deploy abandoned a job mid-
-    // pipeline with its row left in `processing`.
-    const queue = new InMemoryJobQueue();
-    let release = (): void => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let finished = false;
+  /**
+   * `stop()` first set a flag and returned, so a deploy abandoned a job mid-
+   * pipeline. It then waited for the job to finish, which for a 60s job outlives
+   * any stop period, so the process was killed and the row sat in `processing`
+   * until the sweep. It now aborts the attempt and hands the job back.
+   */
+  const parkedExtract =
+    (onStart: () => void): ExtractFn =>
+    (_prompt, _text, options) =>
+      new Promise((_, reject) => {
+        onStart();
+        options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), {
+          once: true,
+        });
+      });
 
+  it("aborts the job in flight on stop and re-queues it as a retryable failure", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const queue = new InMemoryJobQueue();
+    let started = false;
     const processor = new Processor(store, queue, {
-      extract: async () => {
-        await gate;
-        finished = true;
-        return {
-          data: {
-            vendor: "Acme Corp",
-            amount: 100,
-            currency: "USD",
-            date: "2024-03-15",
-            line_items: [],
-          },
-          tokensIn: 1,
-          tokensOut: 1,
-          model: "openai/gpt-oss-120b",
-        };
+      extract: parkedExtract(() => {
+        started = true;
+      }),
+    });
+
+    processor.start();
+    await queue.enqueue("job-1");
+    await vi.waitFor(() => expect(started).toBe(true));
+
+    const begun = Date.now();
+    await processor.stop();
+
+    // Seconds, not the 60s job timeout.
+    expect(Date.now() - begun).toBeLessThan(2_000);
+    expect(completeJob).not.toHaveBeenCalled();
+    expect(failJob).toHaveBeenCalledTimes(1);
+    expect(failJob).toHaveBeenCalledWith("job-1", "worker shutdown", {
+      retryable: true,
+      retryAfterMs: 0,
+    });
+    // Handed back for the next process, not left for the sweep.
+    expect(await queue.depth()).toBe(1);
+  });
+
+  it("records a shutdown even when the pipeline ignores its abort signal", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const queue = new InMemoryJobQueue();
+    let started = false;
+    const processor = new Processor(store, queue, {
+      extract: () => {
+        started = true;
+        return new Promise(() => undefined);
       },
     });
 
     processor.start();
     await queue.enqueue("job-1");
-    // Let the loop pick it up and park inside the pipeline.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(finished).toBe(false);
+    await vi.waitFor(() => expect(started).toBe(true));
+    await processor.stop();
 
-    const stopping = processor.stop();
-    release();
-    await stopping;
+    expect(failJob).toHaveBeenCalledWith(
+      "job-1",
+      "worker shutdown",
+      expect.objectContaining({ retryable: true }),
+    );
+  });
 
-    expect(finished).toBe(true);
-    expect(completeJob).toHaveBeenCalledTimes(1);
+  it("does not claim another job once stop has begun", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const queue = new InMemoryJobQueue();
+    let started = false;
+    const processor = new Processor(store, queue, {
+      extract: parkedExtract(() => {
+        started = true;
+      }),
+    });
+
+    processor.start();
+    await queue.enqueue("job-1");
+    await vi.waitFor(() => expect(started).toBe(true));
+    await queue.enqueue("job-2");
+    await processor.stop();
+
+    expect(claimJob).toHaveBeenCalledTimes(1);
+    expect(claimJob).toHaveBeenCalledWith("job-1");
+  });
+
+  it("is bounded by the grace period when the failure cannot be recorded", async () => {
+    // A database outage during shutdown must not hold the process past its stop
+    // period: the job is then left for the sweep, as before.
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    failJob.mockImplementation(() => new Promise(() => undefined));
+    const queue = new InMemoryJobQueue();
+    let started = false;
+    const processor = new Processor(store, queue, {
+      extract: parkedExtract(() => {
+        started = true;
+      }),
+    });
+
+    processor.start();
+    await queue.enqueue("job-1");
+    await vi.waitFor(() => expect(started).toBe(true));
+
+    const begun = Date.now();
+    await processor.stop(150);
+
+    expect(Date.now() - begun).toBeLessThan(1_500);
+  });
+
+  it("parks a job aborted on its final attempt rather than re-queuing it", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    claimJob.mockResolvedValue(job({ attempts: 3 }));
+    const queue = new InMemoryJobQueue();
+    let started = false;
+    const processor = new Processor(store, queue, {
+      extract: parkedExtract(() => {
+        started = true;
+      }),
+    });
+
+    processor.start();
+    await queue.enqueue("job-1");
+    await vi.waitFor(() => expect(started).toBe(true));
+    await processor.stop();
+
+    expect(failJob).toHaveBeenCalledWith("job-1", "worker shutdown", { retryable: false });
+    expect(await queue.depth()).toBe(0);
+  });
+
+  it("passes the job id to the pipeline so side effects can be keyed on it", async () => {
+    // Observed through the email pipeline's idempotency key.
+    let seen: string | undefined;
+    claimJob.mockResolvedValue(job({ job_id: "job-77", pipeline_type: "email_classification" }));
+    const sendEmail = vi.fn((request: { idempotencyKey?: string }) => {
+      seen = request.idempotencyKey;
+      return Promise.resolve({ sent: true });
+    });
+    const withEmail = new Processor(store, new InMemoryJobQueue(), {
+      extract: () =>
+        Promise.resolve({
+          data: {
+            category: "complaint",
+            intent: "request",
+            sender: "a@b.example",
+            summary: "s",
+          },
+          tokensIn: 1,
+          tokensOut: 1,
+          model: "m",
+        }),
+      sendEmail,
+    });
+
+    await withEmail.processJob("job-77");
+
+    expect(seen).toBe("email-reply/job-77/email_classification");
   });
 
   it("is idempotent to start and stop", async () => {

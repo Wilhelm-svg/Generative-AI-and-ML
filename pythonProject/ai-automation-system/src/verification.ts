@@ -30,8 +30,16 @@
 
 import type { InvoiceData, VerificationCheck, VerificationReport } from "./types.js";
 
-/** Tolerance for comparing money, in currency units. Covers float representation. */
-const MONEY_EPSILON = 0.01;
+/**
+ * Tolerance for comparing money, in currency units. Covers float representation.
+ *
+ * Half a cent, not a cent: both sides are parsed from two-decimal text, so equal
+ * amounts are equal doubles, and `<= 0.01` let a total that was one cent wrong
+ * pass as confirmed.
+ */
+const MONEY_EPSILON = 0.005;
+/** Slack for `subtotal + tax = total`, where per-line tax rounding can drift a cent or two. */
+const RECONCILE_TOLERANCE = 0.02;
 
 /**
  * Candidate numeric runs, longest form first so `1,299.99` wins over `1`.
@@ -42,8 +50,21 @@ const MONEY_EPSILON = 0.01;
  * Both separator conventions are captured by the same pattern and disambiguated
  * afterwards, because `1,299.99` and `1.299,99` are the same value written two
  * ways and getting the convention backwards changes it by a factor of a thousand.
+ *
+ * Grouping is not only `.` and `,`. A plain space (French, Russian), a no-break
+ * space U+00A0 and a narrow no-break space U+202F (what `Intl` emits for `fr-FR`),
+ * and an apostrophe, straight or U+2019 (Swiss), all group thousands too. With
+ * only `.` and `,` known, `1 299,99` was read as `1` and `299,99`, so a model total
+ * of 299.99 appeared in the document, `looksTruncated` never saw the larger number
+ * and the lost digit passed. `(?!\d)` stops a group swallowing part of a longer
+ * digit run. Known limit: a quantity beside a price in a space-separated table
+ * (`2 500.00`) is read as one number. That produces a false alarm, the safe
+ * direction, and is accepted rather than guessed around.
  */
-const NUMERIC_RUN = /\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}|\d+/g;
+const NUMERIC_RUN =
+  /\d{1,3}(?:[.,' \u00A0\u202F\u2019]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+[.,]\d{1,2}|\d+/g;
+/** Group separators that carry no value of their own and are dropped before parsing. */
+const GROUP_ONLY = /[' \u00A0\u202F\u2019]/g;
 
 /**
  * Characters that, adjacent to a numeric run, mean it is part of an identifier
@@ -64,7 +85,8 @@ const NUMERIC_RUN = /\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}|\d+/g;
 const IDENTIFIER_NEIGHBOUR = /[A-Za-z0-9\-_/]/;
 
 /** Parse a numeric run, deciding which separator is the decimal point. */
-function parseRun(raw: string): number | null {
+function parseRun(run: string): number | null {
+  const raw = run.replace(GROUP_ONLY, "");
   const lastComma = raw.lastIndexOf(",");
   const lastDot = raw.lastIndexOf(".");
 
@@ -91,6 +113,8 @@ function parseRun(raw: string): number | null {
 /** Currency symbols and codes that mark a number as money. */
 const CURRENCY_MARK = /[$€£]\s*$|\b(?:USD|EUR|GBP)\s*$/;
 
+/** A code after the number (`1 299 EUR`). Symbols are prefixes, so only codes count here. */
+const CURRENCY_CODE_AFTER = /^\s*(?:USD|EUR|GBP)\b/;
 interface Candidate {
   value: number;
   /**
@@ -115,9 +139,11 @@ function candidates(text: string): Candidate[] {
     const value = parseRun(raw);
     if (value === null) continue;
 
-    const hasSeparator = /[.,]/.test(raw);
-    const precededByCurrency = CURRENCY_MARK.test(text.slice(Math.max(0, start - 6), start));
-    found.push({ value, monetaryForm: hasSeparator || precededByCurrency });
+    const hasSeparator = /[.,'\u2019]/.test(raw);
+    const nextToCurrency =
+      CURRENCY_MARK.test(text.slice(Math.max(0, start - 6), start)) ||
+      CURRENCY_CODE_AFTER.test(text.slice(start + raw.length, start + raw.length + 6));
+    found.push({ value, monetaryForm: hasSeparator || nextToCurrency });
   }
 
   return found;
@@ -192,6 +218,131 @@ export function looksTruncated(value: number, text: string): number | null {
 }
 
 /**
+ * Labels that mark an amount as the invoice total, in the languages the
+ * evaluation fixture uses (English, German) plus the common French and Spanish
+ * forms.
+ *
+ * Longest alternatives first, so `total amount due` is read whole. Three kinds of
+ * "total" are not the invoice total and are excluded:
+ *   - a prefix: `subtotal`, `sub-total`, `net total`, `VAT total` (the lookbehind,
+ *     which also rejects `Zwischensumme`-style compounds by requiring a non-letter
+ *     before the label);
+ *   - a suffix naming what the total leaves out or is only part of: `Total VAT`,
+ *     `Total excl. VAT`, `Total before tax`.
+ * Missing a real label produces a false alarm; matching a wrong one produces a
+ * wrong total that passes, so the list errs toward fewer labels.
+ */
+const TOTAL_LABEL = new RegExp(
+  String.raw`(?<![\p{L}\p{N}])(?<!\b(?:sub|net|vat|tax|gst|mwst|iva|tva)[\s-]*)` +
+    String.raw`(?:grand\s+total|total\s+amount|total\s+due|total\s+payable|amount\s+due|amount\s+payable` +
+    String.raw`|balance\s+due|balance\s+payable|net\s+payable|total|gesamtbetrag|gesamtsumme` +
+    String.raw`|gesamt|endbetrag|rechnungsbetrag|zahlbetrag|montant\s+total|total\s+ttc|net\s+\u00E0\s+payer` +
+    String.raw`|importe\s+total|total\s+a\s+pagar)(?![\p{L}\p{N}])` +
+    String.raw`(?!\s*\(?\s*(?:vat|tax|gst|mwst|iva|tva|excl|exkl|ex\.?\s*(?:vat|tax)|before|ohne|hors)\b)`,
+  "giu",
+);
+
+/** Components of a total, used to check that the parts add up. */
+const SUBTOTAL_LABEL =
+  /(?<![\p{L}\p{N}])(?:sub[\s-]?total|zwischensumme|nettobetrag|sous[\s-]?total|base\s+imponible)(?![\p{L}])/giu;
+const TAX_LABEL =
+  /(?<![\p{L}\p{N}])(?:vat|sales\s+tax|tax|gst|mwst|mehrwertsteuer|ust|iva|tva)(?![\p{L}])/giu;
+const ADDITION_LABEL =
+  /(?<![\p{L}\p{N}])(?:shipping|freight|delivery|handling|postage|fee|surcharge|versand|porto|livraison|env[i\u00ED]o)(?![\p{L}])/giu;
+const DEDUCTION_LABEL =
+  /(?<![\p{L}\p{N}])(?:discount|credit|rebate|coupon|rabatt|skonto|remise|descuento)(?![\p{L}])/giu;
+
+/** How far past a label to look for its amount. Covers `amount payable for the quarter is $4,720.60`. */
+const LABEL_WINDOW = 48;
+
+/**
+ * The first amount on, or immediately after, a label ending at `from`.
+ *
+ * Looks on the label's own line, and on the next line only when the label's line
+ * carries no digits at all (`Total:` then `$925.00` underneath). "First" is
+ * deliberate: a table row `Total  $750.00  $150.00  $925.00` yields the net
+ * column, so the gross total is flagged rather than matched by accident. With
+ * `monetaryOnly` a bare integer is ignored, which keeps `Tax ID: 12345` from
+ * becoming a tax amount.
+ */
+function amountAfter(text: string, from: number, monetaryOnly: boolean): number | null {
+  const lines = text.slice(from).split(/\r?\n/, 2);
+  for (const line of lines) {
+    const found = candidates(line.slice(0, LABEL_WINDOW));
+    const pick =
+      found.find((candidate) => candidate.monetaryForm) ?? (monetaryOnly ? null : found[0]);
+    if (pick) return pick.value;
+    if (/\d/.test(line)) return null;
+  }
+  return null;
+}
+
+/** Every amount sitting on a total-like label. */
+export function labelledTotals(text: string): number[] {
+  const values: number[] = [];
+  for (const match of text.matchAll(TOTAL_LABEL)) {
+    const value = amountAfter(text, match.index + match[0].length, false);
+    if (value !== null) values.push(value);
+  }
+  return values;
+}
+
+/**
+ * Whether `value` is the amount on a total-like label.
+ *
+ * This replaces asking whether the number appears anywhere. For `Subtotal $750 /
+ * VAT $150 / Total $925`, a model total of 750 or 150 is a number in the document
+ * and was reported as verified. It is not on a total label, so it is not confirmed.
+ */
+export function totalIsLabelled(value: number, text: string): boolean {
+  const magnitude = Math.abs(value);
+  return labelledTotals(text).some((candidate) => near(Math.abs(candidate), magnitude));
+}
+
+/**
+ * Subtotal, tax and adjustments, when the document states both a subtotal and a
+ * tax line; otherwise null, because there is then nothing to reconcile.
+ *
+ * Shipping-type lines are added and discount-type lines subtracted, because
+ * `Subtotal 750 / VAT 150 / Shipping 25 / Total 925` is correct and `750 + 150`
+ * alone would call it wrong. A line that is itself a total (`Total incl. VAT:`) is
+ * never read as a component. More than one subtotal line (per-section subtotals)
+ * is ambiguous, so it is not reconciled rather than guessed at.
+ */
+function reconciledTotal(text: string): number | null {
+  const subtotals: number[] = [];
+  let tax = 0;
+  let taxLines = 0;
+  let adjustment = 0;
+  for (const line of text.split(/\r?\n/)) {
+    TOTAL_LABEL.lastIndex = 0;
+    if (TOTAL_LABEL.test(line)) continue;
+    const read = (label: RegExp): number | null => {
+      label.lastIndex = 0;
+      const match = label.exec(line);
+      return match ? amountAfter(line, match.index + match[0].length, true) : null;
+    };
+    const subtotal = read(SUBTOTAL_LABEL);
+    if (subtotal !== null) {
+      subtotals.push(subtotal);
+      continue;
+    }
+    const taxAmount = read(TAX_LABEL);
+    if (taxAmount !== null) {
+      tax += Math.abs(taxAmount);
+      taxLines += 1;
+      continue;
+    }
+    const added = read(ADDITION_LABEL);
+    if (added !== null) adjustment += Math.abs(added);
+    const deducted = read(DEDUCTION_LABEL);
+    if (deducted !== null) adjustment -= Math.abs(deducted);
+  }
+  if (subtotals.length !== 1 || taxLines === 0) return null;
+  return subtotals[0] + tax + adjustment;
+}
+
+/**
  * Verify an extracted invoice against its source document.
  *
  * Each check is reported individually. A single boolean would tell an operator
@@ -213,14 +364,35 @@ export function verifyInvoice(data: InvoiceData, sourceText: string): Verificati
         `which is the known failure mode for thousands separators`,
     });
   } else {
-    const totalFound = amountAppearsIn(data.amount, sourceText);
+    // The total must be the amount on a total-like label, not merely a number
+    // that occurs somewhere. A document with no total label cannot confirm one.
+    const labelled = labelledTotals(sourceText);
+    const totalFound = totalIsLabelled(data.amount, sourceText);
     checks.push({
       name: "total_present_in_document",
       passed: totalFound,
       detail: totalFound
         ? undefined
-        : `extracted total ${data.amount} does not appear in the document`,
+        : labelled.length === 0
+          ? `extracted total ${data.amount} cannot be confirmed: the document has no total label ` +
+            `(total, amount due, balance due, gesamt, ...) with an amount on it`
+          : `extracted total ${data.amount} is not the amount on a total label ` +
+            `(found: ${labelled.join(", ")})`,
     });
+
+    // Parts must add up to the claimed total, when the document states them.
+    const reconciled = reconciledTotal(sourceText);
+    if (reconciled !== null) {
+      const adds = Math.abs(reconciled - data.amount) <= RECONCILE_TOLERANCE;
+      checks.push({
+        name: "subtotal_plus_tax_matches_total",
+        passed: adds,
+        detail: adds
+          ? undefined
+          : `subtotal + tax and adjustments is ${reconciled.toFixed(2)}, ` +
+            `but the extracted total is ${data.amount}`,
+      });
+    }
   }
 
   // ── Every line item appears in the document ────────────────────────────

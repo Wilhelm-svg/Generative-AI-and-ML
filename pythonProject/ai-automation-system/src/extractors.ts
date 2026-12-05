@@ -21,10 +21,13 @@
  *    reading the document can.
  */
 
+import { randomUUID } from "node:crypto";
 import { computeCost, logRequest } from "../../shared/observability.js";
 import type { ExtractFn } from "./groq.js";
 import { sendAutoReply, type EmailSender } from "./email.js";
+import { sideEffectKey } from "./idempotency.js";
 import { verifyInvoice } from "./verification.js";
+import { signedWebhookHeaders } from "./webhook.js";
 import type {
   EmailData,
   InvoiceData,
@@ -45,7 +48,7 @@ export interface PipelineDeps {
   /** Injected so the email path can be exercised without a provider. */
   sendEmail?: EmailSender;
   /** Injected so ticket routing can be asserted without a live webhook. */
-  routeTicket?: (payload: Record<string, unknown>) => Promise<void>;
+  routeTicket?: (payload: Record<string, unknown>, meta: { eventId?: string }) => Promise<void>;
 }
 
 /** Text handed to the model, whichever field the caller supplied. */
@@ -111,6 +114,8 @@ export interface PipelineContext {
   requestId?: string;
   /** Aborted by the worker when the attempt times out, so no call outlives it. */
   signal?: AbortSignal;
+  /** The job being run. Side-effect idempotency keys are derived from it. */
+  jobId?: string;
 }
 
 /** Per-request options carrying the attempt's signal, if it has one. */
@@ -196,6 +201,17 @@ urgency is high for explicit time pressure ("urgent", "ASAP", "immediately",
 sender is the email address the message came from, or "unknown".
 summary is at most 100 characters.`;
 
+const EMAIL_CATEGORIES = ["inquiry", "complaint", "support", "spam", "other"] as const;
+const EMAIL_INTENTS = ["question", "request", "feedback", "report", "unknown"] as const;
+const URGENCIES = ["low", "medium", "high"] as const;
+
+/** `value` if it is one of `allowed`, otherwise the explicit `fallback`. */
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : fallback;
+}
+
 /** RFC-shaped enough to reject anything that is not an address. */
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -218,10 +234,14 @@ export async function classifyEmail(
   );
 
   const raw = result.data;
+  // Model output is checked against the lists the prompt defines. A bare type check
+  // let "constructor" through as a category, and the category selects the template.
   const data: EmailData = {
-    category: typeof raw.category === "string" ? raw.category : "other",
-    intent: typeof raw.intent === "string" ? raw.intent : "unknown",
-    ...(typeof raw.urgency === "string" ? { urgency: raw.urgency } : {}),
+    category: oneOf(raw.category, EMAIL_CATEGORIES, "other"),
+    intent: oneOf(raw.intent, EMAIL_INTENTS, "unknown"),
+    ...(typeof raw.urgency === "string"
+      ? { urgency: oneOf(raw.urgency, URGENCIES, "medium") }
+      : {}),
     sender: typeof raw.sender === "string" ? raw.sender : "unknown",
     summary: typeof raw.summary === "string" ? raw.summary.slice(0, 100) : "",
   };
@@ -242,11 +262,18 @@ export async function classifyEmail(
    */
   const send = deps.sendEmail ?? sendAutoReply;
   if (EMAIL_PATTERN.test(data.sender)) {
+    // Keyed on the job, so a re-run of it (a retry, or a sweep re-queue after a
+    // crash between this send and `completeJob`) does not email twice.
     const outcome = await send({
       replyTo: data.sender,
       category: data.category,
       summary: data.summary,
       ...signalOf(context),
+      ...(context.jobId === undefined
+        ? {}
+        : {
+            idempotencyKey: sideEffectKey(context.jobId, "email_classification", "email-reply"),
+          }),
     });
     if (!outcome.sent) {
       console.warn(`[email] auto-reply not sent: ${outcome.error ?? "unknown error"}`);
@@ -272,6 +299,20 @@ const TICKET_PROMPT = `Categorise the support ticket. Respond with JSON only:
 summary is at most 100 characters.`;
 
 const PRIORITIES = new Set<TicketData["priority"]>(["low", "medium", "high", "critical"]);
+const TICKET_CATEGORIES = [
+  "billing",
+  "technical",
+  "account",
+  "feature_request",
+  "general",
+] as const;
+const TICKET_ROUTES = [
+  "billing-team",
+  "engineering-team",
+  "account-support",
+  "product-team",
+  "general-support",
+] as const;
 
 export async function categorizeTicket(
   input: ExtractorInput,
@@ -294,12 +335,12 @@ export async function categorizeTicket(
   const raw = result.data;
   const priority = raw.priority;
   const data: TicketData = {
-    category: typeof raw.category === "string" ? raw.category : "general",
+    category: oneOf(raw.category, TICKET_CATEGORIES, "general"),
     priority:
       typeof priority === "string" && PRIORITIES.has(priority as TicketData["priority"])
         ? (priority as TicketData["priority"])
         : "medium",
-    routing: typeof raw.routing === "string" ? raw.routing : "general-support",
+    routing: oneOf(raw.routing, TICKET_ROUTES, "general-support"),
     summary: typeof raw.summary === "string" ? raw.summary.slice(0, 100) : "",
   };
 
@@ -307,9 +348,21 @@ export async function categorizeTicket(
   // is something the job result can actually claim. A webhook failure is logged
   // and does not fail the job: the categorisation is still valid and useful, and
   // the operator's webhook being down is not the caller's problem.
-  const route = deps.routeTicket ?? ((payload) => postRoutingWebhook(payload, context.signal));
+  //
+  // The event id is derived from the job, so a re-run of it sends the same
+  // `webhook-id` and the receiver can drop the duplicate ticket.
+  const eventId =
+    context.jobId === undefined
+      ? undefined
+      : sideEffectKey(context.jobId, "support_ticket_categorization", "ticket-routing");
+  const route =
+    deps.routeTicket ??
+    ((payload, meta) => postRoutingWebhook(payload, meta.eventId, context.signal));
   try {
-    await route({ ...data, routed_at: new Date().toISOString() });
+    await route(
+      { ...data, routed_at: new Date().toISOString() },
+      eventId === undefined ? {} : { eventId },
+    );
   } catch (error) {
     console.warn(`[ticket] routing webhook failed: ${(error as Error).message}`);
   }
@@ -332,15 +385,31 @@ export async function categorizeTicket(
  */
 async function postRoutingWebhook(
   payload: Record<string, unknown>,
+  eventId: string | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
   const url = process.env.TICKET_WEBHOOK_URL?.trim();
   if (!url) return;
 
+  // Unsigned is refused, not sent. A receiver cannot tell an unsigned request from
+  // a forged one, so sending it buys nothing and a misconfigured deployment would
+  // look healthy. The refusal is logged by the caller and `index.ts` says so at
+  // startup; the job still completes, as it does for any webhook failure.
+  const secret = process.env.WEBHOOK_SECRET?.trim();
+  if (!secret) throw new Error("WEBHOOK_SECRET is not set; refusing to send an unsigned webhook");
+  const body = JSON.stringify(payload);
+  // Without a job there is no stable id, so a fresh one is used and no dedup is claimed.
+  const id = eventId ?? `msg_${randomUUID()}`;
+
   const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    headers: { "Content-Type": "application/json", ...signedWebhookHeaders(secret, id, body) },
+    body,
+    // A redirect is a failure, not a hop to follow (Standard Webhooks: "3xx:
+    // Failure"). Following one would replay the signed body to whatever host the
+    // response names, including an internal one. "error" makes fetch reject with a
+    // network error instead of following it.
+    redirect: "error",
     // Without a timeout a hung webhook holds a worker for as long as the socket
     // stays open, and the worker is the only thing draining the queue.
     signal: signal

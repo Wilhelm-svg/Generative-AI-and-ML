@@ -14,10 +14,19 @@ import { PgJobStore } from "./pgJobStore.js";
 import { Processor } from "./processor.js";
 import { createQueue } from "./redisQueue.js";
 import { createAutomationServer } from "./server.js";
+import { webhookSecretProblem } from "./webhook.js";
 
 const PROJECT = "ai-automation-system";
 const PORT = Number(process.env.PORT ?? 4001);
-const SHUTDOWN_GRACE_MS = 15_000;
+/**
+ * Whole-shutdown budget. It was 15s, which is longer than Docker's default
+ * `stop_grace_period` of 10s, so the compose stack's SIGKILL always arrived first
+ * and this timer never fired. 8s fits inside that default. Aborting the in-flight
+ * attempts takes a database write each, so the drain needs a fraction of it, and
+ * the rest is left for closing the server and the pool.
+ */
+const SHUTDOWN_GRACE_MS = 8_000;
+const DRAIN_BUDGET_MS = SHUTDOWN_GRACE_MS - 2_000;
 
 /**
  * Configuration without which the service cannot do its job at all. It exits
@@ -53,6 +62,17 @@ function loadConfig(): { groqApiKey: string } {
     console.warn(
       `[${PROJECT}] TICKET_WEBHOOK_URL is not set — tickets are categorised but not routed.`,
     );
+  } else {
+    // Unsigned webhooks are refused, not sent, so this is an error and not a hint:
+    // every ticket would be categorised and none routed.
+    const problem = webhookSecretProblem(process.env.WEBHOOK_SECRET);
+    if (problem) {
+      console.error(
+        `[${PROJECT}] TICKET_WEBHOOK_URL is set but ${problem} — the routing webhook will be ` +
+          `refused, not sent unsigned. Generate a secret with:\n` +
+          `  node -e "console.log('whsec_' + require('crypto').randomBytes(32).toString('base64'))"`,
+      );
+    }
   }
 
   return { groqApiKey: process.env.GROQ_API_KEY as string };
@@ -85,9 +105,10 @@ async function main(): Promise<void> {
   });
 
   /**
-   * Stop accepting connections, let the job in flight finish, then release the
-   * pool. A job can be most of the way through a paid model call, so an abrupt
-   * exit both wastes that spend and leaves the row in `processing`.
+   * Stop accepting connections, abort the jobs in flight and hand them back to the
+   * queue, then release the pool. A job can run for 60s and the process is not given
+   * that long, so waiting for it just meant being killed mid-job with the row left in
+   * `processing` until the sweep found it.
    */
   let shuttingDown = false;
   const shutdown = (signal: string): void => {
@@ -101,16 +122,21 @@ async function main(): Promise<void> {
     }, SHUTDOWN_GRACE_MS);
     force.unref();
 
-    server.close(() => {
-      void (async () => {
-        try {
-          await processor.stop();
-        } finally {
-          await closeDb().catch(() => undefined);
-          process.exit(0);
-        }
-      })();
-    });
+    // Stops accepting connections. The worker is stopped alongside rather than after
+    // it: the server only closes once every keep-alive connection ends, and the
+    // in-flight jobs must be aborted now, not when that happens.
+    const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeIdleConnections();
+
+    void (async () => {
+      try {
+        await processor.stop(DRAIN_BUDGET_MS);
+        await serverClosed;
+      } finally {
+        await closeDb().catch(() => undefined);
+        process.exit(0);
+      }
+    })();
   };
 
   process.on("SIGTERM", () => shutdown("SIGTERM"));

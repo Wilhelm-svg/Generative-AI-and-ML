@@ -77,7 +77,8 @@ only in an evaluation:
 | Check | What it catches |
 |---|---|
 | `total_not_truncated` | `$1,299.99` returned as `299.99` — leading digits dropped at a separator |
-| `total_present_in_document` | A total that appears nowhere in the source |
+| `total_present_in_document` | A total that is not the amount on, or immediately after, a total label (`total`, `grand total`, `amount due`, `balance due`, `Gesamt`, ...). A document with no total label cannot confirm one and is flagged |
+| `subtotal_plus_tax_matches_total` | Only when the document states a subtotal and a tax line: `subtotal + tax + shipping - discounts` must equal the total within 2 cents |
 | `line_item_amounts_present` | A hallucinated line item, e.g. an invented "Extended Warranty" |
 | `date_is_iso_and_valid` | `2024-13-45`, or a non-ISO format |
 | `currency_matches_document` | `EUR` returned for a document that only mentions `$` |
@@ -87,6 +88,23 @@ A failed check **does not discard the extraction**. The result is returned with 
 `verification` block listing what could not be confirmed, so a caller can route the
 document for human review. Silently dropping a field would be worse than reporting
 it as unverified.
+
+**"Appears somewhere" was not enough.** `total_present_in_document` used to ask
+whether the number occurs anywhere in the text, so for `Subtotal $750 / VAT $150 /
+Total $925` a model total of 750 or 150 was reported as verified. The total must now
+sit on a total-like label. `Subtotal`, `Total VAT`, `Total excl. VAT` and `Net total`
+are not total labels. The first amount after the label is the one compared, so a
+table row `Total $750 $150 $925` is not matched by accident. Labels are English and
+German (the fixture's languages) plus common French and Spanish forms. A missed label
+costs a false alarm; a wrong one would pass a wrong total, so the list is short on
+purpose. Totals are compared to half a cent, not a cent.
+
+**Digit grouping** accepts `.`, `,`, a space, NBSP (U+00A0), narrow NBSP (U+202F) and
+an apostrophe (`'` or U+2019). With only `.` and `,` known, `Total: 1 299,99 EUR` was
+read as `1` and `299,99`, so a model total of 299.99 passed and the truncation check
+never saw the larger number. Known limit: a quantity beside a price in a
+space-separated table (`2 500.00`) reads as one number, which is a false alarm and
+never a false pass.
 
 ### A check that was removed, and why
 
@@ -250,6 +268,7 @@ three services rather than one per service.
 | `EMAIL_RECIPIENT` | With Resend | The single mailbox replies are delivered to. See [Security](#security-model) |
 | `EMAIL_FROM` | No | Verified sender |
 | `TICKET_WEBHOOK_URL` | No | Ticket routing target. Absent, tickets are categorised but not routed |
+| `WEBHOOK_SECRET` | With `TICKET_WEBHOOK_URL` | Standard Webhooks signing secret: `whsec_` + base64 of 24-64 bytes. **Unset or invalid, the webhook is refused, not sent unsigned** (see [Side effects](#side-effects-idempotency-signing-shutdown)). Generate: `node -e "console.log('whsec_' + require('crypto').randomBytes(32).toString('base64'))"` |
 | `MAX_BODY_BYTES` | No | Default 102400 |
 | `CORS_ORIGIN` | No | Absent, no cross-origin header is sent at all |
 | `ENABLE_DEMO_TOKEN_ENDPOINT` | No | Re-enables `/token` under `NODE_ENV=production` |
@@ -280,6 +299,62 @@ the header and begins another.
 **Ticket routing forwards the categorisation, not the document.** The original text
 is deliberately not posted to the webhook: that would send untrusted caller content
 to a third-party system that never asked for it.
+
+## Side effects: idempotency, signing, shutdown
+
+The email send and the ticket webhook run inside the pipeline, before `completeJob`.
+A crash, a timeout or a database error between the effect and the completion write
+re-runs the job (a retry, or a sweep re-queue), so without a key it sent a second
+email or created a second ticket.
+
+**Deduplication, not exactly-once.** Every attempt at one job derives the same key,
+`<kind>/<job_id>/<pipeline>` (`email-reply/…`, `ticket-routing/…`; `src/idempotency.ts`):
+
+- **Email.** Sent as Resend's `Idempotency-Key` header. Resend remembers a key for
+  **24 hours** and returns the original response for a repeat, without sending
+  again. A key is 1-256 characters. After 24 hours a repeat would send. The same key
+  with a different body is a `409 invalid_idempotent_request`: the model re-runs, its
+  summary can differ, and that attempt's email is refused rather than duplicated. It
+  surfaces as a warning, not a failed job. Source:
+  https://resend.com/docs/dashboard/emails/idempotency-keys
+- **Webhook.** Sent as the Standard Webhooks `webhook-id`, which the spec says stays
+  the same across retries of an event and is meant to be used by the receiver as an
+  idempotency key. The guarantee therefore depends on the receiver deduplicating on
+  it, and on its window (the spec suggests remembering ids for minutes). The id may
+  not contain `.`. Source:
+  https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
+
+Neither side makes this exactly-once: a re-run after the window, a receiver that does
+not deduplicate, or a send that fails after the provider accepted it can still repeat
+or lose an effect. The pipeline's own result is still written once, by `completeJob`.
+
+**Webhook signing.** Requests carry `webhook-id`, `webhook-timestamp` (integer unix
+seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 over id.timestamp.body>`,
+keyed by the base64-decoded part of `WEBHOOK_SECRET` after `whsec_`. A test verifies
+this with a separately written HMAC, not the implementation's own. **Decision: with no
+valid `WEBHOOK_SECRET` the webhook is refused, not sent unsigned.** A receiver cannot
+tell an unsigned request from a forged one, and sending anyway would make a
+misconfigured deployment look healthy. The job still completes, the refusal is logged
+as a warning on every ticket, and `index.ts` logs an error at startup. The cost: set
+`TICKET_WEBHOOK_URL` without `WEBHOOK_SECRET` and no ticket is routed. Redirects are
+not followed (`redirect: "error"`; the spec lists `3xx` as a failure), so the signed
+body cannot be replayed to a host the receiver names. fetch semantics:
+https://developer.mozilla.org/en-US/docs/Web/API/RequestInit
+
+**Model output is validated before it reaches a side effect.** Email category,
+intent and urgency, and ticket category and routing, must be in the lists the
+prompts define, else `other`, `unknown`, `medium`, `general`, `general-support`.
+Template lookup uses a `Map`, so a category such as `constructor` can no longer
+resolve through the prototype and throw.
+
+**Shutdown.** On `SIGTERM` the worker stops claiming, aborts each in-flight attempt
+through its per-attempt `AbortController`, records it with `failJob` as a retryable
+failure (`worker shutdown`, due immediately) and re-enqueues it, so a sibling or the
+next process picks it up in seconds instead of after the 120s stalled-job sweep.
+The whole shutdown is bounded by `SHUTDOWN_GRACE_MS` (8s, fitting Docker's default 10s
+`stop_grace_period`); a job whose record cannot be written in time is left to the
+sweep. The aborted attempt counts against `MAX_ATTEMPTS`, so a job aborted on its
+last attempt is parked as `failed`.
 
 ## Observability and request correlation
 
@@ -333,7 +408,7 @@ provenance rather than a file that may be older than the code:
 | Currency accuracy | 100.0% | reported |
 | Date accuracy | 100.0% | reported |
 | **Line-item amounts exact** | **83.3%** (5/6 determinate) | ≥ 60% |
-| Verification verdict correct | **100.0%** (16/16) | ≥ 80% |
+| Verification verdict correct | **100.0%** (16/16), measured with the previous harness on 2026-10-02; re-run pending (the verifier's total check changed since). Hermetic replay of the fixture's expected values through the new verifier: 14 confirmed, 2 flagged, 0 false alarms | ≥ 80% |
 | Email category accuracy | 100.0% (8/8) | ≥ 62.5% |
 | Ticket category accuracy | 100.0% (8/8) | ≥ 62.5% |
 | Ticket routing accuracy | 100.0% | reported |
@@ -446,14 +521,15 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 powershell -ExecutionPolicy Bypass -File verify.ps1 -WithEvaluation
 
 # Or the individual stages:
-npm test              # 181 unit tests, no external dependencies
+npm test              # 245 unit tests, no external dependencies
+npm run evaluate:verifier   # hermetic verifier eval: replay + 266 adversarial cases, no API key
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint
 npm run format:check
 npm run build
 
-# 21 integration tests against real Postgres and the shipped schema.
+# 23 integration tests against real Postgres and the shipped schema.
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration
 
@@ -574,12 +650,16 @@ second copy of signature verification is a second place for a downgrade bug to h
   real-world invoice layouts, and it is deliberately not a random sample — so 100%
   on it is a statement about those sixteen failure modes, not about invoices in
   general. There are no scanned-image PDFs at all; this service takes text.
-- **Verification is unmeasured against a hostile model.** The verdict metric is 16/16
-  on documents where the model happened to be right or honestly unverifiable. Nobody
-  has measured the rate at which a *wrong* extraction slips past the checks, because
-  that needs wrong extractions to test with, and the current model does not produce
-  them on this set. The harness reports "wrong extractions that passed verification"
-  precisely so the number appears the first time it is non-zero.
+- **Verification against wrong extractions is measured on injected ones, not on a
+  model's own mistakes.** `npm run evaluate:verifier` (no API key) feeds the verifier
+  266 deliberately wrong extractions (the VAT, the subtotal or another line as the
+  total, one cent off, x10 and /10, and every proper truncation under eight
+  digit-grouping styles) and counts the ones it confirmed: **0 passed**. The same
+  suite on the previous verifier passed **85 of 266**. The same script replays the
+  fixture's expected values as model output: 14 confirmed, 2 flagged (the two
+  unverifiable documents), 0 false alarms, identical before and after. Injected
+  errors are the ones thought of; a live model can still produce a mistake outside
+  them. The live harness still reports "wrong extractions that passed verification".
 - **The email pipeline sends to one mailbox.** That is the security control described
   above, not a feature. A real deployment wanting genuine auto-replies needs a
   verified-sender flow and an explicit recipient allowlist.

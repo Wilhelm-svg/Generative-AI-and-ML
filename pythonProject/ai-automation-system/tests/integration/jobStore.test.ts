@@ -1,7 +1,20 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeDb, getDbAsync, initDb } from "../../../shared/db.js";
 import { MAX_ATTEMPTS, PgJobStore } from "../../src/pgJobStore.js";
+import { Processor } from "../../src/processor.js";
+import { InMemoryJobQueue } from "../../src/redisQueue.js";
+import type { ExtractFn } from "../../src/groq.js";
 import type { StructuredOutput } from "../../src/types.js";
+
+// Telemetry is not under test and would write to `request_logs`.
+vi.mock("../../../shared/observability.js", () => ({
+  withObservability: (
+    _metrics: unknown,
+    fn: (context: { setUsage: () => void }) => Promise<unknown>,
+  ) => fn({ setUsage: () => undefined }),
+  logRequest: () => Promise.resolve(),
+  computeCost: () => 0,
+}));
 
 /**
  * The store, against a real Postgres running the shipped schema.
@@ -472,5 +485,131 @@ describeIfDb("PgJobStore against the shipped schema", () => {
       const job = await store.createJob({ userId: "it-alice", pipeline, inputText: "x" });
       expect(job.pipeline_type).toBe(pipeline);
     }
+  });
+});
+
+const classification: ExtractFn = () =>
+  Promise.resolve({
+    data: {
+      category: "complaint",
+      intent: "request",
+      urgency: "high",
+      sender: "customer@example.com",
+      summary: "refund",
+    },
+    tokensIn: 1,
+    tokensOut: 1,
+    model: "openai/gpt-oss-120b",
+  });
+
+describeIfDb("worker shutdown and re-runs against the shipped schema", () => {
+  beforeAll(async () => {
+    await initDb();
+  });
+
+  afterAll(async () => {
+    await closeDb();
+  });
+
+  beforeEach(async () => {
+    const db = await getDbAsync();
+    await db.query(`DELETE FROM jobs WHERE user_id LIKE 'it-%'`);
+  });
+
+  it("returns an aborted in-flight job to pending at once, and another worker finishes it", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const created = await store.createJob({
+      userId: "it-shutdown",
+      pipeline: "email_classification",
+      inputText: "From: customer@example.com\nI want a refund.",
+    });
+    const queue = new InMemoryJobQueue();
+    let started = false;
+    const parked: ExtractFn = (_prompt, _text, options) =>
+      new Promise((_, reject) => {
+        started = true;
+        options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), {
+          once: true,
+        });
+      });
+
+    const first = new Processor(store, queue, { extract: parked });
+    first.start();
+    await queue.enqueue(created.job_id);
+    await vi.waitFor(() => expect(started).toBe(true));
+
+    const begun = Date.now();
+    await first.stop();
+    expect(Date.now() - begun).toBeLessThan(2_000);
+
+    // Recorded as a retryable failure, claimable immediately, and back on the queue.
+    const returned = await store.getJob(created.job_id, "it-shutdown");
+    expect(returned?.status).toBe("pending");
+    expect(returned?.error).toBe("worker shutdown");
+    expect(returned?.attempts).toBe(1);
+    expect(await queue.depth()).toBe(1);
+
+    const keys: (string | undefined)[] = [];
+    const second = new Processor(store, queue, {
+      extract: classification,
+      sendEmail: (request) => {
+        keys.push(request.idempotencyKey);
+        return Promise.resolve({ sent: true });
+      },
+    });
+    second.start();
+    await vi.waitFor(
+      async () => {
+        expect((await store.getJob(created.job_id, "it-shutdown"))?.status).toBe("completed");
+      },
+      { timeout: 5_000 },
+    );
+    await second.stop();
+
+    expect(keys).toEqual([`email-reply/${created.job_id}/email_classification`]);
+  });
+
+  it("sends the same email idempotency key when a job is re-run after a failed completion write", async () => {
+    // The crash window the fix is for: the email has gone out, then `completeJob`
+    // fails, so the row is retried and the pipeline runs again. Resend deduplicates
+    // on the key; what this proves is that the second attempt presents the same one.
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const created = await store.createJob({
+      userId: "it-rerun",
+      pipeline: "email_classification",
+      inputText: "From: customer@example.com\nI want a refund.",
+    });
+    const keys: (string | undefined)[] = [];
+    let failNextCompletion = true;
+    const flaky = Object.create(store) as PgJobStore;
+    flaky.completeJob = (jobId, result) => {
+      if (failNextCompletion) {
+        failNextCompletion = false;
+        return Promise.reject(new Error("connection terminated"));
+      }
+      return store.completeJob(jobId, result);
+    };
+    const processor = new Processor(flaky, new InMemoryJobQueue(), {
+      extract: classification,
+      sendEmail: (request) => {
+        keys.push(request.idempotencyKey);
+        return Promise.resolve({ sent: true });
+      },
+    });
+
+    await processor.processJob(created.job_id);
+    const afterCrash = await store.getJob(created.job_id, "it-rerun");
+    expect(afterCrash?.status).toBe("pending");
+    expect(afterCrash?.error).toMatch(/connection terminated/);
+
+    // What the sweep does once the backoff has passed.
+    const db = await getDbAsync();
+    await db.query(`UPDATE jobs SET run_after = NULL WHERE job_id = $1`, [created.job_id]);
+    await processor.processJob(created.job_id);
+
+    expect((await store.getJob(created.job_id, "it-rerun"))?.status).toBe("completed");
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBe(`email-reply/${created.job_id}/email_classification`);
+    expect(keys[1]).toBe(keys[0]);
   });
 });

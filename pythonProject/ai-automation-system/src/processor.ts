@@ -105,6 +105,12 @@ export class Processor {
   /** Resolves when the loop has exited, so shutdown can wait for it. */
   private loopFinished: Promise<void> = Promise.resolve();
   private sweepTimer: NodeJS.Timeout | null = null;
+  /** The per-attempt controllers of jobs being run now, so shutdown can abort them. */
+  private readonly inFlight = new Map<string, AbortController>();
+  /** Set once `stop()` has begun, for a job claimed after it aborted the others. */
+  private stopping = false;
+  /** Woken each time `inFlight` empties, so shutdown can wait for the abort to be recorded. */
+  private idleWaiters: (() => void)[] = [];
   private readonly options: Required<ProcessorOptions>;
 
   constructor(
@@ -124,6 +130,7 @@ export class Processor {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.stopping = false;
     this.loopFinished = this.loop();
 
     // Re-queue jobs abandoned by a worker that died, and pending rows whose queue
@@ -135,19 +142,63 @@ export class Processor {
     this.sweepTimer.unref();
   }
 
-  /** Stop accepting work and wait for the job in flight to finish. */
-  async stop(): Promise<void> {
+  /**
+   * Stop claiming work, abort the jobs in flight and hand them back to the queue.
+   *
+   * This used to wait for the job in flight to finish. A job can run for
+   * `jobTimeoutMs` (60s) and the process is given far less than that, so the
+   * process was killed mid-job and the row sat in `processing` until the sweep
+   * found it after `stalledAfterMs`. Each in-flight attempt is aborted through its
+   * own controller instead, and `processJob` records it as a retryable failure and
+   * re-enqueues it at once, so the next process (or a sibling worker) picks it up
+   * in seconds. The side effects are keyed on the job, so the re-run does not
+   * repeat an email or a ticket that already went out.
+   *
+   * Bounded by `graceMs`: a job whose pipeline ignores its signal is left for the
+   * sweep rather than holding the process past its stop period. Shutdown costs the
+   * aborted attempt, so a job on its last attempt is parked as failed, the same
+   * outcome as the sweep gives a worker lost during a final attempt.
+   */
+  async stop(graceMs = 10_000): Promise<void> {
     this.running = false;
+    this.stopping = true;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
     // Pending retries are dropped, not flushed: their `run_after` is in the row, so
     // the sweep re-queues them once due, in this process or the next one.
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
+
+    const deadline = Date.now() + graceMs;
+    const remaining = (): number => Math.max(0, deadline - Date.now());
+    for (const controller of this.inFlight.values()) controller.abort(SHUTDOWN);
+    // Waits for each aborted attempt to write its failure and re-enqueue, which has
+    // to happen before the queue is closed.
+    await this.untilIdle(remaining());
+    if (this.inFlight.size > 0) {
+      console.warn(
+        `[processor] ${this.inFlight.size} job(s) still running after ${graceMs}ms; ` +
+          `left for the stalled-job sweep`,
+      );
+    }
     // Releases a blocking queue read so the loop can notice `running === false`
     // rather than sitting out its full wait.
     await this.queue.close().catch(() => undefined);
-    await this.loopFinished;
+    await Promise.race([this.loopFinished, sleep(remaining(), true)]);
+  }
+
+  /** Resolve when no job is in flight, or after `ms`, whichever comes first. */
+  private untilIdle(ms: number): Promise<void> {
+    if (this.inFlight.size === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(done, ms);
+      timer.unref();
+      function done(): void {
+        clearTimeout(timer);
+        resolve();
+      }
+      this.idleWaiters.push(done);
+    });
   }
 
   async sweep(): Promise<number> {
@@ -195,6 +246,13 @@ export class Processor {
       try {
         const jobId = await this.queue.take(this.options.queueWaitSeconds);
         if (jobId === null) continue;
+        if (!this.running) {
+          // Taken off the queue in the instant before `stop()`: hand it back
+          // unclaimed rather than start work that would be aborted at once. The row
+          // is still `pending`, so the sweep covers a failed hand-back.
+          await this.queue.enqueue(jobId).catch(() => undefined);
+          break;
+        }
         await this.processJob(jobId);
       } catch (error) {
         // A queue or database outage must not kill the worker; it backs off and
@@ -220,6 +278,10 @@ export class Processor {
     // One controller per attempt. Aborting it on timeout is what actually stops the
     // model call; rejecting the race alone left it running and billed.
     const controller = new AbortController();
+    this.inFlight.set(jobId, controller);
+    // Claimed in the instant between `stop()` aborting what it could see and this
+    // line: abort it now rather than let it run out its timeout.
+    if (this.stopping) controller.abort(SHUTDOWN);
 
     try {
       const output = await withObservability(
@@ -230,12 +292,17 @@ export class Processor {
         },
         () =>
           withTimeout(
-            runPipeline(
-              job.pipeline_type,
-              { input_text: job.input_text, input_json: job.input_json },
-              this.deps,
-              { userId: job.user_id, signal: controller.signal },
-            ),
+            // Raced against the abort so a pipeline that ignores its signal still
+            // lets shutdown record the failure instead of waiting on it.
+            Promise.race([
+              runPipeline(
+                job.pipeline_type,
+                { input_text: job.input_text, input_json: job.input_json },
+                this.deps,
+                { userId: job.user_id, signal: controller.signal, jobId },
+              ),
+              rejectOnAbort(controller.signal),
+            ]),
             this.options.jobTimeoutMs,
             () => controller.abort(),
           ),
@@ -246,11 +313,19 @@ export class Processor {
       }
     } catch (caught) {
       // An aborted attempt surfaces as whatever the cancelled call threw (an
-      // AbortError, a "fetch failed"). It is a timeout, and is recorded as one.
-      const error = controller.signal.aborted ? new Error("job timeout") : caught;
+      // AbortError, a "fetch failed"). It is a timeout, and is recorded as one,
+      // unless `stop()` aborted it, which is recorded as a shutdown.
+      const shutdown = controller.signal.aborted && controller.signal.reason === SHUTDOWN;
+      const error = shutdown
+        ? SHUTDOWN
+        : controller.signal.aborted
+          ? new Error("job timeout")
+          : caught;
       const reason = error instanceof Error ? error.message : "unknown processing error";
       const retryable = isRetryableFailure(error) && job.attempts < MAX_ATTEMPTS;
-      const delayMs = retryable ? retryDelayMs(job.attempts, error, this.options.random) : 0;
+      // A shutdown retry is due now: the point is for the next process to take it.
+      const delayMs =
+        retryable && !shutdown ? retryDelayMs(job.attempts, error, this.options.random) : 0;
       const failed = await this.store.failJob(jobId, reason, {
         retryable,
         ...(retryable ? { retryAfterMs: delayMs } : {}),
@@ -261,7 +336,14 @@ export class Processor {
         return;
       }
 
-      if (retryable) {
+      if (retryable && shutdown) {
+        console.warn(`[processor] job ${jobId} aborted for shutdown; re-queued for another worker`);
+        await this.queue.enqueue(jobId).catch((enqueueError: unknown) => {
+          console.error(
+            `[processor] could not re-queue job ${jobId}; the sweep will: ${(enqueueError as Error).message}`,
+          );
+        });
+      } else if (retryable) {
         console.warn(
           `[processor] job ${jobId} failed (attempt ${job.attempts}/${MAX_ATTEMPTS}), retry in ${delayMs}ms: ${reason}`,
         );
@@ -269,8 +351,25 @@ export class Processor {
       } else {
         console.error(`[processor] job ${jobId} failed permanently: ${reason}`);
       }
+    } finally {
+      this.inFlight.delete(jobId);
+      if (this.inFlight.size === 0) {
+        for (const wake of this.idleWaiters.splice(0)) wake();
+      }
     }
   }
+}
+
+/** A promise that only ever rejects, with the signal's reason, when it aborts. */
+function rejectOnAbort(signal: AbortSignal): Promise<never> {
+  return new Promise<never>((_, reject) => {
+    // `reason` is `unknown`; `stop()` aborts with an Error and a timeout with a
+    // DOMException, which is one, but the type does not say so.
+    const fail = (): void =>
+      reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    if (signal.aborted) fail();
+    else signal.addEventListener("abort", fail, { once: true });
+  });
 }
 
 /**
@@ -301,4 +400,11 @@ export async function withTimeout<T>(
   }
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number, unref = false): Promise<void> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (unref) timer.unref();
+  });
+
+/** Why an attempt was aborted by `stop()`, as opposed to timing out. */
+const SHUTDOWN = new Error("worker shutdown");
