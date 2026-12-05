@@ -228,6 +228,47 @@ describe("circuitBreaker", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not count errors that isFailure rejects, and leaves the streak intact", async () => {
+    const options = {
+      failureThreshold: 3,
+      isFailure: (e: unknown) => !(e as Error).message.startsWith("bad input"),
+    };
+    const outage = vi.fn().mockRejectedValue(new Error("upstream down"));
+    const badInput = vi.fn().mockRejectedValue(new Error("bad input"));
+
+    // Two real failures, then a burst of caller errors well past the threshold.
+    await expect(circuitBreaker("filtered", outage, options)).rejects.toThrow("upstream down");
+    await expect(circuitBreaker("filtered", outage, options)).rejects.toThrow("upstream down");
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await expect(circuitBreaker("filtered", badInput, options)).rejects.toThrow("bad input");
+    }
+    expect(circuitState("filtered")).toBe("closed");
+
+    // The streak was neither reset nor extended: one more real failure opens it.
+    await expect(circuitBreaker("filtered", outage, options)).rejects.toThrow("upstream down");
+    expect(circuitState("filtered")).toBe("open");
+  });
+
+  it("frees a half-open trial slot when the trial fails with an uncounted error", async () => {
+    await expect(
+      circuitBreaker("trial-filtered", () => Promise.reject(new Error("down")), {
+        failureThreshold: 1,
+      }),
+    ).rejects.toThrow("down");
+
+    const options = { resetTimeoutMs: 0, isFailure: () => false };
+    await expect(
+      circuitBreaker("trial-filtered", () => Promise.reject(new Error("bad input")), options),
+    ).rejects.toThrow("bad input");
+
+    // Not reopened and not stuck: the next caller gets to be the trial.
+    expect(circuitState("trial-filtered")).toBe("half-open");
+    await expect(
+      circuitBreaker("trial-filtered", () => Promise.resolve("ok"), options),
+    ).resolves.toBe("ok");
+    expect(circuitState("trial-filtered")).toBe("closed");
+  });
 });
 
 /**

@@ -238,6 +238,13 @@ export interface CircuitBreakerOptions {
   failureThreshold?: number;
   /** How long to stay open before allowing a trial request. */
   resetTimeoutMs?: number;
+  /**
+   * Whether a thrown error says the dependency is unhealthy. Defaults to
+   * counting everything. An error for which this returns false is rethrown
+   * without touching the failure count, so a caller's bad input cannot open a
+   * breaker that other callers share.
+   */
+  isFailure?: (error: unknown) => boolean;
 }
 
 /**
@@ -253,7 +260,7 @@ export async function circuitBreaker<T>(
   fn: () => Promise<T>,
   options: CircuitBreakerOptions = {},
 ): Promise<T> {
-  const { failureThreshold = 5, resetTimeoutMs = 30_000 } = options;
+  const { failureThreshold = 5, resetTimeoutMs = 30_000, isFailure = () => true } = options;
   const circuit: Circuit = circuits.get(name) ?? {
     consecutiveFailures: 0,
     openedAt: 0,
@@ -291,6 +298,9 @@ export async function circuitBreaker<T>(
     circuit.consecutiveFailures = 0;
     return result;
   } catch (error) {
+    // Says nothing about the dependency, so neither count it nor close a trial
+    // on it; the `finally` frees the trial slot for the next caller.
+    if (!isFailure(error)) throw error;
     circuit.consecutiveFailures += 1;
     // A failed trial reopens the breaker immediately — one confirmation that the
     // upstream is still down is enough, and it restarts the cooldown clock.

@@ -1,3 +1,4 @@
+import { ToolInputError } from "../errors.js";
 import type { Tool } from "../types.js";
 
 /**
@@ -34,20 +35,20 @@ export const calculatorTool: Tool = {
     const expression = params["expression"];
 
     if (typeof expression !== "string" || expression.trim().length === 0) {
-      throw new Error("Missing expression parameter");
+      throw new ToolInputError("Missing expression parameter");
     }
     if (expression.length > MAX_EXPRESSION_LENGTH) {
-      throw new Error(
+      throw new ToolInputError(
         `Expression exceeds ${MAX_EXPRESSION_LENGTH} characters (received ${expression.length})`,
       );
     }
     if (!SAFE_EXPRESSION.test(expression)) {
-      throw new Error(`Unsafe expression: ${expression}`);
+      throw new ToolInputError(`Unsafe expression: ${expression}`);
     }
 
     const exponentCount = (expression.match(/\^/g) ?? []).length;
     if (exponentCount > MAX_EXPONENT_OPERATORS) {
-      throw new Error(
+      throw new ToolInputError(
         `Expression uses ${exponentCount} exponent operators; at most ${MAX_EXPONENT_OPERATORS} ` +
           `are allowed because chained exponentiation can block the event loop`,
       );
@@ -58,8 +59,8 @@ export const calculatorTool: Tool = {
       // `^` is bitwise XOR in JavaScript; planners write it meaning exponentiation.
       const jsExpression = expression.replace(/\^/g, "**");
       // Dynamic evaluation, deliberately. It is defensible only because of the
-      // checks above: the input cannot contain a letter, so no identifier —
-      // `require`, `process`, `globalThis` — is reachable, and both length and
+      // checks above: the input cannot contain a letter, so no identifier â€”
+      // `require`, `process`, `globalThis` â€” is reachable, and both length and
       // exponent count are bounded. A real expression parser would be safer
       // still; this is ~10 lines with no dependency and a one-sentence security
       // argument. The rule is disabled here and nowhere else.
@@ -68,7 +69,7 @@ export const calculatorTool: Tool = {
     } catch {
       // Syntactically valid characters can still form an invalid expression,
       // e.g. "1+" or "()". The evaluator's own message is not useful here.
-      throw new Error(`Failed to evaluate: ${expression}`);
+      throw new ToolInputError(`Failed to evaluate: ${expression}`);
     }
 
     // Unreachable as the alphabet stands: with no letters permitted there is no
@@ -77,15 +78,15 @@ export const calculatorTool: Tool = {
     // because that is a property of the regex, not of this function, and widening
     // the alphabet would silently make it reachable. The property is asserted in
     // tools.test.ts ("calculator result-type invariant"), which fuzzes the
-    // permitted alphabet and fails if any input ever returns a non-number — so
+    // permitted alphabet and fails if any input ever returns a non-number â€” so
     // this branch is verified to be unreachable rather than assumed to be.
     if (typeof result !== "number") {
-      throw new Error(`Expression did not evaluate to a number: ${expression}`);
+      throw new ToolInputError(`Expression did not evaluate to a number: ${expression}`);
     }
     // NaN and Infinity are not answers. Returning them lets a downstream step
     // treat "0/0" as a successful calculation and build on a meaningless value.
     if (!Number.isFinite(result)) {
-      throw new Error(
+      throw new ToolInputError(
         `Expression evaluated to ${String(result)}, which is not a usable result: ${expression}`,
       );
     }

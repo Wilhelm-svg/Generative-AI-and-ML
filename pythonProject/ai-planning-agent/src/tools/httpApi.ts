@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP, type LookupFunction } from "node:net";
+import { ToolInputError } from "../errors.js";
 import type { Tool } from "../types.js";
 
 /**
@@ -70,6 +71,30 @@ function allowedHosts(): string[] {
 }
 
 /**
+ * Expand an IPv6 literal that `isIP` has already accepted to its eight 16-bit
+ * groups. Handles `::` compression, a dotted IPv4 tail and a zone id.
+ */
+function expandIPv6(address: string): number[] {
+  let text = address.toLowerCase();
+  const zone = text.indexOf("%");
+  if (zone !== -1) text = text.slice(0, zone);
+
+  const tail = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (tail) {
+    const [a, b, c, d] = tail.slice(1).map(Number);
+    text = `${text.slice(0, tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+
+  // `isIP` has already vouched for the shape, so there is at most one `::`.
+  const parse = (part: string): number[] =>
+    part === "" ? [] : part.split(":").map((group) => parseInt(group, 16));
+  const [head, rest = ""] = text.split("::");
+  const before = parse(head);
+  const after = parse(rest);
+  return [...before, ...new Array<number>(8 - before.length - after.length).fill(0), ...after];
+}
+
+/**
  * Whether an IP address belongs to a range that should never be reachable from
  * a tool acting on untrusted instructions.
  */
@@ -91,13 +116,27 @@ export function isBlockedAddress(address: string): boolean {
   }
 
   if (family === 6) {
-    const normalised = address.toLowerCase().replace(/^\[|\]$/g, "");
-    if (normalised === "::1" || normalised === "::") return true; // loopback, unspecified
-    if (normalised.startsWith("fe80")) return true; // link-local
-    if (/^f[cd]/.test(normalised)) return true; // unique-local
-    // IPv4-mapped (::ffff:127.0.0.1) must be judged on the embedded address.
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalised);
-    if (mapped) return isBlockedAddress(mapped[1]);
+    const hextets = expandIPv6(address);
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
+
+    if (hextets.slice(0, 7).every((h) => h === 0) && (h7 === 0 || h7 === 1)) return true; // ::, ::1
+    if ((h0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((h0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+    if ((h0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+
+    // Forms that carry an IPv4 address are judged on that address, or the
+    // private ranges are reachable through them. The WHATWG URL parser rewrites
+    // http://[::ffff:127.0.0.1]/ to [::ffff:7f00:1], so the dotted spelling is
+    // not the only one a caller or a resolver can present.
+    const ipv4 = (high: number, low: number): string =>
+      `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+    const upperZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0;
+    if (upperZero && h5 === 0xffff) return isBlockedAddress(ipv4(h6, h7)); // ::ffff:0:0/96 mapped
+    if (upperZero && h5 === 0) return isBlockedAddress(ipv4(h6, h7)); // ::/96 compatible
+    if (h0 === 0x64 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+      return isBlockedAddress(ipv4(h6, h7)); // 64:ff9b::/96 NAT64
+    }
+    if (h0 === 0x2002) return isBlockedAddress(ipv4(h1, h2)); // 2002::/16 6to4
     return false;
   }
 
@@ -109,9 +148,16 @@ export function isBlockedAddress(address: string): boolean {
 export type Resolver = (hostname: string) => Promise<string[]>;
 
 const systemResolver: Resolver = async (hostname) => {
-  const entries = await dnsLookup(hostname, { all: true, verbatim: true }).catch(() => {
-    throw new Error(`Could not resolve host '${hostname}'`);
-  });
+  const entries = await dnsLookup(hostname, { all: true, verbatim: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      // A name that does not exist is the caller's mistake; a resolver that is
+      // down or timing out (EAI_AGAIN and friends) is infrastructure.
+      if (error.code === "ENOTFOUND") {
+        throw new ToolInputError(`Could not resolve host '${hostname}'`);
+      }
+      throw new Error(`Could not resolve host '${hostname}'`);
+    },
+  );
   return entries.map((entry) => entry.address);
 };
 
@@ -131,7 +177,7 @@ async function resolveAndValidate(hostname: string, resolve: Resolver): Promise<
   // "localtest.me" and countless other public names point inside the network.
   if (isIP(bare) > 0) {
     if (isBlockedAddress(bare)) {
-      throw new Error(
+      throw new ToolInputError(
         `Host '${hostname}' is a private or loopback address (${bare}); refusing to fetch it`,
       );
     }
@@ -140,12 +186,12 @@ async function resolveAndValidate(hostname: string, resolve: Resolver): Promise<
 
   const addresses = await resolve(bare);
   if (addresses.length === 0) {
-    throw new Error(`Could not resolve host '${hostname}'`);
+    throw new ToolInputError(`Could not resolve host '${hostname}'`);
   }
 
   const blocked = addresses.find((address) => isBlockedAddress(address));
   if (blocked !== undefined) {
-    throw new Error(
+    throw new ToolInputError(
       `Host '${hostname}' resolves to a private or loopback address (${blocked}); ` +
         `refusing to fetch it`,
     );
@@ -192,17 +238,21 @@ export async function assertUrlIsFetchable(
   try {
     url = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid url: ${rawUrl}`);
+    throw new ToolInputError(`Invalid url: ${rawUrl}`);
   }
 
   if (!ALLOWED_PROTOCOLS.has(url.protocol)) {
-    throw new Error(`Blocked protocol '${url.protocol}'; only http and https are permitted`);
+    throw new ToolInputError(
+      `Blocked protocol '${url.protocol}'; only http and https are permitted`,
+    );
   }
 
   const hostname = url.hostname.toLowerCase();
   const allowlist = allowedHosts();
   if (allowlist.length > 0 && !allowlist.includes(stripBrackets(hostname))) {
-    throw new Error(`Host '${hostname}' is not in HTTP_TOOL_ALLOWED_HOSTS; refusing to fetch it`);
+    throw new ToolInputError(
+      `Host '${hostname}' is not in HTTP_TOOL_ALLOWED_HOSTS; refusing to fetch it`,
+    );
   }
 
   // Resolved and checked here so a blocked host is reported as a clear tool
@@ -289,7 +339,7 @@ export const nodeTransport: HttpTransport = (options) =>
           if (total > options.maxResponseBytes) {
             response.destroy();
             request.destroy();
-            fail(new Error(`Response exceeds the ${options.maxResponseBytes} byte limit`));
+            fail(new ToolInputError(`Response exceeds the ${options.maxResponseBytes} byte limit`));
             return;
           }
           chunks.push(chunk);
@@ -368,13 +418,13 @@ export function createHttpApiTool(options: HttpApiToolOptions = {}): Tool {
     async invoke(params: Record<string, unknown>): Promise<unknown> {
       const rawUrl = params["url"];
       if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
-        throw new Error("Missing url parameter");
+        throw new ToolInputError("Missing url parameter");
       }
 
       const rawMethod = params["method"];
       const method = (typeof rawMethod === "string" ? rawMethod : "GET").toUpperCase();
       if (!ALLOWED_METHODS.has(method)) {
-        throw new Error(`Blocked method '${method}'`);
+        throw new ToolInputError(`Blocked method '${method}'`);
       }
 
       const url = await assertUrlIsFetchable(rawUrl, resolve);

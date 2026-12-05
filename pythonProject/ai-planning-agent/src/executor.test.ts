@@ -3,7 +3,10 @@ import * as fc from "fast-check";
 import { PREVIOUS_RESULT_TOKEN, resolveParams, ToolExecutor } from "./executor.js";
 import { InMemoryLogger } from "./logger.js";
 import { InMemoryToolRegistry } from "./toolRegistry.js";
-import { resetCircuit } from "../../shared/llmops.js";
+import { circuitState, resetCircuit } from "../../shared/llmops.js";
+import { ToolInputError } from "./errors.js";
+import { calculatorTool } from "./tools/calculator.js";
+import { createHttpApiTool } from "./tools/httpApi.js";
 import type { Step, Tool } from "./types.js";
 
 /** Unique per test, so the shared circuit-breaker registry cannot leak state. */
@@ -270,6 +273,72 @@ describe("execution outcomes", () => {
     expect(result.error).toMatch(/[Cc]ircuit/);
     // The point of the breaker: no further traffic reaches the failing tool.
     expect(calls).toBe(callsBeforeOpen);
+  });
+
+  it("does not retry a caller-caused error", async () => {
+    const name = uniqueName();
+    let calls = 0;
+    const { executor } = harness({
+      name,
+      invoke: async () => {
+        calls++;
+        throw new ToolInputError("Unsafe expression");
+      },
+    });
+
+    const result = await executor.execute(step(name), {});
+
+    expect(result).toEqual({ success: false, error: "Unsafe expression" });
+    expect(calls).toBe(1);
+  });
+
+  it("keeps the breaker closed through a burst of caller-caused failures", async () => {
+    // One tenant's bad input must not open the breaker every other tenant shares.
+    const { executor } = harness(
+      calculatorTool,
+      createHttpApiTool({ resolve: async () => ["93.184.216.34"] }),
+    );
+    const bad: [string, Record<string, unknown>][] = [
+      ["calculator", { expression: "process.exit()" }], // Unsafe expression
+      ["calculator", { expression: "1/0" }], // result the tool rejects
+      ["calculator", {}], // validation
+      ["http-api", { url: "http://[::ffff:7f00:1]/" }], // SSRF refusal
+      ["http-api", { url: "http://x/", method: "TRACE" }], // Blocked method
+    ];
+
+    // Well past the default threshold of 5, for each tool.
+    for (let round = 0; round < 4; round++) {
+      for (const [toolName, params] of bad) {
+        const result = await executor.execute(step(toolName, params), {});
+        expect(result.success).toBe(false);
+        expect(result.error).not.toMatch(/[Cc]ircuit/);
+      }
+    }
+    expect(circuitState("tool:calculator")).toBe("closed");
+    expect(circuitState("tool:http-api")).toBe("closed");
+
+    // A different caller's valid call still goes through.
+    expect(await executor.execute(step("calculator", { expression: "2+2" }), {})).toEqual({
+      success: true,
+      output: { expression: "2+2", result: 4 },
+    });
+  });
+
+  it("still opens the breaker on real transport failures", async () => {
+    const name = uniqueName();
+    const { executor } = harness({
+      name,
+      invoke: async () => {
+        throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+      },
+    });
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await executor.execute(step(name), {});
+    }
+
+    expect(circuitState(`tool:${name}`)).toBe("open");
+    expect((await executor.execute(step(name), {})).error).toMatch(/[Cc]ircuit/);
   });
 
   it("passes the resolved params, not the raw ones, to the tool", async () => {

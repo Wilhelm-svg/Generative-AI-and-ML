@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fc from "fast-check";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo, LookupFunction } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { ToolInputError } from "./errors.js";
 import { calculatorTool } from "./tools/calculator.js";
 import {
   assertUrlIsFetchable,
@@ -19,6 +21,13 @@ import { searchTool } from "./tools/search.js";
 import { InMemoryLogger } from "./logger.js";
 import { InMemoryToolRegistry } from "./toolRegistry.js";
 import type { Tool } from "./types.js";
+
+// Wraps the real lookup so every other test still resolves for real; individual
+// tests override one call to simulate a resolver failure.
+vi.mock("node:dns/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:dns/promises")>();
+  return { ...actual, lookup: vi.fn(actual.lookup) };
+});
 
 const originalFetch = globalThis.fetch;
 
@@ -187,6 +196,92 @@ describe("http-api SSRF guard", () => {
       /private or loopback/,
     );
     await expect(assertUrlIsFetchable("http://[::1]/")).rejects.toThrow(/private or loopback/);
+  });
+
+  // Bracketed literals are written as a caller would put them in a URL. The URL
+  // parser rewrites some of them (`[::ffff:127.0.0.1]` becomes `[::ffff:7f00:1]`),
+  // which is exactly the spelling the old dotted-only check missed.
+  const blockedIPv6 = [
+    ["[::ffff:7f00:1]", "mapped loopback, hex form"],
+    ["[::ffff:127.0.0.1]", "mapped loopback, dotted form"],
+    ["[::ffff:a9fe:a9fe]", "mapped 169.254.169.254"],
+    ["[64:ff9b::7f00:1]", "NAT64 loopback"],
+    ["[2002:7f00:1::]", "6to4 loopback"],
+    ["[::127.0.0.1]", "IPv4-compatible loopback"],
+    ["[fe90::1]", "fe80::/10 link-local, low end past fe80"],
+    ["[febf::1]", "fe80::/10 link-local, top end"],
+    ["[fc00::1]", "unique-local"],
+    ["[::1]", "loopback"],
+    ["[::]", "unspecified"],
+    ["[ff02::1]", "multicast"],
+  ] as const;
+  const allowedIPv6 = [
+    ["[2606:4700:4700::1111]", "public IPv6"],
+    ["[::ffff:8.8.8.8]", "mapped public IPv4"],
+    ["[64:ff9b::808:808]", "NAT64 public IPv4"],
+    ["[2002:808:808::]", "6to4 public IPv4"],
+  ] as const;
+
+  it.each(blockedIPv6)("blocks %s (%s) in the URL pre-check", async (host) => {
+    await expect(assertUrlIsFetchable(`http://${host}/`)).rejects.toThrow(/private or loopback/);
+  });
+
+  it.each(allowedIPv6)("allows %s (%s) in the URL pre-check", async (host) => {
+    await expect(assertUrlIsFetchable(`http://${host}/`)).resolves.toBeInstanceOf(URL);
+  });
+
+  it.each(blockedIPv6)("blocks %s (%s) when a resolver returns it", async (host) => {
+    // The post-resolution path and the connect-time peer check both go through
+    // `isBlockedAddress`, with the unbracketed form Node reports.
+    const address = host.slice(1, -1);
+    expect(isBlockedAddress(address), address).toBe(true);
+
+    const lookup = createPinningLookup(async () => ["93.184.216.34", address]);
+    const error = await new Promise<Error | null>((done) => {
+      lookup("rebind.test", {}, (err) => done(err));
+    });
+    expect(error?.message).toMatch(/private or loopback/);
+  });
+
+  it.each(allowedIPv6)("allows %s (%s) when a resolver returns it", async (host) => {
+    const address = host.slice(1, -1);
+    expect(isBlockedAddress(address), address).toBe(false);
+
+    const lookup = createPinningLookup(async () => [address]);
+    const result = await new Promise<{ error: Error | null; address: unknown }>((done) => {
+      lookup("public.test", {}, (error, resolved) => done({ error, address: resolved }));
+    });
+    expect(result).toEqual({ error: null, address });
+  });
+
+  it("judges IPv6 by value, not spelling: expanded, zoned and uppercase forms", () => {
+    for (const address of [
+      "0:0:0:0:0:ffff:7f00:1", // mapped loopback, no compression
+      "0000:0000:0000:0000:0000:0000:0000:0001", // ::1
+      "FE80::1%eth0", // zone id, uppercase
+      "::ffff:A9FE:A9FE",
+    ]) {
+      expect(isBlockedAddress(address), address).toBe(true);
+    }
+    for (const address of ["2606:4700:4700:0:0:0:0:1111", "1::", "2001:db8::1"]) {
+      expect(isBlockedAddress(address), address).toBe(false);
+    }
+  });
+
+  it("treats a failing name server as infrastructure, but a missing name as the caller's", async () => {
+    vi.mocked(dnsLookup).mockRejectedValueOnce(
+      Object.assign(new Error("getaddrinfo EAI_AGAIN flaky.test"), { code: "EAI_AGAIN" }),
+    );
+    const outage = await assertUrlIsFetchable("https://flaky.test/").catch((e: unknown) => e);
+    expect(outage).toBeInstanceOf(Error);
+    expect(outage).not.toBeInstanceOf(ToolInputError);
+    expect((outage as Error).message).toMatch(/Could not resolve host 'flaky\.test'/);
+
+    vi.mocked(dnsLookup).mockRejectedValueOnce(
+      Object.assign(new Error("getaddrinfo ENOTFOUND nope.test"), { code: "ENOTFOUND" }),
+    );
+    const missing = await assertUrlIsFetchable("https://nope.test/").catch((e: unknown) => e);
+    expect(missing).toBeInstanceOf(ToolInputError);
   });
 
   it("refuses a public hostname that resolves inward", async () => {

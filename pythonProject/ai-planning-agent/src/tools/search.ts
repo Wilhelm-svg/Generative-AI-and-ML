@@ -1,3 +1,4 @@
+import { ToolInputError } from "../errors.js";
 import type { Tool } from "../types.js";
 
 /**
@@ -5,7 +6,7 @@ import type { Tool } from "../types.js";
  *
  * Tavily when `TAVILY_API_KEY` is configured, DuckDuckGo's Instant Answer API
  * otherwise, so the agent remains useful without a key. The fallback returns
- * much thinner results — often only a disambiguation stub — which is worth
+ * much thinner results â€” often only a disambiguation stub â€” which is worth
  * knowing when judging plan quality: a search step that "succeeded" may have
  * returned almost nothing.
  *
@@ -30,7 +31,7 @@ export const searchTool: Tool = {
   async invoke(params: Record<string, unknown>): Promise<unknown> {
     const query = params["query"];
     if (typeof query !== "string" || query.trim().length === 0) {
-      throw new Error("Missing query parameter");
+      throw new ToolInputError("Missing query parameter");
     }
 
     const tavilyKey = process.env.TAVILY_API_KEY;

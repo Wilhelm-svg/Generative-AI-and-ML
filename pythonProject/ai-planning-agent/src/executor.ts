@@ -7,6 +7,7 @@
  */
 
 import { circuitBreaker, withRetry } from "../../shared/llmops.js";
+import { ToolInputError } from "./errors.js";
 import type {
   ExecutionContext,
   Executor,
@@ -58,6 +59,9 @@ function isReplayable(toolName: string, params: Record<string, unknown>): boolea
   const method = typeof params["method"] === "string" ? params["method"].toUpperCase() : "GET";
   return method === "GET" || method === "HEAD";
 }
+
+/** Whether an error reflects the tool's dependencies rather than the caller's input. */
+const isInfrastructureFailure = (error: unknown): boolean => !(error instanceof ToolInputError);
 
 function validateStep(step: Step): string | null {
   if (typeof step.toolName !== "string" || step.toolName.length === 0) {
@@ -161,10 +165,16 @@ export class ToolExecutor implements Executor {
             maxAttempts: isReplayable(step.toolName, params) ? this.budget.maxAttempts : 1,
             baseDelayMs: this.budget.baseDelayMs,
             label: `tool:${step.toolName}`,
+            // The same bad input fails the same way, so replaying it only delays
+            // the answer.
+            shouldRetry: isInfrastructureFailure,
           }),
         {
           failureThreshold: this.budget.failureThreshold,
           resetTimeoutMs: this.budget.resetTimeoutMs,
+          // The breaker is shared by every caller of the tool, so one caller's
+          // bad input must not be able to open it for the rest.
+          isFailure: isInfrastructureFailure,
         },
       );
 

@@ -16,6 +16,20 @@ export class HttpError extends Error {
   }
 }
 
+/**
+ * A tool refused its input or the request broke a policy (unsafe expression,
+ * blocked method, SSRF refusal). The same input fails the same way every time,
+ * so retrying it is wasted work, and it says nothing about the tool's health.
+ * The executor therefore neither retries it nor counts it toward the breaker,
+ * which is shared by every caller.
+ */
+export class ToolInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ToolInputError";
+  }
+}
+
 export function isHttpError(error: unknown): error is HttpError {
   return error instanceof HttpError;
 }

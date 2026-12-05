@@ -348,7 +348,7 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 powershell -ExecutionPolicy Bypass -File verify.ps1 -WithEvaluation
 
 # Or the individual stages:
-npm test              # 182 unit tests, no external dependencies
+npm test              # 219 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules
