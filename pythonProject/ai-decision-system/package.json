@@ -29,7 +29,7 @@
   "//dependencies": "redis was declared here and never imported by a single file in this service. It is now a real dependency rather than a decorative one: shared/security.ts evaluates the sliding-window rate limiter inside Redis, and /predict enforces it.",
   "dependencies": {
     "pg": "^8.20.0",
-    "redis": "^5.11.0"
+    "redis": "^6.4.0"
   },
   "//devDependencies": "vitest is pinned to the same major as the other workspaces. It was ^1.2.2, which resolved a vite/esbuild chain carrying four advisories — invisible while every service had its own lockfile, and the first thing a single `npm audit` at the workspace root reported.",
   "devDependencies": {
