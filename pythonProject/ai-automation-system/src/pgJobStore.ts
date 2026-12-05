@@ -106,10 +106,12 @@ export class PgJobStore {
     const result = await db.query(
       `UPDATE jobs SET status = 'processing',
                        attempts = attempts + 1,
-                       started_at = NOW()
+                       started_at = NOW(),
+                       run_after = NULL
        WHERE job_id = (
          SELECT job_id FROM jobs
          WHERE job_id = $1 AND status = 'pending'
+           AND (run_after IS NULL OR run_after <= NOW())
          FOR UPDATE SKIP LOCKED
        )
        RETURNING ${COLUMNS}`,
@@ -151,24 +153,34 @@ export class PgJobStore {
    * `COALESCE($4, error)`, which meant a message could be set but never cleared —
    * so a job that failed and later succeeded on retry kept its stale error text.
    *
+   * `retryAfterMs` is the backoff before the retry may be claimed. It is stored as
+   * `run_after`, which `claimJob` and the sweep both respect, so the delay survives
+   * a restart. A job that is parked as failed has no `run_after`.
+   *
    * As with `completeJob`, only a `processing` job is updated; `undefined` means
    * this worker no longer owns the job.
    */
   async failJob(
     jobId: string,
     reason: string,
-    options: { retryable: boolean },
+    options: { retryable: boolean; retryAfterMs?: number },
   ): Promise<Job | undefined> {
     const db = await getDbAsync();
     const status: JobStatus = options.retryable ? "pending" : "failed";
+    // Bounded to a day so a hostile or buggy `Retry-After` cannot overflow `::int`
+    // or park a job indefinitely.
+    const delayMs = Math.min(Math.max(0, Math.floor(options.retryAfterMs ?? 0)), 86_400_000);
     const updated = await db.query(
       `UPDATE jobs SET status = CASE WHEN attempts >= $3 THEN 'failed' ELSE $2 END,
                        error_msg = $4,
                        completed_at = CASE WHEN attempts >= $3 OR $2 = 'failed'
-                                           THEN NOW() ELSE NULL END
+                                           THEN NOW() ELSE NULL END,
+                       run_after = CASE WHEN attempts < $3 AND $2 = 'pending'
+                                        THEN NOW() + ($5::int * INTERVAL '1 millisecond')
+                                        ELSE NULL END
        WHERE job_id = $1 AND status = 'processing'
        RETURNING ${COLUMNS}`,
-      [jobId, status, MAX_ATTEMPTS, reason.slice(0, 2000)],
+      [jobId, status, MAX_ATTEMPTS, reason.slice(0, 2000), delayMs],
     );
     return updated.rows[0] ? mapRow(updated.rows[0] as Row) : undefined;
   }
@@ -220,11 +232,16 @@ export class PgJobStore {
     // Pending rows whose queue entry was lost. Read before the requeue below so
     // a row it has just returned to `pending` is not reported twice. The row is
     // not changed: `claimJob` is idempotent, so a duplicate queue entry is safe.
-    // `created_at` stands in for a job that has never been claimed.
+    // `created_at` stands in for a job that has never been claimed. A retry still
+    // waiting out its backoff is not lost, so it is skipped until `run_after`
+    // passes, and staleness is then measured from `run_after`, not from the
+    // failed attempt's `started_at`.
     const lost = await db.query(
       `SELECT ${COLUMNS} FROM jobs
        WHERE status = 'pending'
-         AND COALESCE(started_at, created_at) < NOW() - ($1::int * INTERVAL '1 millisecond')`,
+         AND (run_after IS NULL OR run_after <= NOW())
+         AND COALESCE(run_after, started_at, created_at)
+             < NOW() - ($1::int * INTERVAL '1 millisecond')`,
       [threshold],
     );
 

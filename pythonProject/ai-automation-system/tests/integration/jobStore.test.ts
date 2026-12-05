@@ -373,6 +373,77 @@ describeIfDb("PgJobStore against the shipped schema", () => {
     expect(read?.completed_at).toBeDefined();
   });
 
+  it("neither claims nor sweeps a retry still inside its backoff", async () => {
+    // A 429 used to be re-queued at once, so all three attempts landed in one
+    // rate-limit window. `run_after` is the delay, and it has to bind both paths a
+    // job can take back to a worker: the claim and the pending-job sweep.
+    const created = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "x",
+    });
+    await store.claimJob(created.job_id);
+    const failed = await store.failJob(created.job_id, "429", {
+      retryable: true,
+      retryAfterMs: 600_000,
+    });
+    expect(failed?.status).toBe("pending");
+
+    // Old enough that the sweep would take it, were it not for `run_after`.
+    const db = await getDbAsync();
+    await db.query(
+      `UPDATE jobs SET created_at = NOW() - INTERVAL '1 hour',
+                       started_at = NOW() - INTERVAL '1 hour'
+       WHERE job_id = $1`,
+      [created.job_id],
+    );
+
+    expect(await store.claimJob(created.job_id)).toBeUndefined();
+    const swept = await store.recoverStalledJobs(60_000);
+    expect(swept.map((job) => job.job_id)).not.toContain(created.job_id);
+    expect((await store.getJob(created.job_id, "it-alice"))?.status).toBe("pending");
+  });
+
+  it("claims and sweeps a retry once its backoff has elapsed", async () => {
+    const created = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "x",
+    });
+    await store.claimJob(created.job_id);
+    await store.failJob(created.job_id, "429", { retryable: true, retryAfterMs: 600_000 });
+
+    // Due, and long enough ago that the process which would have re-queued it is
+    // presumed gone: the sweep is what recovers it.
+    const db = await getDbAsync();
+    await db.query(`UPDATE jobs SET run_after = NOW() - INTERVAL '10 minutes' WHERE job_id = $1`, [
+      created.job_id,
+    ]);
+
+    const swept = await store.recoverStalledJobs(60_000);
+    expect(swept.map((job) => job.job_id)).toContain(created.job_id);
+
+    const claimed = await store.claimJob(created.job_id);
+    expect(claimed?.status).toBe("processing");
+    expect(claimed?.attempts).toBe(2);
+  });
+
+  it("does not delay a job that is parked as failed", async () => {
+    const created = await store.createJob({
+      userId: "it-alice",
+      pipeline: "invoice_extraction",
+      inputText: "x",
+    });
+    await store.claimJob(created.job_id);
+    await store.failJob(created.job_id, "bad key", { retryable: false, retryAfterMs: 600_000 });
+
+    const db = await getDbAsync();
+    const { rows } = await db.query(`SELECT run_after FROM jobs WHERE job_id = $1`, [
+      created.job_id,
+    ]);
+    expect((rows[0] as { run_after: unknown }).run_after).toBeNull();
+  });
+
   it("does not let a worker that lost its claim overwrite the new owner's result", async () => {
     const created = await store.createJob({
       userId: "it-alice",

@@ -9,7 +9,7 @@ vi.mock("../../shared/observability.js", () => ({
   computeCost: () => 0,
 }));
 
-const { Processor, isRetryableFailure, withTimeout } = await import("./processor.js");
+const { Processor, isRetryableFailure, retryDelayMs, withTimeout } = await import("./processor.js");
 const { InMemoryJobQueue } = await import("./redisQueue.js");
 const { GroqApiError } = await import("./groq.js");
 import type { PgJobStore } from "./pgJobStore.js";
@@ -115,20 +115,51 @@ describe("processJob", () => {
     expect(warn).toHaveBeenCalled();
   });
 
-  it("re-queues a retryable failure and counts the attempt", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const queue = new InMemoryJobQueue();
-    const enqueue = vi.spyOn(queue, "enqueue");
-    const failing: ExtractFn = () => Promise.reject(new GroqApiError(503, "upstream down"));
+  it("re-queues a retryable failure after its backoff, and counts the attempt", async () => {
+    vi.useFakeTimers();
+    try {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const queue = new InMemoryJobQueue();
+      const enqueue = vi.spyOn(queue, "enqueue");
+      const failing: ExtractFn = () => Promise.reject(new GroqApiError(503, "upstream down"));
 
-    const processor = new Processor(store, queue, { extract: failing });
-    await processor.processJob("job-1");
+      // random() = 0 gives the floor of the jitter range: half of the 5s base.
+      const processor = new Processor(store, queue, { extract: failing }, { random: () => 0 });
+      await processor.processJob("job-1");
 
-    expect(failJob).toHaveBeenCalledWith("job-1", expect.stringContaining("upstream down"), {
-      retryable: true,
-    });
-    expect(enqueue).toHaveBeenCalledWith("job-1");
-    expect(warn).toHaveBeenCalled();
+      expect(failJob).toHaveBeenCalledWith("job-1", expect.stringContaining("upstream down"), {
+        retryable: true,
+        retryAfterMs: 2_500,
+      });
+      // Not immediately: the old behaviour re-queued here and burned the budget.
+      expect(enqueue).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(enqueue).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(enqueue).toHaveBeenCalledWith("job-1");
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops pending retry timers on stop, leaving the sweep to recover them", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const queue = new InMemoryJobQueue();
+      const enqueue = vi.spyOn(queue, "enqueue");
+      const processor = new Processor(store, queue, {
+        extract: () => Promise.reject(new GroqApiError(503, "upstream down")),
+      });
+      await processor.processJob("job-1");
+      await processor.stop();
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not retry a configuration failure", async () => {
@@ -182,8 +213,102 @@ describe("processJob", () => {
 
     await processor.processJob("job-1");
 
-    expect(failJob).toHaveBeenCalledWith("job-1", "job timeout", { retryable: true });
+    expect(failJob).toHaveBeenCalledWith("job-1", "job timeout", {
+      retryable: true,
+      retryAfterMs: expect.any(Number),
+    });
     expect(warn).toHaveBeenCalled();
+  });
+
+  it("aborts the signal handed to the pipeline when the attempt times out", async () => {
+    // Rejecting the race did not stop the model call, which kept running and
+    // billing while the retry started a second one for the same document.
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let seen: AbortSignal | undefined;
+    const extract: ExtractFn = (_prompt, _input, options) => {
+      seen = options?.signal;
+      return new Promise((_, reject) => {
+        // A real fetch rejects with an AbortError when its signal fires.
+        options?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        );
+      });
+    };
+    const processor = new Processor(
+      store,
+      new InMemoryJobQueue(),
+      { extract },
+      { jobTimeoutMs: 20 },
+    );
+
+    await processor.processJob("job-1");
+
+    expect(seen).toBeDefined();
+    expect(seen?.aborted).toBe(true);
+    // Recorded as a timed-out, retryable failure; never completed.
+    expect(failJob).toHaveBeenCalledWith(
+      "job-1",
+      "job timeout",
+      expect.objectContaining({
+        retryable: true,
+      }),
+    );
+    expect(completeJob).not.toHaveBeenCalled();
+  });
+
+  it("records an aborted attempt as a timeout even if the call rejects first", async () => {
+    // Whatever the cancelled call throws, `AbortError` or `fetch failed`, the
+    // attempt was aborted by the worker and is reported as the timeout it was.
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const extract: ExtractFn = (_prompt, _input, options) =>
+      new Promise((_, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(new TypeError("fetch failed")));
+      });
+    const processor = new Processor(
+      store,
+      new InMemoryJobQueue(),
+      { extract },
+      { jobTimeoutMs: 20 },
+    );
+
+    await processor.processJob("job-1");
+
+    expect(failJob).toHaveBeenCalledWith("job-1", "job timeout", expect.anything());
+    expect(completeJob).not.toHaveBeenCalled();
+  });
+
+  it("does not abort the signal when the attempt succeeds", async () => {
+    let seen: AbortSignal | undefined;
+    const extract: ExtractFn = (prompt, input, options) => {
+      seen = options?.signal;
+      return goodExtract(prompt, input, options);
+    };
+    const processor = new Processor(store, new InMemoryJobQueue(), { extract });
+
+    await processor.processJob("job-1");
+
+    expect(seen?.aborted).toBe(false);
+    expect(completeJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes a 429's Retry-After to the store as the retry delay", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const processor = new Processor(store, new InMemoryJobQueue(), {
+        extract: () => Promise.reject(new GroqApiError(429, "slow down", 17_000)),
+      });
+
+      await processor.processJob("job-1");
+
+      expect(failJob).toHaveBeenCalledWith("job-1", expect.any(String), {
+        retryable: true,
+        retryAfterMs: 17_000,
+      });
+      await processor.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("records a non-Error rejection without crashing", async () => {
@@ -235,6 +360,41 @@ describe("withTimeout leaves no timer behind", () => {
     await settled;
 
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("retryDelayMs", () => {
+  const unavailable = new GroqApiError(503, "down");
+
+  it("grows with the attempt number", () => {
+    // random() = 0 is the bottom of the jitter range, so the growth is exact.
+    const delays = [1, 2, 3, 4].map((attempt) => retryDelayMs(attempt, unavailable, () => 0));
+    expect(delays).toEqual([2_500, 5_000, 10_000, 20_000]);
+  });
+
+  it("includes jitter, within half to all of the exponential ceiling", () => {
+    expect(retryDelayMs(2, unavailable, () => 0)).toBe(5_000);
+    expect(retryDelayMs(2, unavailable, () => 0.5)).toBe(7_500);
+    expect(retryDelayMs(2, unavailable, () => 1)).toBe(10_000);
+  });
+
+  it("never exceeds the cap, however many attempts", () => {
+    expect(retryDelayMs(50, unavailable, () => 1)).toBe(300_000);
+    expect(retryDelayMs(1_000, unavailable, () => 1)).toBe(300_000);
+  });
+
+  it("uses a Retry-After from a 429 instead of its own backoff", () => {
+    const limited = new GroqApiError(429, "rate limited", 42_000);
+    expect(retryDelayMs(1, limited, () => 0)).toBe(42_000);
+    expect(retryDelayMs(3, limited, () => 1)).toBe(42_000);
+  });
+
+  it("caps an excessive Retry-After", () => {
+    expect(retryDelayMs(1, new GroqApiError(429, "later", 3_600_000))).toBe(300_000);
+  });
+
+  it("falls back to backoff for a 429 without Retry-After", () => {
+    expect(retryDelayMs(1, new GroqApiError(429, "rate limited"), () => 0)).toBe(2_500);
   });
 });
 

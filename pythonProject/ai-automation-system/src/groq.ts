@@ -33,10 +33,24 @@ export class GroqApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The provider's `Retry-After`, in ms, when it sent one. */
+    readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "GroqApiError";
   }
+}
+
+/**
+ * Parse a `Retry-After` header: delta-seconds or an HTTP date (RFC 9110 10.2.3).
+ * Anything unparseable is `undefined`, so the caller falls back to its own backoff.
+ */
+export function parseRetryAfter(value: string | null, now = Date.now()): number | undefined {
+  if (value === null) return undefined;
+  const text = value.trim();
+  if (/^\d+(\.\d+)?$/.test(text)) return Math.round(Number(text) * 1000);
+  const date = Date.parse(text);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
 }
 
 export interface ExtractionUsage {
@@ -55,6 +69,8 @@ export interface ExtractOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
   maxTokens?: number;
+  /** Aborts the in-flight request and stops further retries. */
+  signal?: AbortSignal;
 }
 
 interface ChatCompletionResponse {
@@ -101,7 +117,12 @@ async function postExtraction(
       max_tokens: options.maxTokens ?? 1024,
       response_format: { type: "json_object" },
     }),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    // The caller's signal is combined with the per-request timeout, so either one
+    // cancels the request. Without it a job timeout left this call running, and
+    // billed, after the worker had already given up on it.
+    signal: options.signal
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+      : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -115,6 +136,7 @@ async function postExtraction(
         ? `Groq rejected model '${model}' (404 model_not_found). The model has probably been ` +
             `retired; check GET /openai/v1/models and set GROQ_MODEL.`
         : `Groq API error ${response.status}: ${detail.slice(0, 300)}`,
+      parseRetryAfter(response.headers.get("retry-after")),
     );
   }
 
@@ -173,7 +195,8 @@ export function createExtractor(apiKey: string): ExtractFn {
     return circuitBreaker(CIRCUIT_NAME, () =>
       withRetry(() => postExtraction(systemPrompt, input, apiKey, options), {
         label: "groq-extraction",
-        shouldRetry: isRetryable,
+        // An aborted job is not retried here: the worker has already given up on it.
+        shouldRetry: (error) => !options.signal?.aborted && isRetryable(error),
         ...(options.maxAttempts === undefined ? {} : { maxAttempts: options.maxAttempts }),
         ...(options.baseDelayMs === undefined ? {} : { baseDelayMs: options.baseDelayMs }),
       }),

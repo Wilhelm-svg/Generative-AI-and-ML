@@ -109,6 +109,13 @@ function usageBlock(usage: {
 export interface PipelineContext {
   userId: string;
   requestId?: string;
+  /** Aborted by the worker when the attempt times out, so no call outlives it. */
+  signal?: AbortSignal;
+}
+
+/** Per-request options carrying the attempt's signal, if it has one. */
+function signalOf(context: PipelineContext): { signal?: AbortSignal } {
+  return context.signal ? { signal: context.signal } : {};
 }
 
 // ── Invoice extraction ────────────────────────────────────────────────────
@@ -129,7 +136,7 @@ export async function extractInvoice(
   const text = inputText(input);
   const startedAt = Date.now();
 
-  const result = await deps.extract(INVOICE_PROMPT, text);
+  const result = await deps.extract(INVOICE_PROMPT, text, signalOf(context));
   recordUsage(
     "invoice_extraction",
     result,
@@ -200,7 +207,7 @@ export async function classifyEmail(
   const text = inputText(input);
   const startedAt = Date.now();
 
-  const result = await deps.extract(EMAIL_PROMPT, text);
+  const result = await deps.extract(EMAIL_PROMPT, text, signalOf(context));
   recordUsage(
     "email_classification",
     result,
@@ -239,6 +246,7 @@ export async function classifyEmail(
       replyTo: data.sender,
       category: data.category,
       summary: data.summary,
+      ...signalOf(context),
     });
     if (!outcome.sent) {
       console.warn(`[email] auto-reply not sent: ${outcome.error ?? "unknown error"}`);
@@ -273,7 +281,7 @@ export async function categorizeTicket(
   const text = inputText(input);
   const startedAt = Date.now();
 
-  const result = await deps.extract(TICKET_PROMPT, text);
+  const result = await deps.extract(TICKET_PROMPT, text, signalOf(context));
   recordUsage(
     "support_ticket_categorization",
     result,
@@ -299,7 +307,7 @@ export async function categorizeTicket(
   // is something the job result can actually claim. A webhook failure is logged
   // and does not fail the job: the categorisation is still valid and useful, and
   // the operator's webhook being down is not the caller's problem.
-  const route = deps.routeTicket ?? postRoutingWebhook;
+  const route = deps.routeTicket ?? ((payload) => postRoutingWebhook(payload, context.signal));
   try {
     await route({ ...data, routed_at: new Date().toISOString() });
   } catch (error) {
@@ -322,7 +330,10 @@ export async function categorizeTicket(
  * sends caller content to a third-party system that never asked for it and may log
  * it indefinitely. The categorisation is what the routing target needs.
  */
-async function postRoutingWebhook(payload: Record<string, unknown>): Promise<void> {
+async function postRoutingWebhook(
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<void> {
   const url = process.env.TICKET_WEBHOOK_URL?.trim();
   if (!url) return;
 
@@ -332,7 +343,9 @@ async function postRoutingWebhook(payload: Record<string, unknown>): Promise<voi
     body: JSON.stringify(payload),
     // Without a timeout a hung webhook holds a worker for as long as the socket
     // stays open, and the worker is the only thing draining the queue.
-    signal: AbortSignal.timeout(10_000),
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+      : AbortSignal.timeout(10_000),
   });
   if (!response.ok) {
     throw new Error(`webhook returned ${response.status}`);

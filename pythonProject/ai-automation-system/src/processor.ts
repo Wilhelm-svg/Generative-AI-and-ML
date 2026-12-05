@@ -42,6 +42,8 @@ export interface ProcessorOptions {
   stalledAfterMs?: number;
   /** How often the stalled-job sweep runs. */
   sweepIntervalMs?: number;
+  /** Source of jitter for retry backoff, injectable so tests are deterministic. */
+  random?: () => number;
 }
 
 const DEFAULTS: Required<ProcessorOptions> = {
@@ -49,6 +51,7 @@ const DEFAULTS: Required<ProcessorOptions> = {
   queueWaitSeconds: 5,
   stalledAfterMs: 120_000,
   sweepIntervalMs: 60_000,
+  random: Math.random,
 };
 
 /**
@@ -69,8 +72,36 @@ export function isRetryableFailure(error: unknown): boolean {
   return true;
 }
 
+/** First retry waits about this long; each further attempt doubles it. */
+const BACKOFF_BASE_MS = 5_000;
+/** Ceiling on any retry delay, including a provider's `Retry-After`. */
+const BACKOFF_CAP_MS = 5 * 60_000;
+
+/**
+ * How long to wait before retrying a job that has just failed `attempt` times.
+ *
+ * A provider's `Retry-After` is honoured as given (up to the cap), because it is
+ * the one number that knows when the rate-limit window ends. Otherwise the delay
+ * is exponential with "equal jitter": half fixed, half random, so a burst of jobs
+ * that failed together does not retry together. `random` is injected so the
+ * result can be asserted.
+ */
+export function retryDelayMs(
+  attempt: number,
+  error: unknown,
+  random: () => number = Math.random,
+): number {
+  if (error instanceof GroqApiError && error.retryAfterMs !== undefined) {
+    return Math.min(error.retryAfterMs, BACKOFF_CAP_MS);
+  }
+  const ceiling = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempt - 1));
+  return Math.round(ceiling / 2 + (random() * ceiling) / 2);
+}
+
 export class Processor {
   private running = false;
+  /** Retries waiting out their backoff before being put back on the queue. */
+  private readonly retryTimers = new Set<NodeJS.Timeout>();
   /** Resolves when the loop has exited, so shutdown can wait for it. */
   private loopFinished: Promise<void> = Promise.resolve();
   private sweepTimer: NodeJS.Timeout | null = null;
@@ -109,6 +140,10 @@ export class Processor {
     this.running = false;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
+    // Pending retries are dropped, not flushed: their `run_after` is in the row, so
+    // the sweep re-queues them once due, in this process or the next one.
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
     // Releases a blocking queue read so the loop can notice `running === false`
     // rather than sitting out its full wait.
     await this.queue.close().catch(() => undefined);
@@ -129,6 +164,30 @@ export class Processor {
       console.error(`[processor] stalled-job sweep failed: ${(error as Error).message}`);
       return 0;
     }
+  }
+
+  /**
+   * Put a retry back on the queue once its backoff has elapsed.
+   *
+   * The delay is persisted as `run_after` (see `failJob`), which is the source of
+   * truth: `claimJob` refuses the job until then, and the sweep skips it until
+   * then. This timer is only the prompt path. It is in-process on purpose, because
+   * the queue has no delayed-delivery primitive and adding one (a Redis sorted set)
+   * is more machinery than a delay that is at worst late. If the process restarts
+   * the timer is lost, and the sweep re-queues the job after `run_after` plus
+   * `stalledAfterMs`: slower, never dropped.
+   */
+  private requeueAfter(jobId: string, delayMs: number): void {
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      this.queue.enqueue(jobId).catch((error: unknown) => {
+        console.error(
+          `[processor] could not re-queue job ${jobId}; the sweep will: ${(error as Error).message}`,
+        );
+      });
+    }, delayMs);
+    timer.unref();
+    this.retryTimers.add(timer);
   }
 
   private async loop(): Promise<void> {
@@ -158,6 +217,10 @@ export class Processor {
     const job = await this.store.claimJob(jobId);
     if (!job) return;
 
+    // One controller per attempt. Aborting it on timeout is what actually stops the
+    // model call; rejecting the race alone left it running and billed.
+    const controller = new AbortController();
+
     try {
       const output = await withObservability(
         {
@@ -171,19 +234,27 @@ export class Processor {
               job.pipeline_type,
               { input_text: job.input_text, input_json: job.input_json },
               this.deps,
-              { userId: job.user_id },
+              { userId: job.user_id, signal: controller.signal },
             ),
             this.options.jobTimeoutMs,
+            () => controller.abort(),
           ),
       );
       const completed = await this.store.completeJob(jobId, output);
       if (!completed) {
         console.warn(`[processor] job ${jobId} was taken over; result discarded`);
       }
-    } catch (error) {
+    } catch (caught) {
+      // An aborted attempt surfaces as whatever the cancelled call threw (an
+      // AbortError, a "fetch failed"). It is a timeout, and is recorded as one.
+      const error = controller.signal.aborted ? new Error("job timeout") : caught;
       const reason = error instanceof Error ? error.message : "unknown processing error";
       const retryable = isRetryableFailure(error) && job.attempts < MAX_ATTEMPTS;
-      const failed = await this.store.failJob(jobId, reason, { retryable });
+      const delayMs = retryable ? retryDelayMs(job.attempts, error, this.options.random) : 0;
+      const failed = await this.store.failJob(jobId, reason, {
+        retryable,
+        ...(retryable ? { retryAfterMs: delayMs } : {}),
+      });
       if (!failed) {
         // Another worker owns the job now; re-queuing it here would be a duplicate.
         console.warn(`[processor] job ${jobId} was taken over; failure discarded: ${reason}`);
@@ -192,9 +263,9 @@ export class Processor {
 
       if (retryable) {
         console.warn(
-          `[processor] job ${jobId} failed (attempt ${job.attempts}/${MAX_ATTEMPTS}), re-queued: ${reason}`,
+          `[processor] job ${jobId} failed (attempt ${job.attempts}/${MAX_ATTEMPTS}), retry in ${delayMs}ms: ${reason}`,
         );
-        await this.queue.enqueue(jobId);
+        this.requeueAfter(jobId, delayMs);
       } else {
         console.error(`[processor] job ${jobId} failed permanently: ${reason}`);
       }
@@ -206,15 +277,23 @@ export class Processor {
  * Reject after `ms`, clearing the timer whichever side settles first.
  *
  * The clearing is the entire point, and is what the previous `Promise.race` with
- * an uncleared `setTimeout` omitted.
+ * an uncleared `setTimeout` omitted. `onTimeout` runs just before the rejection,
+ * which is where the caller aborts the work so it stops rather than being ignored.
  */
-export async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+export async function withTimeout<T>(
+  work: Promise<T>,
+  ms: number,
+  onTimeout?: () => void,
+): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("job timeout")), ms);
+        timer = setTimeout(() => {
+          onTimeout?.();
+          reject(new Error("job timeout"));
+        }, ms);
       }),
     ]);
   } finally {

@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createExtractor, DEFAULT_MODEL, EXTRACTION_CIRCUIT, GroqApiError } from "./groq.js";
+import {
+  createExtractor,
+  DEFAULT_MODEL,
+  EXTRACTION_CIRCUIT,
+  GroqApiError,
+  parseRetryAfter,
+} from "./groq.js";
 import { circuitState, CircuitOpenError, resetCircuit } from "../../shared/llmops.js";
 
 /**
@@ -38,6 +44,64 @@ beforeEach(() => resetCircuit());
 afterEach(() => {
   globalThis.fetch = originalFetch;
   resetCircuit();
+});
+
+describe("cancellation and Retry-After", () => {
+  it("hands the caller's signal to fetch, so aborting cancels the request", async () => {
+    const controller = new AbortController();
+    let sent: AbortSignal | null | undefined;
+    globalThis.fetch = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+      sent = init.signal;
+      return Promise.resolve(jsonResponse(completion));
+    }) as unknown as typeof fetch;
+
+    await extract("s", "u", { ...fast, signal: controller.signal });
+    expect(sent?.aborted).toBe(false);
+
+    controller.abort();
+    // The request signal follows the caller's, so aborting reaches the request.
+    expect(sent?.aborted).toBe(true);
+  });
+
+  it("does not retry once the caller has aborted", async () => {
+    // The worker gave up on this attempt; retrying would start a second billed
+    // call for a document nobody is waiting on.
+    const controller = new AbortController();
+    const fetchMock = vi.fn().mockImplementation(() => {
+      controller.abort();
+      return Promise.reject(new DOMException("aborted", "AbortError"));
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(extract("s", "u", { ...fast, signal: controller.signal })).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes a 429's Retry-After on the error", async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(new Response("{}", { status: 429, headers: { "Retry-After": "12" } })),
+      ) as unknown as typeof fetch;
+
+    const rejection = (await extract("s", "u", { baseDelayMs: 1, maxAttempts: 1 }).then(
+      () => null,
+      (error: unknown) => error,
+    )) as GroqApiError;
+
+    expect(rejection.status).toBe(429);
+    expect(rejection.retryAfterMs).toBe(12_000);
+  });
+
+  it("parses delta-seconds and HTTP-date Retry-After, and ignores junk", () => {
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    expect(parseRetryAfter("5", now)).toBe(5_000);
+    expect(parseRetryAfter("1.5", now)).toBe(1_500);
+    expect(parseRetryAfter("Thu, 01 Jan 2026 00:00:30 GMT", now)).toBe(30_000);
+    expect(parseRetryAfter("Wed, 31 Dec 2025 23:00:00 GMT", now)).toBe(0);
+    expect(parseRetryAfter("soon", now)).toBeUndefined();
+    expect(parseRetryAfter(null, now)).toBeUndefined();
+  });
 });
 
 describe("extraction client", () => {
@@ -150,6 +214,7 @@ describe("extraction client", () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: false,
       status: 500,
+      headers: new Headers(),
       text: () => Promise.reject(new Error("terminated")),
       json: () => Promise.reject(new Error("terminated")),
     });

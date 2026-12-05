@@ -24,6 +24,8 @@ export interface AutoReplyRequest {
   replyTo: string;
   category: string;
   summary: string;
+  /** Cancels the send when the job that asked for it times out. */
+  signal?: AbortSignal;
 }
 
 export type EmailSender = (request: AutoReplyRequest) => Promise<EmailResult>;
@@ -102,7 +104,9 @@ export async function sendAutoReply(request: AutoReplyRequest): Promise<EmailRes
           `It is delivered to the configured mailbox instead, because the address above was ` +
           `extracted from untrusted document content.\n\n${template.body(request.summary)}`,
       }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: request.signal
+        ? AbortSignal.any([request.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+        : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
     if (!response.ok) {
