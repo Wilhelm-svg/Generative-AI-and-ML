@@ -54,7 +54,7 @@
 import { getDbAsync } from "../../shared/db.js";
 import { CHURN, NO_CHURN, type ChurnLabel } from "./engine.js";
 import type { FeatureContribution, PredictionStats, StoredPrediction } from "./types.js";
-import type { OwnerScope, PredictionStore } from "./store.js";
+import type { OwnerScope, PageCursor, PredictionStore } from "./store.js";
 
 /** The columns every read selects. */
 const COLUMNS = `prediction_id, user_id, input_features, prediction, confidence,
@@ -93,6 +93,54 @@ export class PgPredictionStore implements PredictionStore {
         prediction.timestamp,
       ],
     );
+  }
+
+  /**
+   * One keyset page, newest first.
+   *
+   * The row comparison `(created_at, prediction_id) < ($n, $m)` is what makes
+   * this index-friendly: the planner walks `idx_predictions_keyset` (or the
+   * per-owner one) from the cursor instead of reading and discarding every
+   * earlier row, which is what `OFFSET` does. `prediction_id` is the tie-break
+   * because it is UNIQUE; it is compared `COLLATE "C"` so the order is the same
+   * in every database locale and in the in-memory store.
+   *
+   * The cursor carries `created_at` at millisecond precision, which is all the
+   * service ever writes. A row inserted by other means with sub-millisecond
+   * precision could be skipped at a page boundary.
+   */
+  async getPage(
+    scope: OwnerScope,
+    limit: number,
+    after?: PageCursor,
+    label?: string,
+  ): Promise<StoredPrediction[]> {
+    const db = await getDbAsync();
+    const params: (string | number)[] = [];
+    const conditions: string[] = [];
+    if (scope.kind === "own") {
+      params.push(scope.userId);
+      conditions.push(`user_id = $${params.length}`);
+    }
+    if (label !== undefined) {
+      params.push(label);
+      conditions.push(`prediction = $${params.length}`);
+    }
+    if (after) {
+      params.push(after.timestamp, after.id);
+      conditions.push(
+        `(created_at, prediction_id COLLATE "C") < ($${params.length - 1}::timestamptz, $${params.length}::text COLLATE "C")`,
+      );
+    }
+    params.push(limit);
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const result = await db.query(
+      `SELECT ${COLUMNS} FROM predictions ${where}
+        ORDER BY created_at DESC, prediction_id COLLATE "C" DESC
+        LIMIT $${params.length}`,
+      params,
+    );
+    return toPredictions(result.rows);
   }
 
   async getAll(scope: OwnerScope): Promise<StoredPrediction[]> {

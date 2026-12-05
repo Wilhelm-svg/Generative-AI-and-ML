@@ -39,7 +39,7 @@ import { PgPredictionStore } from "./pgStore";
 import { recentRequests } from "./requestLog";
 import { CHURN, MODEL_VERSION, NO_CHURN } from "./engine";
 import { getDbAsync } from "../../shared/db.js";
-import type { OwnerScope } from "./store";
+import { InMemoryPredictionStore, type OwnerScope } from "./store";
 import type { StoredPrediction } from "./types";
 
 const DSN = process.env.DATABASE_URL;
@@ -244,6 +244,76 @@ describeIntegration("PgPredictionStore against the shipped schema", () => {
       const { getDbAsync } = await import("../../shared/db.js");
       const db = await getDbAsync();
       await db.query(`DELETE FROM predictions WHERE user_id = $1`, [owner]);
+    });
+  });
+
+  describe("keyset pagination", () => {
+    /** Walk every page of `limit` rows, the way the route does. */
+    async function walk(scope: OwnerScope, limit: number, label?: string): Promise<string[]> {
+      const ids: string[] = [];
+      let after: { timestamp: string; id: string } | undefined;
+      for (let guard = 0; guard < 100; guard += 1) {
+        const page = await store.getPage(scope, limit, after, label);
+        expect(page.length).toBeLessThanOrEqual(limit);
+        ids.push(...page.map((row) => row.id));
+        const last = page[page.length - 1];
+        if (page.length < limit || !last) return ids;
+        after = { timestamp: last.timestamp, id: last.id };
+      }
+      throw new Error("cursor never ended");
+    }
+
+    it("walks every row once, in a stable order, across identical created_at", async () => {
+      const owner = `page-${randomUUID()}`;
+      const stamps = [1000, 2000, 3000].map((ms) => new Date(ms).toISOString());
+      const ids: string[] = [];
+      for (let index = 0; index < 8; index += 1) {
+        const row = makePrediction({ userId: owner, timestamp: stamps[index % 3] });
+        ids.push(row.id);
+        await store.add(row);
+      }
+      const scope: OwnerScope = { kind: "own", userId: owner };
+      const reference = await walk(scope, 100);
+      expect(reference).toHaveLength(8);
+      for (const limit of [1, 2, 3, 5]) {
+        const walked = await walk(scope, limit);
+        expect(new Set(walked).size).toBe(8);
+        expect(walked).toEqual(reference);
+      }
+      expect([...reference].sort()).toEqual([...ids].sort());
+      // Same order as the in-memory store, so a cursor means the same in both.
+      const memory = new InMemoryPredictionStore();
+      for (const id of ids) {
+        const row = await store.getById(id, ALL);
+        if (row) await memory.add(row);
+      }
+      expect((await memory.getPage(scope, 100)).map((row) => row.id)).toEqual(reference);
+
+      const { getDbAsync } = await import("../../shared/db.js");
+      const db = await getDbAsync();
+      await db.query(`DELETE FROM predictions WHERE user_id = $1`, [owner]);
+    });
+
+    it("keeps owner and label filters on every page", async () => {
+      const owner = `page-${randomUUID()}`;
+      const other = `page-${randomUUID()}`;
+      for (let index = 0; index < 4; index += 1) {
+        const at = new Date(index * 1000).toISOString();
+        await store.add(makePrediction({ userId: owner, timestamp: at, label: NO_CHURN }));
+        await store.add(makePrediction({ userId: owner, timestamp: at, label: CHURN }));
+        await store.add(makePrediction({ userId: other, timestamp: at, label: NO_CHURN }));
+      }
+      const walked = await walk({ kind: "own", userId: owner }, 3, NO_CHURN);
+      expect(walked).toHaveLength(4);
+      for (const id of walked) {
+        const row = await store.getById(id, ALL);
+        expect(row?.userId).toBe(owner);
+        expect(row?.label).toBe(NO_CHURN);
+      }
+
+      const { getDbAsync } = await import("../../shared/db.js");
+      const db = await getDbAsync();
+      await db.query(`DELETE FROM predictions WHERE user_id = ANY($1::text[])`, [[owner, other]]);
     });
   });
 

@@ -49,9 +49,14 @@ import {
   predict,
   recommend,
 } from "./engine.js";
-import { generateInsights } from "./insights.js";
+import { generateInsights, INSIGHTS_WINDOW } from "./insights.js";
 import { recentRequests } from "./requestLog.js";
-import { InMemoryPredictionStore, type OwnerScope, type PredictionStore } from "./store.js";
+import {
+  InMemoryPredictionStore,
+  type OwnerScope,
+  type PageCursor,
+  type PredictionStore,
+} from "./store.js";
 import { PgPredictionStore } from "./pgStore.js";
 import { assertValidInput, REQUIRED_INPUT_FIELDS } from "./validation.js";
 import type { InputRecord, StoredPrediction } from "./types.js";
@@ -66,6 +71,13 @@ const SERVICE = "ai-decision-system";
  * arbitrary memory before anything looked at it.
  */
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? 16 * 1024);
+
+/**
+ * `/predictions` page size. Each row carries the full `input_features` JSONB,
+ * so the cap bounds both memory and response size.
+ */
+const DEFAULT_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 1000;
 
 /** Routes that exist, used to answer 405 rather than 404 for a wrong verb. */
 const ROUTES: Readonly<Record<string, readonly string[]>> = {
@@ -524,13 +536,64 @@ async function handlePredictions(
     );
   }
 
-  const predictions = label ? await store.getByLabel(label, scope) : await store.getAll(scope);
+  const limit = parseLimit(url.searchParams.get("limit"));
+  const after = decodeCursor(url.searchParams.get("cursor"));
+  // One extra row says whether another page exists, without a COUNT.
+  const rows = await store.getPage(scope, limit + 1, after, label ?? undefined);
+  const predictions = rows.slice(0, limit);
+  const last = predictions[predictions.length - 1];
   sendJson(
     res,
     200,
-    { userId: principal.userId, count: predictions.length, predictions },
+    {
+      userId: principal.userId,
+      count: predictions.length,
+      predictions,
+      limit,
+      nextCursor:
+        rows.length > limit && last
+          ? encodeCursor({ timestamp: last.timestamp, id: last.id })
+          : null,
+    },
     requestId,
   );
+}
+
+/** `limit` for `/predictions`: a whole number from 1 to MAX_PAGE_SIZE. */
+function parseLimit(raw: string | null): number {
+  if (raw === null) return DEFAULT_PAGE_SIZE;
+  if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > MAX_PAGE_SIZE) {
+    throw new HttpError(
+      400,
+      "invalid_field",
+      `Query parameter 'limit' must be a whole number from 1 to ${MAX_PAGE_SIZE}`,
+    );
+  }
+  return Number(raw);
+}
+
+/** Opaque to callers: base64url of the last row's `(timestamp, id)`. */
+function encodeCursor(cursor: PageCursor): string {
+  return Buffer.from(JSON.stringify([cursor.timestamp, cursor.id])).toString("base64url");
+}
+
+function decodeCursor(raw: string | null): PageCursor | undefined {
+  if (raw === null) return undefined;
+  try {
+    const [timestamp, id] = JSON.parse(
+      Buffer.from(raw, "base64url").toString("utf-8"),
+    ) as unknown[];
+    if (
+      typeof timestamp === "string" &&
+      typeof id === "string" &&
+      !Number.isNaN(Date.parse(timestamp))
+    ) {
+      return { timestamp: new Date(timestamp).toISOString(), id };
+    }
+  } catch {
+    // Falls through to the same 400 as a well-formed but wrong cursor.
+  }
+  throw new HttpError(400, "invalid_field", "Query parameter 'cursor' is not a valid cursor");
 }
 
 async function handleInsights(
@@ -540,7 +603,8 @@ async function handleInsights(
   requestId: string,
 ): Promise<void> {
   const principal = authorize(req, "chat");
-  const predictions = await store.getAll(scopeFor(principal));
+  // Only the most recent INSIGHTS_WINDOW rows, not the whole table.
+  const predictions = await store.getPage(scopeFor(principal), INSIGHTS_WINDOW);
   const insights = generateInsights(predictions);
   sendJson(
     res,
@@ -551,6 +615,8 @@ async function handleInsights(
       // whether the answer is "no patterns" or "not enough data yet".
       recordsConsidered: predictions.length,
       recordsRequired: 10,
+      // The most recent rows read, so `recordsConsidered` is capped here.
+      recordsWindow: INSIGHTS_WINDOW,
     },
     requestId,
   );

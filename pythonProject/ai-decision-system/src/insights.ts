@@ -6,6 +6,15 @@ import type { StoredPrediction, Insight } from "./types.js";
 import { CHURN } from "./engine.js";
 
 const INSIGHTS_THRESHOLD = 10;
+/**
+ * How many of the most recent predictions `/insights` reads.
+ *
+ * It loaded the whole table, so an admin's request grew with every prediction
+ * ever stored. Insights describe recent behaviour, so a fixed window loses
+ * little, and the response reports it as `recordsWindow` so a caller can tell a
+ * windowed answer from a complete one.
+ */
+export const INSIGHTS_WINDOW = 1000;
 
 /**
  * Confidence at or above which a churn prediction is called high-confidence.

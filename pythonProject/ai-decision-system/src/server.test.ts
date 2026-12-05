@@ -29,6 +29,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer } from "./server";
 import { generateToken } from "./auth";
 import { InMemoryPredictionStore } from "./store";
+import { INSIGHTS_WINDOW } from "./insights";
+import type { StoredPrediction } from "./types";
 import { CHURN, NO_CHURN, MODEL_VERSION, decisionThreshold } from "./engine";
 import { setRateLimitBackend, type RateLimitBackend } from "../../shared/security.js";
 
@@ -114,12 +116,23 @@ interface Reply {
 
 let server: http.Server;
 let port: number;
+let store: InMemoryPredictionStore;
+let savedDatabaseUrl: string | undefined;
 
 beforeEach(async () => {
   setRateLimitBackend(allowAll);
+  // Unset for every test, then restored. `/status` and `/telemetry` branch on
+  // DATABASE_URL, and `/predict` writes its ledger row through the shared pool
+  // when it is set, so a shell or CI job that exports it changed what this
+  // suite asserted: the admin `/status` test failed against a reachable
+  // Postgres because it assumed there was none. The store is injected, so
+  // nothing here needs the database; SQL is the integration suite's job.
+  savedDatabaseUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
   // A fresh store per test, so ordering and tenancy assertions cannot be
   // satisfied by residue from an earlier one.
-  server = createServer(new InMemoryPredictionStore());
+  store = new InMemoryPredictionStore();
+  server = createServer(store);
   await new Promise<void>((resolve) => server.listen(0, resolve));
   port = (server.address() as { port: number }).port;
 });
@@ -129,6 +142,8 @@ afterEach(async () => {
   // into the next one — the failure mode would be an unrelated test failing
   // with a 429, which is a miserable thing to debug.
   setRateLimitBackend(null);
+  if (savedDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = savedDatabaseUrl;
   // In an afterEach, so a failing assertion still releases the port.
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
@@ -588,6 +603,124 @@ describe("retrieval", () => {
   });
 });
 
+// ── Pagination ─────────────────────────────────────────────────────────────
+
+/** A stored row with an explicit owner and timestamp, for seeding the store. */
+function seeded(id: string, userId: string, timestamp: string): StoredPrediction {
+  return {
+    id,
+    userId,
+    timestamp,
+    input: { tenure: 1 },
+    label: CHURN,
+    confidence: 0.7,
+    explanation: [],
+    recommendation: "",
+    modelVersion: MODEL_VERSION,
+  };
+}
+
+describe("GET /predictions pagination", () => {
+  /** Walk every page with `limit`, returning the ids in the order served. */
+  async function walk(token: string, limit: number, extra = ""): Promise<string[]> {
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    for (let guard = 0; guard < 100; guard += 1) {
+      const query: string = `limit=${limit}${extra}${cursor ? `&cursor=${cursor}` : ""}`;
+      const reply: Reply = await call("GET", `/predictions?${query}`, { token });
+      expect(reply.status).toBe(200);
+      const page = reply.body.predictions as { id: string }[];
+      expect(page.length).toBeLessThanOrEqual(limit);
+      ids.push(...page.map((row) => row.id));
+      cursor = reply.body.nextCursor as string | null;
+      if (cursor === null) return ids;
+    }
+    throw new Error("cursor never ended");
+  }
+
+  it("defaults to 100 rows and reports the limit and a next cursor", async () => {
+    for (let index = 0; index < 101; index += 1) {
+      const id = `row-${String(index).padStart(3, "0")}`;
+      await store.add(seeded(id, "alice", new Date(index * 1000).toISOString()));
+    }
+    const reply = await call("GET", "/predictions", { token: userToken() });
+    expect(reply.status).toBe(200);
+    expect(reply.body.limit).toBe(100);
+    expect(reply.body.count).toBe(100);
+    expect((reply.body.predictions as unknown[]).length).toBe(100);
+    expect(typeof reply.body.nextCursor).toBe("string");
+  });
+
+  it("returns a null cursor when everything fits on one page", async () => {
+    await store.add(seeded("only", "alice", new Date(0).toISOString()));
+    const reply = await call("GET", "/predictions", { token: userToken() });
+    expect(reply.body.count).toBe(1);
+    expect(reply.body.nextCursor).toBeNull();
+  });
+
+  it("walks every row exactly once, including rows with identical created_at", async () => {
+    // Three timestamps shared by seven rows, so page boundaries land inside ties.
+    const stamps = [new Date(1000), new Date(2000), new Date(3000)].map((d) => d.toISOString());
+    const expected: string[] = [];
+    for (let index = 0; index < 7; index += 1) {
+      const id = `tie-${index}`;
+      await store.add(seeded(id, "alice", stamps[index % 3]));
+      expected.push(id);
+    }
+    const reference = await walk(userToken(), 7);
+    expect(reference).toHaveLength(7);
+    for (const limit of [1, 2, 3, 8]) {
+      const ids = await walk(userToken(), limit);
+      expect(new Set(ids).size).toBe(7);
+      expect([...ids].sort()).toEqual([...expected].sort());
+      // Same order whatever the page size.
+      expect(ids).toEqual(reference);
+    }
+  });
+
+  it("keeps owner scoping across pages, and an admin walks every owner", async () => {
+    for (let index = 0; index < 5; index += 1) {
+      await store.add(seeded(`a-${index}`, "alice", new Date(index * 1000).toISOString()));
+      await store.add(seeded(`b-${index}`, "bob", new Date(index * 1000).toISOString()));
+    }
+    const mine = await walk(userToken(), 2);
+    expect(mine).toHaveLength(5);
+    expect(mine.every((id) => id.startsWith("a-"))).toBe(true);
+    expect(await walk(adminToken(), 3)).toHaveLength(10);
+  });
+
+  it("applies the label filter on every page", async () => {
+    for (let index = 0; index < 4; index += 1) {
+      await store.add(seeded(`c-${index}`, "alice", new Date(index * 1000).toISOString()));
+      const quiet = seeded(`n-${index}`, "alice", new Date(index * 1000 + 500).toISOString());
+      await store.add({ ...quiet, label: NO_CHURN });
+    }
+    const ids = await walk(userToken(), 3, `&label=${encodeURIComponent(NO_CHURN)}`);
+    expect(ids).toHaveLength(4);
+    expect(ids.every((id) => id.startsWith("n-"))).toBe(true);
+  });
+
+  it("accepts the hard cap of 1000", async () => {
+    const reply = await call("GET", "/predictions?limit=1000", { token: userToken() });
+    expect(reply.status).toBe(200);
+    expect(reply.body.limit).toBe(1000);
+  });
+
+  it.each(["0", "1001", "abc", "-1", "1.5", ""])("rejects limit=%j with 400", async (limit) => {
+    const reply = await call("GET", `/predictions?limit=${limit}`, { token: userToken() });
+    expect(reply.status).toBe(400);
+    expect(reply.body.code).toBe("invalid_field");
+    expect(String(reply.body.error)).toContain("limit");
+  });
+
+  it.each(["not-a-cursor", "e30", "WyJ4IiwxXQ"])("rejects cursor=%j with 400", async (cursor) => {
+    const reply = await call("GET", `/predictions?cursor=${cursor}`, { token: userToken() });
+    expect(reply.status).toBe(400);
+    expect(reply.body.code).toBe("invalid_field");
+    expect(String(reply.body.error)).toContain("cursor");
+  });
+});
+
 // ── Insights ───────────────────────────────────────────────────────────────
 
 describe("GET /insights", () => {
@@ -614,6 +747,15 @@ describe("GET /insights", () => {
     const reply = await call("GET", "/insights", { token });
     expect(reply.body.recordsConsidered).toBe(10);
     expect((reply.body.insights as unknown[]).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("reads only the most recent INSIGHTS_WINDOW rows and reports the window", async () => {
+    for (let index = 0; index < INSIGHTS_WINDOW + 5; index += 1) {
+      await store.add(seeded(`w-${index}`, "alice", new Date(index * 1000).toISOString()));
+    }
+    const reply = await call("GET", "/insights", { token: userToken() });
+    expect(reply.body.recordsWindow).toBe(INSIGHTS_WINDOW);
+    expect(reply.body.recordsConsidered).toBe(INSIGHTS_WINDOW);
   });
 
   it("is scoped, so one caller's volume does not unlock another's insights", async () => {

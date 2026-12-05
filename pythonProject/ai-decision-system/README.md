@@ -613,9 +613,9 @@ set. The compose stack opts in; a real deployment must not.
 | `GET /status` | — | readiness; spend and prediction stats are admin-only |
 | `POST /token` | — | demo issuer, disabled in production |
 | `POST /predict` | `execute` | 201; scores and persists |
-| `GET /predictions` | `chat` | own rows; `?label=Churn\|No%20Churn` |
+| `GET /predictions` | `chat` | own rows, newest first; `?label=Churn\|No%20Churn`, `?limit=` (1-1000, default 100), `?cursor=` from the previous reply's `nextCursor` (`null` on the last page) |
 | `GET /predictions/:id` | `chat` | own row, else 404 |
-| `GET /insights` | `chat` | needs ≥10 of your own records |
+| `GET /insights` | `chat` | needs ≥10 of your own records; reads only the most recent 1000 (`recordsWindow`) |
 | `GET /telemetry` | `admin` | request ledger |
 
 `POST /predict` requires `execute`, not `chat`. Scoring looks like a read, but it

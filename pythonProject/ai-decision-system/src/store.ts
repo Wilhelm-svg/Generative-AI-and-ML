@@ -27,8 +27,31 @@ import { CHURN, NO_CHURN } from "./engine.js";
  */
 export type OwnerScope = { kind: "all" } | { kind: "own"; userId: string };
 
+/**
+ * Where a page starts: strictly after this row in `(timestamp, id)` order.
+ *
+ * `id` breaks ties between rows sharing a `created_at`. Without it a page
+ * boundary inside a tie either repeats or skips rows, depending on which side
+ * the cursor lands.
+ */
+export interface PageCursor {
+  timestamp: string;
+  id: string;
+}
+
 export interface PredictionStore {
   add(prediction: StoredPrediction): Promise<void>;
+  /**
+   * Up to `limit` rows, newest first, ordered by `(created_at, prediction_id)`
+   * descending and starting strictly after `after` when given. Both stores
+   * implement the same order, so a cursor means the same thing in either.
+   */
+  getPage(
+    scope: OwnerScope,
+    limit: number,
+    after?: PageCursor,
+    label?: string,
+  ): Promise<StoredPrediction[]>;
   getAll(scope: OwnerScope): Promise<StoredPrediction[]>;
   getById(id: string, scope: OwnerScope): Promise<StoredPrediction | undefined>;
   getByLabel(label: string, scope: OwnerScope): Promise<StoredPrediction[]>;
@@ -50,6 +73,24 @@ export class InMemoryPredictionStore implements PredictionStore {
     // configured — and the tests only ever exercised this one.
     if (this.predictions.some((existing) => existing.id === prediction.id)) return;
     this.predictions.push(prediction);
+  }
+
+  async getPage(
+    scope: OwnerScope,
+    limit: number,
+    after?: PageCursor,
+    label?: string,
+  ): Promise<StoredPrediction[]> {
+    // Compared as instants and then as plain code units, to match the SQL's
+    // `created_at` and `prediction_id COLLATE "C"`. Comparing the ISO strings
+    // directly would order two spellings of one instant differently.
+    const compare = (a: PageCursor, b: PageCursor): number =>
+      Date.parse(b.timestamp) - Date.parse(a.timestamp) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+    return this.visibleRows(scope)
+      .filter((prediction) => label === undefined || prediction.label === label)
+      .sort(compare)
+      .filter((prediction) => !after || compare(after, prediction) < 0)
+      .slice(0, limit);
   }
 
   async getAll(scope: OwnerScope): Promise<StoredPrediction[]> {
