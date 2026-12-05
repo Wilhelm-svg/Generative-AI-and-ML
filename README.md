@@ -27,8 +27,10 @@ This platform provides a unified, production-grade architecture where five speci
 > — XGBoost, LightGBM and a random forest under a logistic-regression
 > meta-learner — but it is a **benchmark, not the thing that ships**. It exists to
 > answer whether the extra complexity earns its place, and the measurement says
-> it does not: ROC AUC 0.8470 against the logistic regression's 0.8493, which is
-> indistinguishable, while Brier is 0.1804 against 0.1337, which is not. So a
+> it does not (2026-12-05, paired bootstrap on the same 2,113 test rows): ROC AUC
+> 0.8465 against the logistic regression's 0.8497, Δ −0.0031 (95% CI −0.0078 to
+> +0.0012), which is indistinguishable, while Brier is 0.1475 against 0.1335,
+> Δ +0.0140 (95% CI +0.0104 to +0.0178), which is not. So a
 > 55-weight dot product serves every request, gives exact per-feature
 > attribution, and costs 2.3 µs. Describing the platform by the model it rejected
 > is the same category of error as quoting a number nobody measured.
@@ -91,18 +93,21 @@ This platform provides a unified, production-grade architecture where five speci
 - Here: a logistic regression, so each feature's contribution is exactly
   wᵢ·(xᵢ−μᵢ)/σᵢ — an exact attribution rather than an approximation of one, and
   the top three drive a specific recommendation
-- Measured on a committed 2,113-row holdout: **ROC AUC 0.8493 (95% CI
-  0.8311–0.8663), PR-AUC 0.6689, Brier 0.1337, expected calibration error
-  0.0163**. Run `npm run evaluate` in `ai-decision-system/` to reproduce
+- Measured on a committed 2,113-row holdout on 2026-12-05: **ROC AUC 0.8497
+  (95% CI 0.8316–0.8667), PR-AUC 0.6696, Brier 0.1335, expected calibration
+  error 0.0162, recall 73.3% at threshold 0.3350**. Run `npm run evaluate` in
+  `ai-decision-system/` to reproduce
 - The pipeline also trains a stacked ensemble (XGBoost + LightGBM + RF, 110
   Optuna trials) purely as a **benchmark**, to test whether the complexity earns
-  its place. It does not: AUC 0.8470 against 0.8493 — indistinguishable, since
-  the ensemble sits inside the logistic regression's confidence interval — while
-  Brier is 0.1804 against 0.1337, where the gap is real and large. Serving the
-  simple model is therefore a measured decision, not a compromise
-- Also measured, and the most useful finding: the aggregate recall of 74% hides
-  the fact that **no two-year-contract customer in the holdout is flagged at
-  all**, despite the model ranking that segment at AUC 0.7215. One global
+  its place. It does not. With both models unweighted and both thresholds
+  chosen out of fold, a paired bootstrap on the same test rows gives AUC 0.8465
+  against 0.8497, Δ −0.0031 (95% CI −0.0078 to +0.0012), indistinguishable, and
+  Brier 0.1475 against 0.1335, Δ +0.0140 (95% CI +0.0104 to +0.0178), a real
+  gap in the logistic regression's favour. Serving the simple model is
+  therefore a measured decision, not a compromise
+- Also measured, and the most useful finding: the aggregate recall of 73.3%
+  hides the fact that **no two-year-contract customer in the holdout is flagged
+  at all**, despite the model ranking that segment at AUC 0.7198. One global
   threshold against a 2.4%-base-rate segment discards usable signal, which makes
   this a month-to-month churn detector in practice. Reported rather than
   silently fixed, because the remedy is a product decision
@@ -136,7 +141,7 @@ This platform provides a unified, production-grade architecture where five speci
 >
 > It has since found three more: the served model's probabilities were
 > systematically inflated by `class_weight="balanced"` (expected calibration
-> error 0.1506, now 0.0163); the shipped decision threshold had been tuned on a
+> error 0.1506, now 0.0162 as of 2026-12-05); the shipped decision threshold had been tuned on a
 > *different* model's validation probabilities; and one global threshold leaves
 > entire low-base-rate segments with zero churn predictions despite the model
 > ranking them usefully. Each is written up in that service's README with the
@@ -635,8 +640,9 @@ workspace for the served model's own numbers. No figures are reproduced here.
 > `engine.ts` because the ensemble cannot be written as a dot product — and the
 > pipeline only ever measured the ensemble. The threshold shipped at the time,
 > 0.5400, had been tuned on the ensemble's probabilities too and then applied to
-> a different model. Each model now derives a threshold from its own validation
-> predictions; the served one is **0.3300**. `npm run evaluate` scores the model
+> a different model. Each model now derives a threshold out of fold from its own
+> cross-validated predictions; the served one is **0.3350** (2026-12-05; it was
+> 0.3300 when tuned in-sample). `npm run evaluate` scores the model
 > that actually answers, at the threshold it actually uses, against a committed
 > holdout set reproducing the training split exactly.
 
@@ -648,18 +654,19 @@ reconstruct logit(p).
 
 Real output, not an illustration. Customer `5178-LMXOP` — the
 highest-probability row in the committed holdout — scored by
-`churn-logreg-55f-thr0.3300` at threshold 0.33:
+`churn-logreg-55f-thr0.3350-96a61d4da375` at threshold 0.335 (2026-12-05):
 
 ```json
 {
   "label": "Churn",
-  "confidence": 0.9213,
+  "churnProbability": 0.9269,
+  "confidence": 0.9269,
   "explanation": [
-    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.6788 },
-    { "feature": "log_tenure",       "impact": "positive", "magnitude": 0.443 },
-    { "feature": "loyalty_score",    "impact": "positive", "magnitude": 0.207 }
+    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.7121 },
+    { "feature": "log_tenure",       "impact": "positive", "magnitude": 0.484 },
+    { "feature": "loyalty_score",    "impact": "positive", "magnitude": 0.2198 }
   ],
-  "recommendation": "High monthly charges are a churn driver — offer a price-lock or bundle discount. New customer at high risk — assign a dedicated success manager and prioritise onboarding."
+  "recommendation": "High monthly charges are associated with higher churn in the training data — consider a price-lock or bundle discount. New customer with an elevated churn score — consider a dedicated success manager and prioritised onboarding."
 }
 ```
 
@@ -679,24 +686,30 @@ is now deduplicated by what it says rather than by which feature produced it.
 ## 5. Setup Instructions
 
 ### Prerequisites
-- Docker & Docker Compose
-- Node.js 20+ (for local development)
+- Docker with Compose v2 (`docker compose`)
+- Node.js 22.12 or newer (for local development and tests; CI and the images use Node 24)
 - Python 3.11+ (for multimodal service)
 - 8GB RAM minimum
+- `curl` and `jq` for the example API calls below
 
 ### Environment Variables
 
-Create `.env` file:
+Create `pythonProject/.env` from the template (`cp .env.example .env`, see Quick Start), then edit it. These are the variables you will most likely change:
 ```bash
 # Required
 GROQ_API_KEY=your_groq_api_key_here
-DATABASE_URL=postgresql://user:pass@localhost:5432/ai_platform
-REDIS_URL=redis://localhost:6379
+# Used by services you run on the host. docker compose sets its own
+# DATABASE_URL and REDIS_URL for the containers.
+DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform
+REDIS_URL=redis://localhost:6380
 
-# Strongly recommended (Enterprise Copilot JWT signing key).
-# If unset, an ephemeral key is generated at startup: tokens are still fully
-# signed and verified, but they do not survive a restart and replicas will not
-# accept each other's. Generate one with:
+# Optional: password for the compose Postgres container (default: ai_secret).
+# Postgres applies it only when its data volume is first created.
+# POSTGRES_PASSWORD=ai_secret
+
+# Required by docker compose, which refuses to start without it. One shared
+# signing key for all services, at least 32 bytes: the images run with
+# NODE_ENV=production and refuse a shorter secret. Generate one with:
 #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 JWT_SECRET=your_32_byte_hex_secret
 
@@ -724,27 +737,40 @@ See `.env.example` for the complete list.
 ### Quick Start
 
 ```bash
-# 1. Clone repository
-git clone <repo-url>
-cd generative-ai-platform
+# 1. Clone the repository. Everything below runs from pythonProject/, which
+#    holds docker-compose.yml, .env.example and the npm workspace.
+git clone https://github.com/Wilhelm-svg/Generative-AI-and-ML.git
+cd Generative-AI-and-ML/pythonProject
 
-# 2. Start all services
-docker compose up -d
+# 2. Configure. Set GROQ_API_KEY, and replace JWT_SECRET with a random value
+#    of at least 32 bytes (see Environment Variables above).
+cp .env.example .env
 
-# 3. Verify health
+# 3. Build and start all services (the first build is slow: the multimodal
+#    image bundles Whisper and embedding models). Published ports are bound to
+#    127.0.0.1, so the stack is reachable from this machine only.
+docker compose up -d --build
+
+# 4. Verify health
 curl http://localhost:4002/health  # Enterprise Copilot
 curl http://localhost:4003/health  # Planning Agent
 curl http://localhost:4001/health  # Automation System
 curl http://localhost:8000/health  # Multimodal App
 curl http://localhost:4000/health  # Decision System
 
-# 4. Open interactive demo
-open demo-frontend/index.html
+# 5. Open interactive demo (still in pythonProject/)
+#    macOS: open demo-frontend/index.html
+#    Linux: xdg-open demo-frontend/index.html
+#    Windows PowerShell: start demo-frontend\index.html
 ```
 
 ### Running Tests
 
 ```bash
+# Run everything in this section from pythonProject/ after a one-time install.
+cd Generative-AI-and-ML/pythonProject   # from a fresh clone
+npm ci
+
 # Unit + property-based tests (all Node services; one workspace, one lockfile)
 npm test
 
@@ -756,8 +782,7 @@ npm run coverage  --workspace=enterprise-ai-copilot
 
 # The Python service's equivalent gate, containerised so it needs no local
 # toolchain. Mirrors its CI job exactly.
-cd multimodal-intelligence-app
-docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh gate.sh
+(cd multimodal-intelligence-app && docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh gate.sh)
 
 # Integration tests — the only layer that catches SQL which does not match the
 # shipped schema. Every service that skipped this shipped a broken INSERT.
@@ -766,7 +791,7 @@ npm run test:integration --workspace=ai-automation-system
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
   pytest multimodal-intelligence-app/tests/test_db_integration.py -m integration
 
-# Cross-service contracts: needs all four services live at once. The only test
+# Cross-service contracts: needs all five services live at once. The only test
 # that can assert they agree with each other rather than each being internally
 # consistent.
 npm test --workspace=tests
