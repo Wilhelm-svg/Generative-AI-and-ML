@@ -1,6 +1,12 @@
 /**
  * Shared Evaluation Framework — RAGAS-style metrics + LLM-as-judge
  * Covers: groundedness, answer relevance, precision@k, recall@k, hallucination detection
+ *
+ * A judge that could not produce a verdict says so. Earlier versions mapped every
+ * failure to a plausible-looking value (0.5, or "not hallucinated"), which put
+ * invented scores into the averages and turned an outage of the judge into a
+ * clean bill of health for the system being judged. A failed verdict is now
+ * `null` and is stored as NULL, which SQL averages skip.
  */
 
 import { getDbAsync } from "./db.js";
@@ -20,12 +26,61 @@ async function llmJudge(prompt: string, apiKey: string): Promise<string> {
       model: process.env.EVAL_MODEL?.trim() || "openai/gpt-oss-20b",
       messages: [{ role: "user", content: prompt }],
       temperature: 0,
-      max_tokens: 256,
+      // gpt-oss is a reasoning model and Groq counts its reasoning tokens as
+      // output (https://console.groq.com/docs/reasoning), so 256 could be spent
+      // entirely on reasoning and leave an empty or truncated verdict.
+      // `max_tokens` is deprecated in favour of `max_completion_tokens`
+      // (https://console.groq.com/docs/api-reference#chat-create).
+      max_completion_tokens: 1024,
     }),
   });
   if (!res.ok) throw new Error(`LLM judge failed: ${res.status}`);
-  const data = (await res.json()) as { choices: { message: { content: string } }[] };
-  return data.choices[0].message.content.trim();
+  const data = (await res.json()) as {
+    choices?: { message?: { content?: string }; finish_reason?: string }[];
+  };
+  const choice = data.choices?.[0];
+  // `length` means the token limit cut the verdict off; parsing a prefix of it
+  // would score a half-written answer.
+  if (choice?.finish_reason === "length") throw new Error("LLM judge output was truncated");
+  const content = choice?.message?.content?.trim();
+  if (!content) throw new Error("LLM judge returned no content");
+  return content;
+}
+
+/** Pull the first JSON object out of the judge's reply. */
+function parseJudgeObject(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}");
+  if (parsed === null || typeof parsed !== "object")
+    throw new Error("judge reply is not an object");
+  return parsed as Record<string, unknown>;
+}
+
+/** A score is usable only if the judge actually supplied a number. */
+function clampScore(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error("judge reply has no numeric score");
+  }
+  return Math.min(1, Math.max(0, value));
+}
+
+export interface JudgeScore {
+  /** `null` when the judge failed; never a stand-in value. */
+  score: number | null;
+  reasoning: string;
+  judgeFailed: boolean;
+}
+
+async function judgeScore(prompt: string, apiKey: string): Promise<JudgeScore> {
+  try {
+    const parsed = parseJudgeObject(await llmJudge(prompt, apiKey));
+    return {
+      score: clampScore(parsed.score),
+      reasoning: typeof parsed.reasoning === "string" ? parsed.reasoning : "",
+      judgeFailed: false,
+    };
+  } catch {
+    return { score: null, reasoning: "Evaluation failed", judgeFailed: true };
+  }
 }
 
 // ── Groundedness Score ────────────────────────────────────────────────────
@@ -36,7 +91,7 @@ export async function scoreGroundedness(
   answer: string,
   context: string,
   apiKey: string,
-): Promise<{ score: number; reasoning: string }> {
+): Promise<JudgeScore> {
   const prompt = `You are an evaluation judge. Score the groundedness of an answer.
 
 QUESTION: ${question}
@@ -51,19 +106,7 @@ Score from 0.0 to 1.0 where:
 
 Respond with JSON only: {"score": 0.0-1.0, "reasoning": "brief explanation"}`;
 
-  try {
-    const raw = await llmJudge(prompt, apiKey);
-    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as {
-      score?: number;
-      reasoning?: string;
-    };
-    return {
-      score: Math.min(1, Math.max(0, parsed.score ?? 0.5)),
-      reasoning: parsed.reasoning ?? "",
-    };
-  } catch {
-    return { score: 0.5, reasoning: "Evaluation failed" };
-  }
+  return judgeScore(prompt, apiKey);
 }
 
 // ── Answer Relevance Score ────────────────────────────────────────────────
@@ -73,7 +116,7 @@ export async function scoreAnswerRelevance(
   question: string,
   answer: string,
   apiKey: string,
-): Promise<{ score: number; reasoning: string }> {
+): Promise<JudgeScore> {
   const prompt = `You are an evaluation judge. Score how relevant this answer is to the question.
 
 QUESTION: ${question}
@@ -86,19 +129,7 @@ Score from 0.0 to 1.0 where:
 
 Respond with JSON only: {"score": 0.0-1.0, "reasoning": "brief explanation"}`;
 
-  try {
-    const raw = await llmJudge(prompt, apiKey);
-    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as {
-      score?: number;
-      reasoning?: string;
-    };
-    return {
-      score: Math.min(1, Math.max(0, parsed.score ?? 0.5)),
-      reasoning: parsed.reasoning ?? "",
-    };
-  } catch {
-    return { score: 0.5, reasoning: "Evaluation failed" };
-  }
+  return judgeScore(prompt, apiKey);
 }
 
 // ── Hallucination Detection ───────────────────────────────────────────────
@@ -107,7 +138,13 @@ export async function detectHallucination(
   answer: string,
   context: string,
   apiKey: string,
-): Promise<{ hallucinated: boolean; confidence: number; reasoning: string }> {
+): Promise<{
+  /** `null` when the judge failed: "could not check" is not "checked and clean". */
+  hallucinated: boolean | null;
+  confidence: number | null;
+  reasoning: string;
+  judgeFailed: boolean;
+}> {
   const prompt = `You are a fact-checking judge. Determine if this answer contains hallucinations.
 
 CONTEXT (ground truth): ${context.slice(0, 2000)}
@@ -121,19 +158,26 @@ A hallucination is any claim in the answer that:
 Respond with JSON only: {"hallucinated": true/false, "confidence": 0.0-1.0, "reasoning": "brief explanation"}`;
 
   try {
-    const raw = await llmJudge(prompt, apiKey);
-    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as {
-      hallucinated?: boolean;
-      confidence?: number;
-      reasoning?: string;
-    };
+    const parsed = parseJudgeObject(await llmJudge(prompt, apiKey));
+    if (typeof parsed.hallucinated !== "boolean") {
+      throw new Error("judge reply has no boolean verdict");
+    }
     return {
-      hallucinated: parsed.hallucinated ?? false,
-      confidence: Math.min(1, Math.max(0, parsed.confidence ?? 0.5)),
-      reasoning: parsed.reasoning ?? "",
+      hallucinated: parsed.hallucinated,
+      confidence:
+        typeof parsed.confidence === "number" && Number.isFinite(parsed.confidence)
+          ? Math.min(1, Math.max(0, parsed.confidence))
+          : null,
+      reasoning: typeof parsed.reasoning === "string" ? parsed.reasoning : "",
+      judgeFailed: false,
     };
   } catch {
-    return { hallucinated: false, confidence: 0.5, reasoning: "Evaluation failed" };
+    return {
+      hallucinated: null,
+      confidence: null,
+      reasoning: "Evaluation failed",
+      judgeFailed: true,
+    };
   }
 }
 
@@ -155,10 +199,12 @@ export function recallAtK(retrieved: string[], relevant: string[], k: number): n
 // ── Full RAG Evaluation ───────────────────────────────────────────────────
 
 export interface RAGEvalResult {
-  groundedness: number;
-  answerRelevance: number;
-  hallucinated: boolean;
-  hallucinationConfidence: number;
+  groundedness: number | null;
+  answerRelevance: number | null;
+  hallucinated: boolean | null;
+  hallucinationConfidence: number | null;
+  /** True when any of the three judge calls failed, so the row is incomplete. */
+  judgeFailed: boolean;
   reasoning: {
     groundedness: string;
     answerRelevance: string;
@@ -183,6 +229,7 @@ export async function evaluateRAG(
     answerRelevance: relevance.score,
     hallucinated: hallucination.hallucinated,
     hallucinationConfidence: hallucination.confidence,
+    judgeFailed: groundedness.judgeFailed || relevance.judgeFailed || hallucination.judgeFailed,
     reasoning: {
       groundedness: groundedness.reasoning,
       answerRelevance: relevance.reasoning,
@@ -216,7 +263,9 @@ export async function saveEvalResult(
         result.groundedness ?? null,
         result.answerRelevance ?? null,
         result.hallucinated ?? null,
-        JSON.stringify(result.reasoning ?? {}),
+        // The schema has no judge_failed column, so the flag rides in the JSON
+        // beside the reasoning. The scores themselves are NULL for a failed call.
+        JSON.stringify({ ...(result.reasoning ?? {}), judge_failed: result.judgeFailed ?? false }),
       ],
     );
   } catch (error) {
@@ -226,26 +275,81 @@ export async function saveEvalResult(
 
 // ── Get Evaluation Summary ────────────────────────────────────────────────
 
+/**
+ * Which rows a summary covers.
+ *
+ * Without a scope the summary is every row ever written for the project, so a
+ * run's figures are diluted by earlier runs and by older code. `queryIdPrefix`
+ * selects the rows whose `query_id` (the request id of the scored call) starts
+ * with the prefix; a caller that chooses its own request ids can therefore ask
+ * about exactly its own run.
+ */
+export interface EvalScope {
+  queryIdPrefix?: string;
+}
+
 export interface EvalSummary {
   total_evals: number;
+  /** Rows where every judge verdict is present. Averages and rates use these. */
+  judged_evals: number;
+  /** Rows with at least one missing verdict; excluded from the figures below. */
+  judge_failed_evals: number;
   avg_groundedness: string | null;
   avg_answer_relevance: string | null;
   hallucination_count: number;
+  /** Hallucinated rows over rows with a hallucination verdict, not over all rows. */
   hallucination_rate_pct: string | null;
 }
 
-export async function getEvalSummary(project: string): Promise<EvalSummary> {
+export async function getEvalSummary(project: string, scope: EvalScope = {}): Promise<EvalSummary> {
   const db = await getDbAsync();
   const result = await db.query(
     `SELECT
        COUNT(*)::int                          AS total_evals,
+       COUNT(*) FILTER (WHERE groundedness IS NOT NULL
+                          AND answer_relevance IS NOT NULL
+                          AND hallucination IS NOT NULL)::int AS judged_evals,
+       COUNT(*) FILTER (WHERE groundedness IS NULL
+                           OR answer_relevance IS NULL
+                           OR hallucination IS NULL)::int      AS judge_failed_evals,
        AVG(groundedness)::numeric(4,3)        AS avg_groundedness,
        AVG(answer_relevance)::numeric(4,3)    AS avg_answer_relevance,
        COUNT(*) FILTER (WHERE hallucination)::int AS hallucination_count,
-       ROUND(100.0 * COUNT(*) FILTER (WHERE hallucination) / NULLIF(COUNT(*),0), 1) AS hallucination_rate_pct
+       ROUND(100.0 * COUNT(*) FILTER (WHERE hallucination)
+             / NULLIF(COUNT(hallucination),0), 1) AS hallucination_rate_pct
      FROM eval_results
-     WHERE project = $1`,
-    [project],
+     WHERE project = $1
+       AND ($2::text IS NULL OR starts_with(query_id, $2))`,
+    [project, scope.queryIdPrefix ?? null],
   );
   return result.rows[0] as EvalSummary;
+}
+
+export interface EvalRow {
+  query_id: string;
+  /** True when every judge verdict is present. */
+  judged: boolean;
+  hallucinated: boolean | null;
+}
+
+/** Most rows one call returns; a run is a few dozen, so this only bounds a bad scope. */
+const MAX_EVAL_ROWS = 2000;
+
+/** Per-request verdicts within a scope, for callers that must join them to their own records. */
+export async function getEvalRows(project: string, scope: EvalScope = {}): Promise<EvalRow[]> {
+  const db = await getDbAsync();
+  const result = await db.query(
+    `SELECT query_id,
+            (groundedness IS NOT NULL AND answer_relevance IS NOT NULL
+             AND hallucination IS NOT NULL) AS judged,
+            hallucination AS hallucinated
+     FROM eval_results
+     WHERE project = $1
+       AND query_id IS NOT NULL
+       AND ($2::text IS NULL OR starts_with(query_id, $2))
+     ORDER BY created_at DESC
+     LIMIT $3`,
+    [project, scope.queryIdPrefix ?? null, MAX_EVAL_ROWS],
+  );
+  return result.rows as EvalRow[];
 }

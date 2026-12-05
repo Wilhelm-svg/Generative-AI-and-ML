@@ -35,7 +35,7 @@ import {
 import { HttpError, toErrorResponse } from "./errors.js";
 import { hasPermission, ROLES, securityCheck, type Role } from "../../shared/security.js";
 import { withObservability, getStats } from "../../shared/observability.js";
-import { getEvalSummary } from "../../shared/evaluation.js";
+import { getEvalRows, getEvalSummary } from "../../shared/evaluation.js";
 import { circuitState } from "../../shared/llmops.js";
 import type { ChatResponse } from "./types.js";
 
@@ -345,10 +345,17 @@ async function handleChatRequest(
       userId: token.userId,
       requestId: context.requestId,
     },
-    (observability) => handleChat({ message }, deps, token, observability),
+    (observability) => handleChat({ message }, deps, token, observability, context.requestId),
   );
 
-  if (result.contexts && result.contexts.length > 0 && deps.evaluateResponse) {
+  // Judge every answer the model wrote, cited or not. A refusal wrote nothing, so
+  // there is nothing to judge; a tool call has no contexts.
+  if (
+    result.refused !== true &&
+    result.contexts &&
+    result.contexts.length > 0 &&
+    deps.evaluateResponse
+  ) {
     deps.evaluateResponse({
       question: message,
       answer: result.answer,
@@ -358,11 +365,15 @@ async function handleChatRequest(
   }
 
   // `contexts` is internal plumbing for evaluation; the client contract is
-  // answer + citations (+ toolResult when an action ran).
+  // answer + citations + refused (+ toolResult when an action ran). `retrieved`
+  // names every chunk the retriever returned, which describes the corpus rather
+  // than the answer, so only an admin (which the evaluation harness is) sees it.
   const clientResponse: Omit<ChatResponse, "contexts"> = {
     answer: result.answer,
     citations: result.citations,
+    ...(result.refused === undefined ? {} : { refused: result.refused }),
     ...(result.toolResult ? { toolResult: result.toolResult } : {}),
+    ...(token.role === "admin" && result.retrieved ? { retrieved: result.retrieved } : {}),
   };
   sendJSON(response, context, 200, clientResponse);
 }
@@ -646,16 +657,51 @@ function isAdmin(request: IncomingMessage): boolean {
   }
 }
 
+/**
+ * Evaluation summary.
+ *
+ * With no query string this is every judged row ever written. `?requestIdPrefix=`
+ * narrows it to the requests whose id starts with the prefix and adds the
+ * per-request verdicts, so the evaluation harness (which chooses its own request
+ * ids) can read exactly its own run rather than the all-time average.
+ */
 async function handleEval(
   request: IncomingMessage,
   response: ServerResponse,
   context: RequestContext,
+  url: URL,
 ): Promise<void> {
   authorize(request, "admin");
-  const evaluation = await getEvalSummary(PROJECT).catch((error: Error) => ({
-    error: error.message,
-  }));
-  sendJSON(response, context, 200, { project: PROJECT, evaluation });
+
+  const prefix = url.searchParams.get("requestIdPrefix") ?? undefined;
+  if (prefix !== undefined && (prefix.length === 0 || prefix.length > 200)) {
+    throw new HttpError(
+      400,
+      "invalid_field",
+      "Query parameter 'requestIdPrefix' must be 1 to 200 characters",
+    );
+  }
+  const scope = prefix === undefined ? {} : { queryIdPrefix: prefix };
+
+  try {
+    const [evaluation, rows] = await Promise.all([
+      getEvalSummary(PROJECT, scope),
+      prefix === undefined ? Promise.resolve(undefined) : getEvalRows(PROJECT, scope),
+    ]);
+    sendJSON(response, context, 200, {
+      project: PROJECT,
+      evaluation,
+      ...(rows ? { rows } : {}),
+    });
+  } catch (error) {
+    // The driver's message names the host and the SQL. It goes to the log with
+    // the correlation id; the caller gets the condition.
+    console.error(`[server] ${context.requestId} eval_unavailable: ${(error as Error).message}`);
+    sendJSON(response, context, 200, {
+      project: PROJECT,
+      evaluation: { error: "Evaluation summary is unavailable", code: "eval_unavailable" },
+    });
+  }
 }
 
 /**
@@ -806,7 +852,7 @@ async function handle(
       return await handleStatus(request, response, context, deps);
     }
     if (method === "GET" && path === "/eval") {
-      return await handleEval(request, response, context);
+      return await handleEval(request, response, context, url);
     }
     if (method === "GET" && path === "/telemetry") {
       return await handleTelemetry(request, response, context, url);

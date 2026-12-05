@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { executeToolCall, type UserPermissions } from "./tools.js";
+import { emailIdempotencyKey, executeToolCall, type UserPermissions } from "./tools.js";
 
 const fullAccess: UserPermissions = {
   userId: "alice",
@@ -81,10 +81,17 @@ describe("tool behaviour", () => {
 describe("send_email against a stubbed Resend", () => {
   const originalFetch = globalThis.fetch;
 
+  beforeEach(() => {
+    // The tool refuses every recipient until a domain is allowed; the tests below
+    // are about what happens after that gate, which has its own describe.
+    process.env.EMAIL_ALLOWED_DOMAINS = "example.com";
+  });
+
   afterEach(() => {
     globalThis.fetch = originalFetch;
     delete process.env.RESEND_API_KEY;
     delete process.env.EMAIL_FROM;
+    delete process.env.EMAIL_ALLOWED_DOMAINS;
   });
 
   const call = (params: Record<string, unknown>): Promise<{ success: boolean; message: string }> =>
@@ -186,7 +193,7 @@ describe("send_email against a stubbed Resend", () => {
     const result = await call({ to: "ops@example.com", body: "hi" });
 
     expect(result.success).toBe(false);
-    expect(result.message).toMatch(/403/);
+    expect(result.message).toMatch(/rejected the request/);
   });
 
   it("rejects a recipient that is not an address, without a network call", async () => {
@@ -199,6 +206,227 @@ describe("send_email against a stubbed Resend", () => {
       expect(result.success).toBe(false);
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("send_email recipient allowlist", () => {
+  const originalFetch = globalThis.fetch;
+  const call = (to: string): Promise<{ success: boolean; message: string; code?: string }> =>
+    executeToolCall(
+      { tool: "send_email", params: { to, body: "hi" }, userId: "alice" },
+      fullAccess,
+    );
+
+  const stubOk = (): ReturnType<typeof vi.fn> => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(new Response(JSON.stringify({ id: "msg_ok" }), { status: 200 })),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    return fetchMock;
+  };
+
+  beforeEach(() => {
+    process.env.RESEND_API_KEY = "re_test";
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    delete process.env.RESEND_API_KEY;
+    delete process.env.EMAIL_ALLOWED_DOMAINS;
+  });
+
+  it("sends to nobody when no allowlist is configured", async () => {
+    // Any user-role token can reach this tool and the recipient is read out of
+    // free text, so an unset list must mean "deny", not "anyone".
+    delete process.env.EMAIL_ALLOWED_DOMAINS;
+    const fetchMock = stubOk();
+
+    const result = await call("ops@example.com");
+
+    expect(result.success).toBe(false);
+    expect(result.code).toBe("email_recipient_not_allowed");
+    expect(result.message).toMatch(/EMAIL_ALLOWED_DOMAINS is not configured/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("treats a blank allowlist as unset", async () => {
+    process.env.EMAIL_ALLOWED_DOMAINS = " , ,";
+    const fetchMock = stubOk();
+
+    expect((await call("ops@example.com")).success).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a domain that is not listed, including look-alikes and subdomains", async () => {
+    process.env.EMAIL_ALLOWED_DOMAINS = "example.com";
+    const fetchMock = stubOk();
+
+    for (const to of [
+      "victim@gmail.com",
+      "ops@example.com.evil.net",
+      "ops@mail.example.com",
+      "ops@notexample.com",
+    ]) {
+      const result = await call(to);
+      expect(result.success, to).toBe(false);
+      expect(result.code).toBe("email_recipient_not_allowed");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("allows a listed domain regardless of case, spacing or a leading @", async () => {
+    process.env.EMAIL_ALLOWED_DOMAINS = " @Example.com , corp.example.org ";
+    const fetchMock = stubOk();
+
+    expect((await call("Ops@EXAMPLE.COM")).success).toBe(true);
+    expect((await call("lead@corp.example.org")).success).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("send_email idempotency and retry policy", () => {
+  const originalFetch = globalThis.fetch;
+  const headersOf = (fetchMock: ReturnType<typeof vi.fn>, index: number): Record<string, string> =>
+    (fetchMock.mock.calls[index] as [string, RequestInit])[1].headers as Record<string, string>;
+
+  const send = (
+    params: Record<string, unknown> = {},
+    userId = "alice",
+    requestId?: string,
+  ): Promise<{ success: boolean; message: string; code?: string }> =>
+    executeToolCall(
+      {
+        tool: "send_email",
+        params: { to: "ops@example.com", subject: "Outage", body: "All clear", ...params },
+        userId,
+      },
+      { userId, allowedTools: ["send_email"] },
+      { requestId },
+    );
+
+  beforeEach(() => {
+    process.env.RESEND_API_KEY = "re_test";
+    process.env.EMAIL_ALLOWED_DOMAINS = "example.com";
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    delete process.env.RESEND_API_KEY;
+    delete process.env.EMAIL_ALLOWED_DOMAINS;
+    vi.restoreAllMocks();
+  });
+
+  it("sends an Idempotency-Key that is identical for a repeat of the same request", async () => {
+    // Resend dedupes on this header for 24 hours, so a client that retries after
+    // a timeout or a 5xx cannot cause a second delivery.
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(new Response(JSON.stringify({ id: "m" }), { status: 200 })),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await send();
+    await send();
+
+    const first = headersOf(fetchMock, 0)["Idempotency-Key"];
+    expect(first).toMatch(/^copilot-email\/[0-9a-f]{64}$/);
+    // Resend accepts 1 to 256 characters.
+    expect(first.length).toBeLessThanOrEqual(256);
+    expect(headersOf(fetchMock, 1)["Idempotency-Key"]).toBe(first);
+  });
+
+  it("derives a different key when the sender, recipient, subject or body differ", async () => {
+    // Otherwise two genuinely different emails would be collapsed into one, and
+    // Resend answers a reused key with a different payload by returning 409.
+    const base = emailIdempotencyKey("alice", "ops@example.com", "Outage", "All clear");
+    expect(emailIdempotencyKey("bob", "ops@example.com", "Outage", "All clear")).not.toBe(base);
+    expect(emailIdempotencyKey("alice", "other@example.com", "Outage", "All clear")).not.toBe(base);
+    expect(emailIdempotencyKey("alice", "ops@example.com", "Other", "All clear")).not.toBe(base);
+    expect(emailIdempotencyKey("alice", "ops@example.com", "Outage", "Different")).not.toBe(base);
+    // Address case is not a different recipient.
+    expect(emailIdempotencyKey("alice", "OPS@example.com", "Outage", "All clear")).toBe(base);
+    // Field boundaries are part of the key: ("ab","c") is not ("a","bc").
+    expect(emailIdempotencyKey("alice", "ops@example.com", "ab", "c")).not.toBe(
+      emailIdempotencyKey("alice", "ops@example.com", "a", "bc"),
+    );
+  });
+
+  it("reuses one key across the retries of a 5xx, then succeeds", async () => {
+    let call = 0;
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(
+          ++call === 1
+            ? new Response("upstream down", { status: 503 })
+            : new Response(JSON.stringify({ id: "msg_retry" }), { status: 200 }),
+        ),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const result = await send();
+
+    expect(result.success).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(headersOf(fetchMock, 1)["Idempotency-Key"]).toBe(
+      headersOf(fetchMock, 0)["Idempotency-Key"],
+    );
+  });
+
+  it("retries a rate limit, and gives up with a fixed message after three attempts", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(new Response("account quota detail for acme", { status: 429 })),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const result = await send({}, "alice", "req-429");
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(result).toMatchObject({ success: false, code: "email_provider_unavailable" });
+    // The provider's body stays in the log, joined to the request by its id.
+    expect(result.message).not.toMatch(/acme|quota/);
+    const logged = consoleError.mock.calls.map((entry) => String(entry[0])).join("\n");
+    expect(logged).toContain("req-429");
+    expect(logged).toContain("account quota detail for acme");
+  });
+
+  it("does not retry a client error, and does not echo the provider's body", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(new Response("domain acme.test is not verified", { status: 422 })),
+      );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const result = await send();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ success: false, code: "email_provider_rejected" });
+    expect(result.message).not.toMatch(/acme|verified/);
+  });
+
+  it("does not retry a timeout, and reports the delivery as unconfirmed", async () => {
+    // A timeout does not say whether the email went out. Resending blind is how
+    // duplicates happen; the caller is told, and a repeat is safe because of the key.
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValue(new DOMException("The operation was aborted", "TimeoutError"));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const result = await send();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ success: false, code: "email_delivery_unconfirmed" });
+    expect(result.message).toMatch(/will not send a second copy/);
   });
 });
 

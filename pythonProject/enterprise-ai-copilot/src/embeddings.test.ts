@@ -107,9 +107,10 @@ describe("remote embedder", () => {
     // The trailing slash in the base URL must not produce a double slash.
     expect(url).toBe("http://localhost:11434/v1/embeddings");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer secret-key");
+    // nomic-embed-text-v1.5 needs a task prefix; omitted intent means a document.
     expect(JSON.parse(String(init.body))).toEqual({
       model: "nomic-embed-text-v1.5",
-      input: ["expense policy"],
+      input: ["search_document: expense policy"],
     });
   });
 
@@ -196,6 +197,121 @@ describe("remote embedder", () => {
 
     expect(vector).toHaveLength(EMBEDDING_DIMENSIONS);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("task prefixes", () => {
+  // https://huggingface.co/nomic-ai/nomic-embed-text-v1.5: "the text prompt must
+  // include a task instruction prefix"; documents are embedded as
+  // `search_document: <text>` and user queries as `search_query: <text>`.
+  const base = { EMBEDDINGS_BASE_URL: "http://localhost:11434/v1" };
+
+  /** The `input` array of every request the embedder sent. */
+  const sentInputs = (fetchMock: ReturnType<typeof vi.fn>): string[][] =>
+    fetchMock.mock.calls.map(
+      (call) =>
+        (JSON.parse(String((call as [string, RequestInit])[1].body)) as { input: string[] }).input,
+    );
+
+  const stub = (): ReturnType<typeof vi.fn> => {
+    const fetchMock = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+      const { input } = JSON.parse(String(init.body)) as { input: string[] };
+      return Promise.resolve(embeddingsResponse(input.length));
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    return fetchMock;
+  };
+
+  it("prefixes documents and queries differently for the default nomic model", async () => {
+    const fetchMock = stub();
+    const embedder = createEmbedder(base as NodeJS.ProcessEnv);
+
+    await embedder.embed("how do I claim expenses", "query");
+    await embedder.embed("Expenses are due by the 5th.", "document");
+    await embedder.embedAll(["first chunk", "second chunk"], "document");
+
+    expect(sentInputs(fetchMock)).toEqual([
+      ["search_query: how do I claim expenses"],
+      ["search_document: Expenses are due by the 5th."],
+      ["search_document: first chunk", "search_document: second chunk"],
+    ]);
+  });
+
+  it("applies the prefix to every batch of a large ingest", async () => {
+    const fetchMock = stub();
+    const texts = Array.from({ length: 70 }, (_, i) => `chunk ${i}`);
+
+    await createEmbedder(base as NodeJS.ProcessEnv).embedAll(texts);
+
+    const inputs = sentInputs(fetchMock).flat();
+    expect(inputs).toHaveLength(70);
+    expect(inputs.every((input) => input.startsWith("search_document: "))).toBe(true);
+  });
+
+  it("sends raw text for a model that does not use task prefixes", async () => {
+    const fetchMock = stub();
+    const embedder = createEmbedder({
+      ...base,
+      EMBEDDINGS_MODEL: "text-embedding-3-small",
+    } as NodeJS.ProcessEnv);
+
+    await embedder.embed("a question", "query");
+    await embedder.embed("a passage", "document");
+
+    expect(sentInputs(fetchMock)).toEqual([["a question"], ["a passage"]]);
+  });
+
+  it("recognises the Ollama spelling of the nomic model", async () => {
+    const fetchMock = stub();
+    await createEmbedder({
+      ...base,
+      EMBEDDINGS_MODEL: "nomic-embed-text:latest",
+    } as NodeJS.ProcessEnv).embed("q", "query");
+
+    expect(sentInputs(fetchMock)).toEqual([["search_query: q"]]);
+  });
+
+  it("falls back to the nomic default, and its prefixes, when the model variable is blank", async () => {
+    // compose forwards an unset EMBEDDINGS_MODEL as "". `??` kept the blank, which
+    // sent an empty model name and, with it, no prefixes at all.
+    const fetchMock = stub();
+    const embedder = createEmbedder({ ...base, EMBEDDINGS_MODEL: "  " } as NodeJS.ProcessEnv);
+
+    await embedder.embed("q", "query");
+
+    expect(embedder.name).toBe("remote:nomic-embed-text-v1.5");
+    expect(sentInputs(fetchMock)).toEqual([["search_query: q"]]);
+  });
+
+  it("can be forced on or off with EMBEDDINGS_TASK_PREFIXES", async () => {
+    const fetchMock = stub();
+    await createEmbedder({
+      ...base,
+      EMBEDDINGS_MODEL: "my-finetune",
+      EMBEDDINGS_TASK_PREFIXES: "nomic",
+    } as NodeJS.ProcessEnv).embed("q", "query");
+    await createEmbedder({
+      ...base,
+      EMBEDDINGS_TASK_PREFIXES: "none",
+    } as NodeJS.ProcessEnv).embed("q", "query");
+
+    expect(sentInputs(fetchMock)).toEqual([["search_query: q"], ["q"]]);
+  });
+
+  it("rejects an unknown EMBEDDINGS_TASK_PREFIXES value at startup", () => {
+    expect(() =>
+      createEmbedder({ ...base, EMBEDDINGS_TASK_PREFIXES: "bge" } as NodeJS.ProcessEnv),
+    ).toThrow(/auto, nomic or none/);
+  });
+
+  it("leaves the local lexical fallback untouched by intent", async () => {
+    const embedder = createEmbedder({} as NodeJS.ProcessEnv);
+    const asDocument = await embedder.embed("expense policy", "document");
+    const asQuery = await embedder.embed("expense policy", "query");
+
+    expect(asQuery).toEqual(asDocument);
+    expect(asDocument).toEqual(localEmbedding("expense policy"));
+    expect(await embedder.embedAll(["expense policy"], "query")).toEqual([asDocument]);
   });
 });
 

@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_MODEL, GroqApiError, groqChat, type ChatOptions } from "./groq.js";
+import {
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_MODEL,
+  GroqApiError,
+  groqChat,
+  toLlmHttpError,
+  type ChatOptions,
+} from "./groq.js";
 import { circuitState, CircuitOpenError, resetCircuit } from "../../shared/llmops.js";
+import { HttpError } from "./errors.js";
 
 /**
  * The client is exercised against a stubbed `fetch`. These tests are about the
@@ -201,6 +209,85 @@ describe("groqChat", () => {
     });
   });
 
+  it("treats finish_reason 'length' as a failure instead of returning half an answer", async () => {
+    // https://github.com/groq/groq-python/blob/main/src/groq/types/chat/chat_completion.py:
+    // `length` means the max_tokens in the request was reached. With a reasoning
+    // model the visible text can stop mid-sentence, with no sign it is incomplete.
+    const fetchMock = stubFetch(() =>
+      jsonResponse({
+        choices: [
+          { message: { content: "The deadline is the 5th, unless" }, finish_reason: "length" },
+        ],
+      }),
+    );
+
+    await expect(groqChat("s", "u", "key", fast)).rejects.toMatchObject({
+      status: 502,
+      code: "llm_truncated",
+    });
+    // The same prompt and budget would be cut off at the same point again.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not open the circuit on a run of truncated answers", async () => {
+    // Groq is up and answering; the prompt outgrew the budget. That is not an outage.
+    stubFetch(() =>
+      jsonResponse({ choices: [{ message: { content: "cut" }, finish_reason: "length" }] }),
+    );
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await expect(groqChat("s", "u", "key", fast)).rejects.toMatchObject({
+        code: "llm_truncated",
+      });
+    }
+    expect(circuitState("groq-chat")).toBe("closed");
+  });
+
+  it("accepts finish_reason 'stop'", async () => {
+    stubFetch(() =>
+      jsonResponse({ choices: [{ message: { content: "done" }, finish_reason: "stop" }] }),
+    );
+
+    expect((await groqChat("s", "u", "key", fast)).content).toBe("done");
+  });
+
+  it("treats empty content as an upstream failure", async () => {
+    // A reasoning model that spends its whole budget thinking returns "". Showing
+    // the user a blank answer, or citing nothing from it, is worse than an error.
+    const fetchMock = stubFetch(() =>
+      jsonResponse({ choices: [{ message: { content: "  \n" }, finish_reason: "stop" }] }),
+    );
+
+    await expect(groqChat("s", "u", "key", { ...fast, maxAttempts: 2 })).rejects.toMatchObject({
+      status: 502,
+      code: "llm_empty_response",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives a reasoning model room to think and answer by default", async () => {
+    // Groq counts reasoning tokens as output (console.groq.com/docs/reasoning), and
+    // its documented default of 1024 "may be too low". gpt-oss allows 65,536.
+    const fetchMock = stubFetch(() => jsonResponse(completion));
+
+    await groqChat("s", "u", "key", fast);
+    await groqChat("s", "u", "key", { ...fast, maxTokens: 200 });
+
+    const bodies = fetchMock.mock.calls.map(
+      (entry) =>
+        JSON.parse(String((entry as [string, RequestInit])[1].body)) as Record<string, unknown>,
+    );
+    // max_tokens is deprecated in favour of max_completion_tokens
+    // (https://console.groq.com/docs/api-reference#chat-create).
+    expect(bodies[0]).not.toHaveProperty("max_tokens");
+    const budgets = bodies.map((body) => body.max_completion_tokens);
+    expect(budgets[0]).toBe(DEFAULT_MAX_TOKENS);
+    expect(DEFAULT_MAX_TOKENS).toBeGreaterThan(1024);
+    expect(DEFAULT_MAX_TOKENS).toBeLessThanOrEqual(65_536);
+    // An explicit budget still wins.
+    expect(budgets[1]).toBe(200);
+  });
+
   it("applies the default retry budget when the caller supplies none", async () => {
     // The defaults are the deployed behaviour; every other test overrides them to
     // keep the backoff out of the runtime, so nothing else exercises this path.
@@ -210,5 +297,95 @@ describe("groqChat", () => {
 
     expect(result.content).toBe("an answer");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("toLlmHttpError", () => {
+  const upstream = new GroqApiError(
+    500,
+    'Groq API error 500: {"error":{"message":"org_acme exceeded quota on gpt-oss-120b"}}',
+  );
+
+  it("returns a fixed message and logs the upstream detail under the request id", () => {
+    // The upstream message includes Groq's response body, which names the
+    // organisation, the model and the account state. None of it is the client's.
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const mapped = toLlmHttpError(upstream, "req-77") as HttpError;
+
+      expect(mapped).toBeInstanceOf(HttpError);
+      expect(mapped).toMatchObject({ status: 503, code: "llm_unavailable" });
+      expect(mapped.message).not.toMatch(/org_acme|quota|gpt-oss|Groq API error/);
+
+      const logged = consoleError.mock.calls.map((entry) => String(entry[0])).join("\n");
+      expect(logged).toContain("req-77");
+      expect(logged).toContain("org_acme exceeded quota");
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("maps a truncated generation to 502 llm_truncated", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const mapped = toLlmHttpError(
+        new GroqApiError(502, "cut off at max_tokens (4096)", "llm_truncated"),
+        "req-1",
+      );
+      expect(mapped).toMatchObject({ status: 502, code: "llm_truncated" });
+      expect((mapped as Error).message).not.toMatch(/4096|max_tokens/);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("maps an empty generation to 502 llm_empty_response", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(
+        toLlmHttpError(new GroqApiError(502, "empty", "llm_empty_response"), "req-2"),
+      ).toMatchObject({ status: 502, code: "llm_empty_response" });
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("maps credentials, rate limits and an open breaker to their own codes", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      for (const status of [401, 403]) {
+        expect(
+          toLlmHttpError(new GroqApiError(status, "bad key sk-secret-123"), "r"),
+        ).toMatchObject({ status: 500, code: "llm_misconfigured" });
+      }
+      expect(toLlmHttpError(new GroqApiError(429, "slow"), "r")).toMatchObject({
+        status: 429,
+        code: "llm_rate_limited",
+      });
+      expect(toLlmHttpError(new CircuitOpenError("groq-chat", 12), "r")).toMatchObject({
+        status: 503,
+        code: "llm_circuit_open",
+      });
+      // A key echoed in an upstream body must not reach the client either.
+      const mapped = toLlmHttpError(new GroqApiError(401, "bad key sk-secret-123"), "r");
+      expect((mapped as Error).message).not.toMatch(/sk-secret/);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("passes an unrecognised error through for the server's own 500 handling", () => {
+    const bug = new TypeError("cannot read properties of undefined");
+    expect(toLlmHttpError(bug, "r")).toBe(bug);
+  });
+
+  it("logs a placeholder when no request id is known", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      toLlmHttpError(upstream);
+      expect(String(consoleError.mock.calls[0][0])).toContain("[groq] - upstream failure");
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

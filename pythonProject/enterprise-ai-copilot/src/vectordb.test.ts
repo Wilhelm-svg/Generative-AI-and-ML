@@ -188,6 +188,30 @@ describe("ingestDocument persistence", () => {
     );
     expect(result.warnings).toEqual([]);
   });
+
+  it("embeds every chunk as a document", async () => {
+    // nomic-embed-text needs `search_document:` on the passages it will index.
+    responses = [[{ id: "66666666-6666-4666-8666-666666666666" }], []];
+    const intents: (string | undefined)[] = [];
+    const spy = {
+      ...embedder,
+      embedAll: (texts: string[], intent?: "document" | "query") => {
+        intents.push(intent);
+        return embedder.embedAll(texts, intent);
+      },
+    };
+
+    await ingestDocument(
+      {
+        fileBuffer: Buffer.from("Receipts are required over 25 EUR."),
+        fileName: "a.txt",
+        permissions,
+      },
+      spy,
+    );
+
+    expect(intents).toEqual(["document"]);
+  });
 });
 
 describe("deleteDocument", () => {
@@ -340,6 +364,40 @@ describe("hybridRetrieve", () => {
       permissions: ["alice"],
     });
     expect(typeof result.score).toBe("number");
+  });
+
+  it("selects and returns the parent document id from both legs", async () => {
+    // Retrieval is scored per document id, because a name is not unique: two
+    // uploads can share "policy.txt".
+    responses = [
+      [{ ...row("c1"), document_id: "doc-1" }],
+      [{ ...row("c2"), document_id: "doc-2" }],
+    ];
+
+    const results = await hybridRetrieve("policy", principals, embedder);
+
+    expect(results.map((item) => item.documentId).sort()).toEqual(["doc-1", "doc-2"]);
+    for (const query of queries) {
+      expect(query.sql).toMatch(/SELECT id, document_id, doc_name/);
+    }
+  });
+
+  it("embeds the question as a query and not as a document", async () => {
+    const calls: [string, string | undefined][] = [];
+    const spy = {
+      ...embedder,
+      embed: (text: string, intent?: "document" | "query") => {
+        calls.push([text, intent]);
+        return embedder.embed(text, intent);
+      },
+    };
+    responses = [[], []];
+
+    await hybridRetrieve("what is the deadline", principals, spy);
+
+    // nomic-embed-text needs `search_query:` here; a document-side vector for the
+    // question lands in a different part of the space than the passages it seeks.
+    expect(calls).toEqual([["what is the deadline", "query"]]);
   });
 
   it("returns nothing when neither leg matches", async () => {

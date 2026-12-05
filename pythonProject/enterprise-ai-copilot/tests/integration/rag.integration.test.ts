@@ -15,6 +15,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { closeDb, getDbAsync, initDb } from "../../../shared/db.js";
+import { getEvalRows, getEvalSummary, saveEvalResult } from "../../../shared/evaluation.js";
 import { isPricedModel, logRequest, getStats } from "../../../shared/observability.js";
 import { modelForTier, resolvePrompt } from "../../../shared/llmops.js";
 import { createEmbedder } from "../../src/embeddings.js";
@@ -161,6 +162,174 @@ describeIntegration("ingestion and retrieval", () => {
         embedder,
       ),
     ).rejects.toThrow(/Unsupported file type/);
+  });
+});
+
+describeIntegration("document ids and multi-chunk retrieval", () => {
+  // A word nothing else in the corpus contains, so the keyword leg finds exactly
+  // these chunks, and a long document whose paragraphs each become their own chunk.
+  const marker = `zorblax${randomUUID().slice(0, 8)}`;
+  const paragraphs = [1, 2, 3, 4].map(
+    (n) =>
+      `Section ${n} of the ${marker} procedure. ` +
+      `Step ${n} describes what the operator checks before moving on, and it is written out ` +
+      `at enough length that the paragraph is packed into a chunk of its own rather than ` +
+      `being merged with its neighbours by the paragraph chunker, which only joins short ones.`,
+  );
+  let documentId: string;
+
+  it("splits a long document into several chunks, all carrying the same document id", async () => {
+    const result = await ingestDocument(
+      {
+        fileBuffer: Buffer.from(paragraphs.join("\n\n"), "utf-8"),
+        fileName: "long-procedure.txt",
+        permissions: [owner],
+      },
+      embedder,
+      { strategy: "paragraph" },
+    );
+    documentId = result.documentId;
+
+    expect(result.chunksCreated).toBeGreaterThanOrEqual(3);
+
+    const db = await getDbAsync();
+    const { rows } = await db.query(
+      `SELECT COUNT(*)::int AS chunks, COUNT(DISTINCT document_id)::int AS documents
+       FROM document_chunks WHERE document_id = $1`,
+      [documentId],
+    );
+    expect(rows[0]).toEqual({ chunks: result.chunksCreated, documents: 1 });
+  });
+
+  it("returns the parent document id on every retrieved chunk", async () => {
+    const chunks = await hybridRetrieve(`${marker} procedure`, [owner], embedder, 5);
+
+    // Several chunks of one document are retrieved, and every one names it.
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(chunks.map((chunk) => chunk.documentId))).toEqual(new Set([documentId]));
+  });
+
+  it("scores that retrieval per document, not per chunk", async () => {
+    // One relevant document arriving as several chunks is one hit in one document:
+    // precision 1. Divided by chunk count (the old harness) it would be 1/3 or less.
+    const { retrievalScore, chunkPrecision } = await import("../../scripts/evalMetrics.mjs");
+    const chunks = await hybridRetrieve(`${marker} procedure`, [owner], embedder, 5);
+    const refs = chunks.map((chunk) => ({ documentId: chunk.documentId ?? null }));
+
+    expect(retrievalScore(refs, [documentId], 5)).toEqual({ hits: 1, precision: 1, recall: 1 });
+    expect(chunkPrecision(refs, [documentId], 5)).toBe(1);
+  });
+
+  it("does not return the document id of a document the caller cannot read", async () => {
+    const chunks = await hybridRetrieve(
+      `${marker} procedure`,
+      [`stranger-${randomUUID()}`, "user"],
+      embedder,
+      5,
+    );
+    expect(chunks).toEqual([]);
+  });
+});
+
+describeIntegration("evaluation summary scoping and judge failures", () => {
+  const project = `itest-eval-${owner}`;
+  const run = `run-${randomUUID().slice(0, 8)}:`;
+  const otherRun = `other-${randomUUID().slice(0, 8)}:`;
+
+  const judged = {
+    groundedness: 0.8,
+    answerRelevance: 0.6,
+    hallucinated: false,
+    judgeFailed: false,
+    reasoning: { groundedness: "g", answerRelevance: "r", hallucination: "h" },
+  } as const;
+
+  beforeAll(async () => {
+    await saveEvalResult(project, "rag", "q1", "a1", judged, `${run}1`);
+    await saveEvalResult(
+      project,
+      "rag",
+      "q2",
+      "a2",
+      { ...judged, groundedness: 0.4, hallucinated: true },
+      `${run}2`,
+    );
+    // A judge failure: every verdict NULL, not 0.5 and not "clean".
+    await saveEvalResult(
+      project,
+      "rag",
+      "q3",
+      "a3",
+      {
+        groundedness: null,
+        answerRelevance: null,
+        hallucinated: null,
+        judgeFailed: true,
+        reasoning: { groundedness: "x", answerRelevance: "x", hallucination: "x" },
+      },
+      `${run}3`,
+    );
+    // A different run, with very different numbers, that must not leak in.
+    await saveEvalResult(
+      project,
+      "rag",
+      "q4",
+      "a4",
+      { ...judged, groundedness: 0.0, answerRelevance: 0.0, hallucinated: true },
+      `${otherRun}1`,
+    );
+  });
+
+  afterAll(async () => {
+    const db = await getDbAsync();
+    await db.query(`DELETE FROM eval_results WHERE project = $1`, [project]);
+  });
+
+  it("averages only the rows that were judged, within the run", async () => {
+    const summary = await getEvalSummary(project, { queryIdPrefix: run });
+
+    expect(summary.total_evals).toBe(3);
+    expect(summary.judged_evals).toBe(2);
+    expect(summary.judge_failed_evals).toBe(1);
+    // (0.8 + 0.4) / 2: the failed row is skipped, not counted as 0.5 or 0.
+    expect(Number(summary.avg_groundedness)).toBeCloseTo(0.6, 3);
+    expect(Number(summary.avg_answer_relevance)).toBeCloseTo(0.6, 3);
+    expect(summary.hallucination_count).toBe(1);
+    // 1 hallucination over 2 rows that have a verdict, not over 3 rows.
+    expect(Number(summary.hallucination_rate_pct)).toBeCloseTo(50, 1);
+  });
+
+  it("covers the whole project when no scope is given, which includes the other run", async () => {
+    const summary = await getEvalSummary(project);
+
+    expect(summary.total_evals).toBe(4);
+    expect(summary.judged_evals).toBe(3);
+    expect(Number(summary.avg_groundedness)).toBeCloseTo((0.8 + 0.4 + 0) / 3, 3);
+  });
+
+  it("treats a prefix as a prefix, not a pattern", async () => {
+    // `%` and `_` are LIKE wildcards. With starts_with they match only themselves.
+    expect((await getEvalSummary(project, { queryIdPrefix: "%" })).total_evals).toBe(0);
+    expect((await getEvalSummary(project, { queryIdPrefix: "run-_" })).total_evals).toBe(0);
+  });
+
+  it("returns per-request verdicts for the run", async () => {
+    const rows = await getEvalRows(project, { queryIdPrefix: run });
+    const byId = new Map(rows.map((row) => [row.query_id, row]));
+
+    expect(rows).toHaveLength(3);
+    expect(byId.get(`${run}1`)).toEqual({ query_id: `${run}1`, judged: true, hallucinated: false });
+    expect(byId.get(`${run}2`)).toMatchObject({ judged: true, hallucinated: true });
+    expect(byId.get(`${run}3`)).toEqual({ query_id: `${run}3`, judged: false, hallucinated: null });
+  });
+
+  it("records the judge failure beside the reasoning", async () => {
+    const db = await getDbAsync();
+    const { rows } = await db.query(
+      `SELECT judge_reasoning FROM eval_results WHERE project = $1 AND query_id = $2`,
+      [project, `${run}3`],
+    );
+    expect((rows[0].judge_reasoning as { judge_failed: boolean }).judge_failed).toBe(true);
   });
 });
 

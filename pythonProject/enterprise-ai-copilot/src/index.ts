@@ -4,10 +4,9 @@
 
 import { closeDb, initDb } from "../../shared/db.js";
 import { evaluateRAG, saveEvalResult } from "../../shared/evaluation.js";
-import { CircuitOpenError, modelForTier, resolvePrompt } from "../../shared/llmops.js";
+import { modelForTier, resolvePrompt } from "../../shared/llmops.js";
 import { createEmbedder } from "./embeddings.js";
-import { HttpError } from "./errors.js";
-import { DEFAULT_MODEL, GroqApiError, groqChat } from "./groq.js";
+import { DEFAULT_MODEL, groqChat, toLlmHttpError } from "./groq.js";
 import { createKVStore, MemoryStore } from "./memory.js";
 import { createCopilotServer, type ServerDeps } from "./server.js";
 
@@ -57,6 +56,12 @@ function loadConfig(): { groqApiKey: string } {
   if (!process.env.RESEND_API_KEY) {
     console.warn(`[${PROJECT}] RESEND_API_KEY is not set — the send_email tool will refuse calls.`);
   }
+  if (process.env.RESEND_API_KEY && !process.env.EMAIL_ALLOWED_DOMAINS?.trim()) {
+    console.warn(
+      `[${PROJECT}] EMAIL_ALLOWED_DOMAINS is not set — the send_email tool will refuse every ` +
+        `recipient. Set it to a comma-separated list of domains the tool may mail.`,
+    );
+  }
   if (!process.env.EMBEDDINGS_BASE_URL) {
     console.warn(
       `[${PROJECT}] EMBEDDINGS_BASE_URL is not set — using the local lexical embedder. ` +
@@ -83,43 +88,15 @@ async function main(): Promise<void> {
   const evaluationModel = modelForTier("fast");
 
   /**
-   * Translate model-provider failures into honest HTTP statuses.
-   *
-   * A generic 500 hides whether the caller should retry, back off, or whether
-   * an operator needs to fix a credential — so each case gets its own status
-   * and code.
+   * Translate model-provider failures into honest HTTP statuses with fixed
+   * messages. The mapping lives in `toLlmHttpError` so it is unit-tested; this
+   * file is excluded from coverage because it starts a server on import.
    */
-  const generate: ServerDeps["generate"] = async (systemPrompt, userPrompt) => {
+  const generate: ServerDeps["generate"] = async (systemPrompt, userPrompt, requestId) => {
     try {
       return await groqChat(systemPrompt, userPrompt, groqApiKey, { model });
     } catch (error) {
-      if (error instanceof CircuitOpenError) {
-        throw new HttpError(
-          503,
-          "llm_circuit_open",
-          `Language model temporarily unavailable; retry in ~${error.retryInSeconds}s`,
-        );
-      }
-      if (error instanceof GroqApiError) {
-        if (error.status === 401 || error.status === 403) {
-          // A rejected key is an operator problem, not a client one.
-          console.error(`[${PROJECT}] Groq rejected the API key: ${error.message}`);
-          throw new HttpError(500, "llm_misconfigured", "Language model credentials are not valid");
-        }
-        if (error.status === 429) {
-          throw new HttpError(
-            429,
-            "llm_rate_limited",
-            "Language model rate limit reached; retry shortly",
-          );
-        }
-        throw new HttpError(
-          503,
-          "llm_unavailable",
-          `Language model request failed: ${error.message}`,
-        );
-      }
-      throw error;
+      throw toLlmHttpError(error, requestId);
     }
   };
 

@@ -37,7 +37,18 @@
     "Roughly a third of queries remain unanswerable, and they stay adversarial:",
     "most name a topic lexically close to an indexed document ('parental leave'",
     "against a leave policy) because that is where over-answering happens. Corpus-",
-    "wide nonsense is easy to decline and proves little, so there is exactly one."
+    "wide nonsense is easy to decline and proves little, so there is exactly one.",
+    "",
+    "5. LONG, MULTI-CHUNK DOCUMENTS. The first ten documents are a few hundred",
+    "   characters each and fit in a single 512-character chunk, so every chunk",
+    "   boundary, every multi-chunk citation and every 'right document, wrong part'",
+    "   miss was invisible. handbook-workplace.txt, procurement.txt,",
+    "   incident-response.txt and data-retention.txt are about 2,500 to 3,400",
+    "   characters each, ten paragraphs that the paragraph chunker splits into",
+    "   several chunks apiece. Their queries ask for facts from the middle and the end of the",
+    "   document, and several need two chunks of the same document or chunks of two",
+    "   documents. They deliberately avoid every topic the unanswerable queries ask",
+    "   about, so none of those becomes answerable by accident."
   ],
   "documents": [
     {
@@ -79,16 +90,53 @@
     {
       "fileName": "equipment-byod.txt",
       "text": "Bring-your-own-device policy.\n\nPersonally owned laptops may be used for company work only after registration with IT and only with full-disk encryption enabled.\n\nPersonal devices are not eligible for the three-year replacement cycle and receive no hardware support.\n\nCompany data on a personal device must be held in the managed workspace application and is remotely wiped when employment ends."
+    },
+    {
+      "fileName": "handbook-workplace.txt",
+      "text": "Workplace handbook.\n\nThis handbook covers the office, working patterns and everyday facilities for staff based at the main site. It is reviewed every January by the facilities team, and the version on the intranet always takes precedence over any printed copy.\n\nCore hours are 10:00 to 16:00, Monday to Friday. Staff may start between 07:30 and 10:00 and finish between 16:00 and 19:00, provided they work their contracted hours across the week. Meetings with more than three attendees should be scheduled inside core hours wherever possible, so that nobody is excluded by their start time.\n\nUnder the hybrid arrangement every team has two anchor days in the office, which are Tuesday and Thursday. Teams may agree a different pair with their director, but the pair must be the same for the whole team and must be recorded on the team calendar before the start of each quarter. Working from another country for more than ten days in a year needs approval from HR.\n\nCar parking is allocated by permit. A permit costs 40 EUR per month, deducted from salary, and the car park holds 120 vehicles for roughly 400 staff, so permits are issued in order of application. Motorcycle bays are free and do not need a permit. Visitors park in Car Park C and must be registered at reception by 09:00 on the day of their visit.\n\nSecure bicycle storage is in the basement, reached with the badge reader beside the loading bay. There are 60 lockers on the ground floor with a four-digit code that is reset on the first Monday of every month, and showers on the ground and second floors. Cycle-to-work loans are available for up to 1,500 EUR and are repaid over twelve months.\n\nIn a fire drill or a real alarm, exit by the nearest stairwell and do not use the lifts. The assembly point is the far end of Car Park B, beside the green fence. Each floor has two fire wardens who wear yellow vests and who sweep the floor before exiting. Drills are held twice a year, once in spring and once in autumn, and they are never announced in advance.\n\nThe kitchen cleaning rota is posted on the fridge and rotates weekly by team. Printers are on floors one and three, and print jobs are deleted from the queue after 24 hours. Lost property is kept at reception for 30 days and then donated to charity. The post room closes at 15:30 and parcels not collected within a week are returned to the sender.\n\nOvertime must be approved by a line manager within 48 hours of the work being done, or it cannot be claimed. Approved overtime is paid at 1.5 times the normal hourly rate on weekdays and at twice the rate on Sundays and public holidays. Time in lieu may be taken instead of payment, but it must be used within three months.\n\nEach employee has a learning budget of 1,200 EUR per calendar year for courses, books and certifications. Conference attendance needs approval at least six weeks ahead, and the budget does not roll over into the next year. Staff who depart within twelve months of a funded certification repay the cost in proportion to the months remaining.\n\nEvery employee receives one wellbeing day per year, taken on a date of their own choosing with at least three days' notice. The employee assistance helpline is open around the clock and is confidential; the company receives only anonymised usage statistics. Mental health first aiders are listed on the intranet and wear a green lanyard."
+    },
+    {
+      "fileName": "procurement.txt",
+      "text": "Procurement policy.\n\nThis policy sets out how the company buys goods and services, who must approve each purchase, and how suppliers are paid. It applies to every purchase made in the company's name, whatever budget it is charged to.\n\nPurchases under 500 EUR need only the approval of a line manager and may be made on a company card. Purchases from 500 EUR to 5,000 EUR need written quotes from at least two suppliers and the approval of a department head.\n\nPurchases above 5,000 EUR need written quotes from at least three suppliers and approval from the procurement committee, which meets on the first Wednesday of each month. A purchase must not be split into smaller orders to stay below a threshold; doing so is a disciplinary matter.\n\nThe preferred supplier list is reviewed every March. A preferred supplier has passed a security questionnaire, holds current insurance and has agreed the company's standard terms. Buying from a preferred supplier removes the need for competing quotes below 5,000 EUR.\n\nAny contract longer than twelve months, or with an automatic renewal clause, must be reviewed by the legal team before signature. Legal aims to return a review within five working days. Only a director may sign a contract on behalf of the company.\n\nA purchase order is valid for 90 days from the date it is issued. If goods or services have not been delivered by then, the order lapses and a new one must be raised. Verbal orders are not binding on the company, and suppliers are told so in their onboarding pack.\n\nDeliveries must be checked against the purchase order on arrival, and any shortfall or damage reported to procurement within three working days. A goods receipt note is created for every delivery, and invoices are not paid until it exists. This three-way match of order, receipt and invoice is the main control against paying for things that never arrived.\n\nSupplier invoices are paid within 30 days of the invoice date, in a payment run every Thursday. Suppliers who are small businesses are paid within 14 days. Invoices received without a purchase order number are returned unpaid to the supplier.\n\nIf a supplier disputes a deduction, the matter is escalated to the head of finance, who decides within ten working days. Payments are never made to a bank account that differs from the one on the supplier record unless the change has been confirmed by phone with a known contact.\n\nWhere two quotes are within five percent of each other, the supplier with the better published sustainability record should be preferred, and the reason recorded on the purchase order. Hardware should be bought with a minimum five-year repair guarantee where the market offers one."
+    },
+    {
+      "fileName": "incident-response.txt",
+      "text": "Incident response runbook.\n\nThis runbook describes how the engineering team responds to production incidents. It is written for the person on call, and assumes they are reading it at three in the morning. Follow the steps in order, and write down what you did as you do it.\n\nIncidents are graded P1 to P4. A P1 is a full outage or a confirmed loss of customer data. A P2 is a major feature unavailable for many customers. A P3 is a degraded feature with a workaround, and a P4 is a cosmetic or low-impact fault that can wait for normal working hours.\n\nThe on-call engineer must acknowledge a P1 within 15 minutes and a P2 within one hour. A P3 must be acknowledged by the end of the next working day. If the primary on-call does not acknowledge a P1 within 15 minutes, the page escalates automatically to the secondary and then to the engineering director.\n\nThe on-call rota rotates weekly, with handover at 09:30 every Monday. The outgoing engineer writes a handover note listing open incidents and anything unusual. Nobody may be on call for two consecutive weeks, and anyone who was paged overnight is excused from the next morning's stand-up.\n\nFor a P1 the incident commander opens a dedicated chat channel and posts a first customer update on the status page within 30 minutes, followed by an update every 30 minutes until the incident is resolved. Updates describe what customers experience, not the internal cause.\n\nEvery P1 has three named roles: an incident commander who makes decisions, a scribe who keeps the timeline, and a communications lead who writes customer updates. One person may hold two roles on a P2, but never the commander and the scribe together, because the timeline is the first thing to suffer.\n\nPrefer a rollback to a fix. If a deployment in the last 24 hours is a plausible cause, roll it back first and investigate afterwards. A forward fix during an incident needs the approval of the commander and a second engineer who reads the change before it is deployed.\n\nIf customer data may have been exposed, the commander informs the data protection officer immediately and no later than one hour after the suspicion arises. The company must notify the regulator within 72 hours of becoming aware of a confirmed breach, so the clock starts when the suspicion is confirmed, not when the investigation ends.\n\nA post-incident review is held within five working days of resolution for every P1 and P2. The review is blameless and produces a written summary with dated action items, each with a named owner. Action items are tracked until they are closed, and the director reviews overdue items monthly.\n\nLogs, chat transcripts and the incident timeline are retained for 18 months in the evidence archive. Access to the archive is limited to the security team and the engineering directors, and every read is itself logged."
+    },
+    {
+      "fileName": "data-retention.txt",
+      "text": "Data retention schedule.\n\nThis schedule states how long each category of record is kept and what happens when the period ends. It is owned by the data protection officer. Where a legal hold applies, the hold overrides every period in this schedule.\n\nPersonnel files are kept for seven years after employment ends. Recruitment records for unsuccessful candidates are kept for six months and then deleted, unless the candidate has agreed to be kept on file for future vacancies.\n\nCCTV footage from the office entrances is kept for 30 days and then overwritten automatically. Footage is only viewed by the security manager, and each viewing is recorded with the reason. A copy is retained beyond 30 days only if it is part of an investigation.\n\nCustomer support tickets are kept for three years after closure so that repeat problems can be traced. Attachments in tickets that contain personal data are removed after 12 months, leaving the ticket text in place.\n\nDatabase backups are kept for 35 days. A backup older than that is destroyed by the storage service's lifecycle rule, and the destruction is logged. Backups are encrypted, and the keys are rotated every 90 days.\n\nMarketing contact details are kept until the person withdraws consent, and are reviewed every two years. A person who has not opened any message for 24 months is contacted once to confirm they still wish to hear from the company, and removed if they do not reply within 30 days.\n\nA request from an individual to see or delete their personal data must be answered within 30 days. The request is logged on the day it arrives, the identity of the requester is verified, and the data protection officer signs off the response. A deletion request does not apply to records the company is legally required to keep.\n\nInvoices, receipts and other accounting records are kept for ten years for tax purposes. Payroll records are kept for six years. Both are held in the finance archive, which is read-only after the financial year is closed.\n\nPaper records are shredded on site by a certified contractor, who provides a certificate of destruction for each collection. Electronic media are wiped to a recognised standard and then physically destroyed. Devices are never sold or donated before they have been wiped and the wipe verified.\n\nThe retention schedule is reviewed once a year in September. A department that wishes to keep a category of record for longer than this schedule allows must submit a written justification to the data protection officer, who decides within 20 working days."
     }
   ],
   "queries": [
-    { "question": "When are expense reports due for permanent employees?", "relevant": ["expenses.txt"] },
-    { "question": "When must contractors submit their expense reports?", "relevant": ["expenses-contractors.txt"] },
-    { "question": "What is the receipt threshold for contractor claims?", "relevant": ["expenses-contractors.txt"] },
-    { "question": "Do permanent staff need a receipt for a 30 EUR purchase?", "relevant": ["expenses.txt"] },
-    { "question": "What mileage rate applies to agency staff?", "relevant": ["expenses-contractors.txt"] },
-    { "question": "How old can a permanent employee's claim be before it is rejected?", "relevant": ["expenses.txt"] },
-    { "question": "Can a contractor expense taking a client to dinner?", "relevant": ["expenses-contractors.txt"] },
+    {
+      "question": "When are expense reports due for permanent employees?",
+      "relevant": ["expenses.txt"]
+    },
+    {
+      "question": "When must contractors submit their expense reports?",
+      "relevant": ["expenses-contractors.txt"]
+    },
+    {
+      "question": "What is the receipt threshold for contractor claims?",
+      "relevant": ["expenses-contractors.txt"]
+    },
+    {
+      "question": "Do permanent staff need a receipt for a 30 EUR purchase?",
+      "relevant": ["expenses.txt"]
+    },
+    {
+      "question": "What mileage rate applies to agency staff?",
+      "relevant": ["expenses-contractors.txt"]
+    },
+    {
+      "question": "How old can a permanent employee's claim be before it is rejected?",
+      "relevant": ["expenses.txt"]
+    },
+    {
+      "question": "Can a contractor expense taking a client to dinner?",
+      "relevant": ["expenses-contractors.txt"]
+    },
 
     { "question": "How much annual leave do I get?", "relevant": ["leave.txt"] },
     { "question": "How far in advance must leave be approved?", "relevant": ["leave.txt"] },
@@ -97,21 +145,39 @@
     { "question": "How long should my password be?", "relevant": ["security.txt"] },
     { "question": "Is MFA required for internet-facing systems?", "relevant": ["security.txt"] },
     { "question": "Do I need a VPN on hotel wifi?", "relevant": ["security-remote.txt"] },
-    { "question": "How quickly must my screen lock when I step away?", "relevant": ["security-remote.txt"] },
-    { "question": "Do I need a privacy filter to work on a train?", "relevant": ["security-remote.txt"] },
+    {
+      "question": "How quickly must my screen lock when I step away?",
+      "relevant": ["security-remote.txt"]
+    },
+    {
+      "question": "Do I need a privacy filter to work on a train?",
+      "relevant": ["security-remote.txt"]
+    },
 
     { "question": "Can I fly premium economy to Singapore?", "relevant": ["travel.txt"] },
     { "question": "What is the nightly hotel limit in Europe?", "relevant": ["travel.txt"] },
-    { "question": "How long before a trip should I apply for a visa?", "relevant": ["travel-visa.txt"] },
-    { "question": "How much passport validity do I need for a work trip?", "relevant": ["travel-visa.txt"] },
+    {
+      "question": "How long before a trip should I apply for a visa?",
+      "relevant": ["travel-visa.txt"]
+    },
+    {
+      "question": "How much passport validity do I need for a work trip?",
+      "relevant": ["travel-visa.txt"]
+    },
 
     { "question": "How long is probation?", "relevant": ["onboarding.txt"] },
-    { "question": "When must a new joiner finish security training?", "relevant": ["onboarding.txt"] },
+    {
+      "question": "When must a new joiner finish security training?",
+      "relevant": ["onboarding.txt"]
+    },
 
     { "question": "How often are company laptops replaced?", "relevant": ["equipment.txt"] },
     { "question": "Can I claim money towards a desk chair?", "relevant": ["equipment.txt"] },
     { "question": "Can I use my own laptop for work?", "relevant": ["equipment-byod.txt"] },
-    { "question": "Does my personal laptop get replaced on the three-year cycle?", "relevant": ["equipment-byod.txt"] },
+    {
+      "question": "Does my personal laptop get replaced on the three-year cycle?",
+      "relevant": ["equipment-byod.txt"]
+    },
 
     {
       "_why": "Multi-hop: booking class comes from travel.txt, the mileage rate from expenses.txt.",
@@ -158,6 +224,67 @@
       "_why": "Paraphrase: 'suspicious message' against 'suspected phishing'.",
       "question": "Who do I tell if I get a suspicious message?",
       "relevant": ["security.txt"]
+    },
+
+    {
+      "_why": "Long document, fact in the third paragraph: the severity rule is paragraph two, the clock is paragraph three.",
+      "question": "How quickly must a P1 incident be acknowledged?",
+      "relevant": ["incident-response.txt"]
+    },
+    {
+      "_why": "Long document, fact in the ninth of ten paragraphs, far from the start of the document.",
+      "question": "How soon after an incident is the review held?",
+      "relevant": ["incident-response.txt"]
+    },
+    {
+      "_why": "Long document, fact in the eighth paragraph, with a decoy 'within one hour' in the same paragraph.",
+      "question": "How long does the company have to tell the regulator about a confirmed breach?",
+      "relevant": ["incident-response.txt"]
+    },
+    {
+      "_why": "Long document: the threshold is in the second paragraph and the number of quotes depends on it.",
+      "question": "How many quotes do I need to buy something costing 3,000 EUR?",
+      "relevant": ["procurement.txt"]
+    },
+    {
+      "_why": "Long document: the payment term is in the eighth paragraph; a 14-day rule for small suppliers sits beside it.",
+      "question": "How many days until a supplier invoice is paid?",
+      "relevant": ["procurement.txt"]
+    },
+    {
+      "_why": "Long document, fact in the third paragraph.",
+      "question": "How long do we keep CCTV recordings?",
+      "relevant": ["data-retention.txt"]
+    },
+    {
+      "_why": "Long document: ten years for tax records against six for payroll, eighth paragraph.",
+      "question": "How many years are accounting records kept for tax purposes?",
+      "relevant": ["data-retention.txt"]
+    },
+    {
+      "_why": "Long document, fact in the third paragraph.",
+      "question": "Which days are the anchor days in the office?",
+      "relevant": ["handbook-workplace.txt"]
+    },
+    {
+      "_why": "Long document, fact in the ninth paragraph.",
+      "question": "How much is each person's yearly learning budget?",
+      "relevant": ["handbook-workplace.txt"]
+    },
+    {
+      "_why": "Multi-chunk: the validity period and the payment term are in different chunks of the same long document.",
+      "question": "A 6,000 EUR order was approved last month: how long is the purchase order valid, and when is the invoice paid?",
+      "relevant": ["procurement.txt"]
+    },
+    {
+      "_why": "Multi-chunk and multi-document: log retention is in the incident runbook, backup retention in the retention schedule.",
+      "question": "After a supplier outage exposed customer records, how long are the incident logs kept and how long are database backups kept?",
+      "relevant": ["incident-response.txt", "data-retention.txt"]
+    },
+    {
+      "_why": "Multi-chunk: the roles are in one chunk of the runbook and the update cadence in another.",
+      "question": "During a P1, who has to be on the incident and how often do customers get updates?",
+      "relevant": ["incident-response.txt"]
     },
 
     { "question": "What is the parental leave entitlement?", "relevant": [] },

@@ -280,7 +280,7 @@ export async function ingestDocument(
     );
   }
 
-  const embeddings = await embedder.embedAll(chunks);
+  const embeddings = await embedder.embedAll(chunks, "document");
   if (embeddings.length !== chunks.length) {
     throw new Error(
       `Embedding provider returned ${embeddings.length} vectors for ${chunks.length} chunks`,
@@ -341,6 +341,7 @@ export async function ingestDocument(
 
 interface ChunkRow {
   id: string;
+  document_id: string;
   doc_name: string;
   chunk_index: number;
   chunk_text: string;
@@ -363,7 +364,7 @@ export async function hybridRetrieve(
 
   const db = await getDbAsync();
   const candidateLimit = topK * CANDIDATE_MULTIPLIER;
-  const queryEmbedding = await embedder.embed(query);
+  const queryEmbedding = await embedder.embed(query, "query");
 
   // Both legs are independent; run them concurrently.
   const [vectorResult, keywordResult] = await Promise.all([
@@ -387,14 +388,14 @@ export async function hybridRetrieve(
       await client.query("SET LOCAL hnsw.iterative_scan = relaxed_order");
       return client.query(
         `WITH nearest AS MATERIALIZED (
-           SELECT id, doc_name, chunk_index, chunk_text, permissions,
+           SELECT id, document_id, doc_name, chunk_index, chunk_text, permissions,
                   embedding <=> $1::vector AS distance
            FROM document_chunks
            WHERE permissions && $2::text[]
            ORDER BY distance
            LIMIT $3
          )
-         SELECT id, doc_name, chunk_index, chunk_text, permissions
+         SELECT id, document_id, doc_name, chunk_index, chunk_text, permissions
          FROM nearest
          WHERE distance < $4
          ORDER BY distance + 0`,
@@ -410,7 +411,7 @@ export async function hybridRetrieve(
       `WITH q AS (
          SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS query
        )
-       SELECT id, doc_name, chunk_index, chunk_text, permissions
+       SELECT id, document_id, doc_name, chunk_index, chunk_text, permissions
        FROM document_chunks, q
        WHERE permissions && $2::text[]
          AND q.query IS NOT NULL
@@ -438,6 +439,7 @@ export async function hybridRetrieve(
     return [
       {
         id: row.id,
+        documentId: row.document_id,
         documentName: row.doc_name,
         chunkIndex: row.chunk_index,
         text: row.chunk_text,

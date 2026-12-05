@@ -59,11 +59,54 @@ export interface Embedder {
    * The usable value depends on the provider, so each one declares its own.
    */
   readonly maxCosineDistance: number;
-  embed(text: string): Promise<number[]>;
-  embedAll(texts: string[]): Promise<number[][]>;
+  /** `intent` defaults to "document". Queries must say so; see `EmbedIntent`. */
+  embed(text: string, intent?: EmbedIntent): Promise<number[]>;
+  embedAll(texts: string[], intent?: EmbedIntent): Promise<number[][]>;
 }
 
+/**
+ * What the text is for. Asymmetric retrieval models embed a passage to be found
+ * and a question looking for it differently, and a prefix tells the model which.
+ */
+export type EmbedIntent = "document" | "query";
+
 export type EmbedFn = (text: string) => Promise<number[]>;
+
+/** Task prefixes for one family of models. */
+export interface TaskPrefixes {
+  document: string;
+  query: string;
+}
+
+/**
+ * nomic-embed-text requires them: "the text prompt must include a task
+ * instruction prefix", with `search_document: ` for the documents of a RAG index
+ * and `search_query: ` for the user's questions
+ * (https://huggingface.co/nomic-ai/nomic-embed-text-v1.5). Omitting them does not
+ * fail; it quietly embeds into a worse region of the space.
+ */
+export const NOMIC_PREFIXES: TaskPrefixes = {
+  document: "search_document: ",
+  query: "search_query: ",
+};
+
+const NO_PREFIXES: TaskPrefixes = { document: "", query: "" };
+
+/**
+ * Pick the prefixes for a model.
+ *
+ * `EMBEDDINGS_TASK_PREFIXES` is `auto` (default: nomic models get the nomic
+ * prefixes, everything else none), `nomic`, or `none`. A switch rather than free
+ * text because the trailing space in a prefix does not survive being passed
+ * through env files and compose.
+ */
+export function resolveTaskPrefixes(model: string, env: NodeJS.ProcessEnv): TaskPrefixes {
+  const mode = env.EMBEDDINGS_TASK_PREFIXES?.trim().toLowerCase() || "auto";
+  if (mode === "nomic") return NOMIC_PREFIXES;
+  if (mode === "none") return NO_PREFIXES;
+  if (mode === "auto") return /nomic-embed-text/i.test(model) ? NOMIC_PREFIXES : NO_PREFIXES;
+  throw new Error(`EMBEDDINGS_TASK_PREFIXES must be auto, nomic or none; received '${mode}'`);
+}
 
 // ── Local deterministic fallback ───────────────────────────────────────────
 
@@ -185,6 +228,7 @@ function createRemoteEmbedder(
   baseUrl: string,
   model: string,
   maxCosineDistance: number,
+  prefixes: TaskPrefixes,
   apiKey?: string,
 ): Embedder {
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/embeddings`;
@@ -252,17 +296,19 @@ function createRemoteEmbedder(
     semantic: true,
     dimensions: EMBEDDING_DIMENSIONS,
     maxCosineDistance,
-    async embed(text) {
-      const [vector] = await withRetry(() => request([text]), {
+    async embed(text, intent = "document") {
+      const [vector] = await withRetry(() => request([`${prefixes[intent]}${text}`]), {
         label: "embeddings",
         shouldRetry: retryable,
       });
       return vector;
     },
-    async embedAll(texts) {
+    async embedAll(texts, intent = "document") {
       const results: number[][] = [];
       for (let i = 0; i < texts.length; i += MAX_BATCH_SIZE) {
-        const batch = texts.slice(i, i + MAX_BATCH_SIZE);
+        const batch = texts
+          .slice(i, i + MAX_BATCH_SIZE)
+          .map((text) => `${prefixes[intent]}${text}`);
         const vectors = await withRetry(() => request(batch), {
           label: "embeddings",
           shouldRetry: retryable,
@@ -280,11 +326,15 @@ function createRemoteEmbedder(
 export function createEmbedder(env: NodeJS.ProcessEnv = process.env): Embedder {
   const baseUrl = env.EMBEDDINGS_BASE_URL;
   if (baseUrl) {
-    const model = env.EMBEDDINGS_MODEL ?? "nomic-embed-text-v1.5";
+    // `||` not `??`: compose passes an unset variable through as "", and a blank
+    // model name would be sent to the provider and would also defeat the
+    // model-based choice of task prefixes below.
+    const model = env.EMBEDDINGS_MODEL?.trim() || "nomic-embed-text-v1.5";
     return createRemoteEmbedder(
       baseUrl,
       model,
       resolveMaxDistance(env, SEMANTIC_MAX_COSINE_DISTANCE),
+      resolveTaskPrefixes(model, env),
       env.EMBEDDINGS_API_KEY,
     );
   }

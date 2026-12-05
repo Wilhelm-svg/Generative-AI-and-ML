@@ -31,7 +31,7 @@ export interface OrchestratorDeps {
   memoryStore: MemoryStore;
   embedder: Embedder;
   /** Injected so the orchestrator can be tested without a live model. */
-  generate(systemPrompt: string, userPrompt: string): Promise<GenerationResult>;
+  generate(systemPrompt: string, userPrompt: string, requestId?: string): Promise<GenerationResult>;
   systemPrompt: string;
   topK?: number;
 }
@@ -112,6 +112,7 @@ export async function handleChat(
   deps: OrchestratorDeps,
   token: TokenPayload,
   observability?: ObservabilityContext,
+  requestId?: string,
 ): Promise<ChatResponse> {
   const permissions: UserPermissions = {
     userId: token.userId,
@@ -123,11 +124,30 @@ export async function handleChat(
     ? `Role: ${memory.role}. Recent questions: ${memory.recentInteractions.slice(-5).join("; ")}`
     : "";
 
-  const response = await route(request, deps, token, permissions, memoryContext, observability);
+  const response = await route(
+    request,
+    deps,
+    token,
+    permissions,
+    memoryContext,
+    observability,
+    requestId,
+  );
 
   // Record the turn after answering, so a generation failure is not remembered
   // as though it had been handled.
-  await deps.memoryStore.appendInteraction(token.userId, request.message, token.role);
+  try {
+    await deps.memoryStore.appendInteraction(token.userId, request.message, token.role);
+  } catch (error) {
+    // Once a tool has acted, the side effect cannot be undone. Failing the request
+    // here would hand the client a 5xx for an email that was sent, and the client
+    // retries. The memory write is bookkeeping; losing it is the lesser harm.
+    if (!response.toolResult?.success) throw error;
+    console.error(
+      `[orchestrator] ${requestId ?? "-"} memory write failed after ${response.toolResult.tool} ` +
+        `succeeded; not failing the request: ${(error as Error).message}`,
+    );
+  }
 
   return response;
 }
@@ -139,6 +159,7 @@ async function route(
   permissions: UserPermissions,
   memoryContext: string,
   observability?: ObservabilityContext,
+  requestId?: string,
 ): Promise<ChatResponse> {
   const intent = detectToolIntent(request.message);
 
@@ -146,6 +167,7 @@ async function route(
     const toolResult = await executeToolCall(
       { tool: intent.tool, params: intent.params, userId: token.userId },
       permissions,
+      { requestId },
     );
     return { answer: toolResult.message, citations: [], toolResult };
   }
@@ -173,12 +195,13 @@ async function route(
   }
 
   if (chunks.length === 0) {
-    return { answer: NO_CONTEXT_ANSWER, citations: [], contexts: [] };
+    return { answer: NO_CONTEXT_ANSWER, citations: [], contexts: [], refused: true, retrieved: [] };
   }
 
   const generation = await deps.generate(
     deps.systemPrompt,
     buildPrompt(request.message, chunks, memoryContext),
+    requestId,
   );
 
   // Usage is reported to the wrapping observability span rather than logged
@@ -198,8 +221,18 @@ async function route(
       chunkId: chunk.id,
       chunkIndex: chunk.chunkIndex,
     })),
-    // Evaluation judges the answer against the evidence it actually used.
-    contexts: cited.map((chunk) => chunk.text),
+    refused: false,
+    // Evaluation judges the answer against the evidence it actually used. An
+    // answer citing nothing is judged against everything it was shown instead:
+    // judging it against no context would skip precisely the answers most likely
+    // to be ungrounded, and an uncited confident answer is the case to catch.
+    contexts: (cited.length > 0 ? cited : chunks).map((chunk) => chunk.text),
+    retrieved: chunks.map((chunk) => ({
+      documentId: chunk.documentId ?? null,
+      documentName: chunk.documentName,
+      chunkId: chunk.id,
+      chunkIndex: chunk.chunkIndex,
+    })),
   };
 }
 

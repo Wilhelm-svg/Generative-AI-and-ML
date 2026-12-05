@@ -12,12 +12,29 @@ export interface Citation {
   chunkIndex: number;
 }
 
+/** One retrieved chunk, as shown to an admin so retrieval can be scored directly. */
+export interface RetrievedRef {
+  /** `null` only if the retrieval layer did not supply a document id. */
+  documentId: string | null;
+  documentName: string;
+  chunkId: string;
+  chunkIndex: number;
+}
+
 export interface ChatResponse {
   answer: string;
   citations: Citation[];
   toolResult?: ToolResult;
-  /** Retrieved context, used by the asynchronous evaluation pass. */
+  /**
+   * True when the service declined because retrieval found nothing (the
+   * NO_CONTEXT_ANSWER path). Absent for tool calls. An answer that cites nothing
+   * is not a refusal: the model still wrote it, from excerpts it was shown.
+   */
+  refused?: boolean;
+  /** Evidence the answer is judged against; used by the asynchronous evaluation pass. */
   contexts?: string[];
+  /** Every chunk retrieved, in rank order. Only ever returned to an admin. */
+  retrieved?: RetrievedRef[];
 }
 
 // ─── Ingestion and retrieval ──────────────────────────────────────────────
@@ -39,6 +56,8 @@ export interface DocumentChunk {
 }
 
 export interface RetrievedChunk extends DocumentChunk {
+  /** Parent document, so retrieval can be scored per document rather than per name. */
+  documentId?: string;
   /** Reciprocal Rank Fusion score; higher is more relevant. */
   score: number;
 }
@@ -58,6 +77,8 @@ export interface ToolResult {
   tool: ToolName;
   success: boolean;
   message: string;
+  /** Stable machine-readable reason for a failure; the message carries no provider detail. */
+  code?: string;
 }
 
 // ─── Memory ───────────────────────────────────────────────────────────────

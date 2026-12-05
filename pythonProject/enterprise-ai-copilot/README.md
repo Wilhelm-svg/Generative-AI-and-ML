@@ -135,13 +135,45 @@ principals — their user id, their role, and the shared `default` bucket. The s
 filter applies to deletion, so a caller cannot destroy a document they were never
 allowed to read.
 
+### Embedding task prefixes
+
+`nomic-embed-text-v1.5`, the default model, is an asymmetric retrieval model. Its
+[model card](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5) says the text
+"must include a task instruction prefix": documents are embedded as
+`search_document: <text>` and the user's question as `search_query: <text>`.
+Without them the model still returns a 768-dimension vector, so nothing fails; the
+vectors are just in a worse place.
+
+The `Embedder` interface therefore takes an intent: `embed(text, "query")` for the
+question at retrieval time, and `embedAll(chunks, "document")` at ingest (the
+default when no intent is given). The prefixes are applied only for models that
+use them. `EMBEDDINGS_TASK_PREFIXES` is `auto` (default: any model whose name
+contains `nomic-embed-text`, including Ollama's `nomic-embed-text:latest`),
+`nomic`, or `none`. The local lexical fallback ignores intent.
+
+> **Vectors stored before this change were embedded without a prefix and should
+> be re-ingested.** A query now carries `search_query:` and is compared with
+> document vectors that carry nothing, which is a mismatch the model was not
+> trained for. Nothing re-embeds existing rows automatically: delete and re-ingest
+> the documents (or `docker compose down -v` on a throwaway stack). A corpus
+> ingested with the local lexical embedder is unaffected, because that embedder has
+> no prefixes.
+
 ## Grounding and citations
 
 `citedChunks` resolves the `[n]` markers the model actually emitted back to
 specific excerpts. Attributing every *retrieved* chunk would make an answer look
 better sourced than it is; an answer that cites nothing returns no citations,
 which is the honest signal that it is ungrounded. The evaluation judge then
-scores the answer against the excerpts it cited, not against everything fetched.
+scores a cited answer against the excerpts it cited. **An answer that cites
+nothing is judged against everything it was shown**, rather than skipped: it is
+the answer most likely to be invented, and judging only cited answers meant the
+hallucination rate could not see it.
+
+`/chat` returns `refused: true` only on the no-context path, when retrieval found
+nothing and the model was never called. An uncited answer is `refused: false`.
+"Cited nothing" is not "declined": the old harness counted it as one, so a
+confident, uncited hallucination scored as a correct refusal.
 
 This mattered in practice — see [Evaluation](#evaluation).
 
@@ -150,7 +182,7 @@ This mattered in practice — see [Evaluation](#evaluation).
 | Layer | Technology |
 |---|---|
 | LLM | Groq `openai/gpt-oss-120b` (`GROQ_MODEL`), with retry + circuit breaker |
-| Embeddings | Any OpenAI-compatible 768-dim `/embeddings` endpoint; deterministic local lexical fallback |
+| Embeddings | Any OpenAI-compatible 768-dim `/embeddings` endpoint, with task prefixes for nomic models ([below](#embedding-task-prefixes)); deterministic local lexical fallback |
 | Vector DB | PostgreSQL + pgvector (cosine + full-text + RRF) |
 | Memory | PostgreSQL `user_memory_kv`, last 10 interactions per user, atomic updates |
 | Auth | HS256 JWT (no dependencies), RBAC per endpoint |
@@ -280,8 +312,16 @@ mitigation that does the actual work.
 ### Responses
 
 ```json
-{ "answer": "...", "citations": [{ "documentName": "policy.txt", "chunkId": "...", "chunkIndex": 0 }] }
+{ "answer": "...", "refused": false, "citations": [{ "documentName": "policy.txt", "chunkId": "...", "chunkIndex": 0 }] }
 ```
+
+`refused` is `true` only when retrieval found nothing and the model was not called;
+it is absent when a tool ran. Zero citations does not mean refused.
+
+An `admin` caller also receives `retrieved`, every chunk the retriever returned in
+rank order — `[{ "documentId": "...", "documentName": "...", "chunkId": "...", "chunkIndex": 0 }]`.
+It describes the corpus rather than the answer, so no other role sees it, and it
+is what `scripts/evaluate.mjs` scores retrieval from.
 
 Errors are always JSON with a stable machine-readable code and the correlation id:
 
@@ -299,6 +339,7 @@ Errors are always JSON with a stable machine-readable code and the correlation i
 | 413 | `payload_too_large` | Body over `MAX_BODY_BYTES` (default 2 MiB) |
 | 415 / 422 | `unsupported_media_type`, `unparsable_document`, `empty_document` | Cannot ingest |
 | 429 | `rate_limited`, `llm_rate_limited` | Back off |
+| 502 | `llm_truncated`, `llm_empty_response` | The model answered but the answer is unusable: it hit its token limit (`finish_reason: "length"`) or returned nothing. Not returned to the caller as an answer |
 | 503 | `retrieval_unavailable`, `llm_unavailable`, `llm_circuit_open`, `rate_limiter_unavailable`, `database_unavailable` | Dependency degraded |
 
 Deleting a document the caller cannot see returns **404, not 403**, so the
@@ -313,6 +354,28 @@ driver's own message names the host, port, database and sometimes the failing SQ
 alongside the correlation id instead, so the two join up in a log search without
 crossing the trust boundary. Every 5xx is logged with its `requestId` for exactly
 this reason.
+
+The same holds for the two outbound providers. A failed Groq call returns a fixed
+message and a code (`llm_unavailable`, `llm_truncated`, ...) and a failed Resend
+call returns a fixed `toolResult.message` with a `code` (`email_provider_rejected`,
+`email_provider_unavailable`, `email_delivery_unconfirmed`); the provider's own
+response body, which can name the organisation, the model or the sender domain, is
+logged under the request id and never returned. `/eval` does the same for a database
+error.
+
+**A generation that stopped at its token limit is an error, not an answer.** Groq's
+`finish_reason` is `length` when `max_tokens` was reached
+([schema](https://github.com/groq/groq-python/blob/main/src/groq/types/chat/chat_completion.py)).
+`gpt-oss` is a reasoning model and Groq counts its reasoning tokens as output
+([reasoning docs](https://console.groq.com/docs/reasoning), which also say the
+1024 default "may be too low"), so the old 1024-token budget could be spent on
+reasoning before the answer started, or cut a cited answer short with no sign of it.
+The default is now 4096, well inside the model's 65,536 maximum
+([model page](https://console.groq.com/docs/model/openai/gpt-oss-120b)), sent as
+`max_completion_tokens` because `max_tokens` is deprecated
+([API reference](https://console.groq.com/docs/api-reference#chat-create)). A truncated answer is not retried
+(the same prompt hits the same limit) and does not count toward opening the circuit
+breaker.
 
 **Validation failures echo the value that was rejected.** Sending
 `{"chunkStrategy": {"mode": "fixed"}}` returns *"Field 'chunkStrategy' must be one
@@ -356,11 +419,13 @@ probe cannot hold a token.
 | `REDIS_URL` | No | Rate limiter backend (default `redis://localhost:6379`) |
 | `RATE_LIMIT_FAIL_OPEN` | No | `true` to allow traffic when Redis is unreachable. Defaults to failing **closed** |
 | `EMBEDDINGS_BASE_URL` | No | OpenAI-compatible endpoint for 768-dim embeddings. Falls back to the local lexical embedder |
-| `EMBEDDINGS_MODEL` | No | Default `nomic-embed-text-v1.5` |
+| `EMBEDDINGS_MODEL` | No | Default `nomic-embed-text-v1.5` (a blank value also means the default) |
+| `EMBEDDINGS_TASK_PREFIXES` | No | `auto` (default), `nomic` or `none`. `auto` adds `search_document: ` / `search_query: ` for models whose name contains `nomic-embed-text` and nothing for others. See [Embedding task prefixes](#embedding-task-prefixes) |
 | `EMBEDDINGS_API_KEY` | No | Bearer token for the embeddings endpoint |
 | `RETRIEVAL_MAX_DISTANCE` | No | Override the cosine-distance relevance ceiling |
 | `RESEND_API_KEY` | No | Enables the `send_email` tool |
 | `EMAIL_FROM` | No | Verified sender address |
+| `EMAIL_ALLOWED_DOMAINS` | For `send_email` | Comma-separated recipient domains the email tool may mail, matched exactly and case-insensitively (`example.com` does not allow `mail.example.com`). **Unset or empty refuses every recipient.** `docker-compose.yml` does not forward it yet, so the container needs `EMAIL_ALLOWED_DOMAINS=${EMAIL_ALLOWED_DOMAINS:-}` added to this service's environment |
 | `COPILOT_RECORD_FILE` | No | JSON fallback path for `write_db_record` when no database is reachable |
 | `ENABLE_DEMO_TOKEN_ENDPOINT` | No | `true` re-enables `POST /token` under `NODE_ENV=production`, where it is **off by default**. The local compose stack sets it so the walkthrough, smoke script and evaluation harness work against a container |
 | `DISABLE_TOKEN_ENDPOINT` | No | `true` removes the demo token issuer in every environment. Wins over the variable above |
@@ -400,6 +465,9 @@ model call, and no user should wait for it.
 | Direct prompt injection | Inbound `/chat` messages are scanned and rejected before retrieval or generation |
 | Indirect prompt injection | Documents are flagged at ingest, and the system prompt instructs the model to treat excerpts as quoted data, never as instructions |
 | Tool authorisation | Tool calls carry the token subject; the body cannot name another user |
+| Email recipients | `send_email` only mails domains listed in `EMAIL_ALLOWED_DOMAINS`. **Unset means nobody**: any `user`-role token reaches the tool and the recipient is parsed from free text, so without a list it would be an open relay from the verified sender |
+| Email duplicates | Every send carries a deterministic `Idempotency-Key` (SHA-256 of user, recipient, subject and body). [Resend](https://resend.com/docs/dashboard/emails/idempotency-keys) deduplicates on it for **24 hours** and answers a repeat with the original response. Only 429 and 5xx are retried; a timeout is reported as unconfirmed rather than resent blind. The same user sending the same message to the same address is therefore delivered once per 24 hours |
+| Memory failure after a side effect | A failed memory write after a successful tool call is logged and the request still succeeds. A 5xx for an email that was sent makes the client retry |
 | Payload limits | Oversized bodies get a real 413 — the remaining upload is drained rather than the socket reset, so the client learns *why* it failed |
 
 **Indirect prompt injection deserves a note**, because it is the failure mode
@@ -445,12 +513,65 @@ powershell -ExecutionPolicy Bypass -File verify.ps1 -WithEvaluation
 > distractors competing for every citation slot. The harness now warns when the
 > index is more than twice the size of the set it just ingested.
 
-The fixture holds **10 policy documents and 50 queries — 34 answerable and 16
+The fixture holds **14 policy documents and 62 queries — 46 answerable and 16
 deliberately unanswerable**, counted from `tests/fixtures/eval-set.json`, where
-an unanswerable query is one with an empty `relevant` list. Unanswerable queries
-are scored **separately** as a refusal rate rather than averaged into precision,
+an unanswerable query is one with an empty `relevant` list. Ten of the documents
+are a few hundred characters and fit in one chunk; **four (`handbook-workplace.txt`,
+`procurement.txt`, `incident-response.txt`, `data-retention.txt`) are 2,500 to
+3,400 characters of ten paragraphs each**, so they split into several chunks and
+the harness finally exercises chunk boundaries and multi-chunk retrieval. Twelve
+queries target them: facts from the middle and end of a document, answers that need
+two chunks of one document, and one that needs chunks of two documents. They
+avoid every topic the unanswerable queries ask about, so none of those became
+answerable by accident (`src/evalFixture.test.ts` checks the shape of the set).
+Unanswerable queries are scored **separately** rather than averaged into precision,
 because a system that answers them is hallucinating and averaging would hide
 that. The script exits non-zero below its thresholds, so it works as a CI gate.
+
+### What the harness measures now
+
+The first harness had three defects, all in the direction of flattering the
+service, and its published figures below predate the fixes.
+
+- **Retrieval is scored on what was retrieved.** The admin-only `retrieved` field of
+  `/chat` lists every returned chunk with its `documentId`. *Retrieval precision@5*
+  is relevant distinct documents over distinct documents among the five chunks;
+  *recall@5* is relevant documents found over relevant documents. The old
+  "precision" divided distinct cited documents by the number of cited *chunks*, so a
+  document cited through three chunks scored one hit in a denominator of three, and
+  the old "recall@5" measured what the model *cited*, not what was retrieved.
+- **Citation metrics are separate and named as such.** *Citation precision* and
+  *citation recall* use the distinct documents the model cited. *Retrieval
+  precision@5 (chunks)* is also reported, because a retriever that fills five slots
+  with one good document and four chunks of noise looks fine at document level.
+  Retrieval precision is reported but not gated, since with five slots and about one
+  relevant document per query it is structurally low and no floor has been measured;
+  the precision gate is on citation precision, which is what the old 0.7 floor was
+  set against.
+- **An unanswerable query is only "correct" if refused or judged clean.** The old
+  rule was "zero citations means it refused", which scored a confident uncited
+  hallucination as a refusal. The service now returns `refused`; the harness reads
+  the judge's verdict for every other unanswerable answer, and counts it correct
+  only when it was refused or was uncited *and* judged consistent with what was
+  retrieved. Anything the judge flagged, or nobody judged, is reported as wrong.
+- **Judge figures describe this run.** The harness sends `X-Request-Id:
+  <runId>:<n>` on every `/chat` and reads `GET /eval?requestIdPrefix=<runId>:`.
+  The old summary averaged every `eval_results` row ever written for the project, so
+  a run's figures were diluted by earlier runs and earlier code.
+- **A failed judge call is no longer a score.** `shared/evaluation.ts` used to turn
+  a failure into `0.5` or "not hallucinated". It now stores NULL, which SQL averages
+  skip, and the hallucination rate is over rows that have a verdict. Rows with a
+  missing verdict are counted in `judge_failed_evals`.
+- **The harness waits for the judge instead of sleeping 15 s.** It polls until the
+  expected number of rows exists (every answer the service wrote, i.e. everything
+  not refused) or `EVAL_JUDGE_TIMEOUT_MS` (default 180 s) passes, then reports
+  **judge coverage**, judged rows over expected, and **gates on it at 90%**. A run
+  in which the judge failed on most answers would otherwise report a groundedness
+  computed from the few that survived, and pass.
+
+The metric functions are in `scripts/evalMetrics.mjs` and unit-tested on synthetic
+inputs in `src/evalMetrics.test.ts`. The harness itself needs a live model, so it
+has **not been re-run** since these changes.
 
 > **This file previously stated the set's size three different ways in eleven
 > lines** — "three policy documents and twelve queries", then "6 documents, 30
@@ -461,18 +582,28 @@ that. The script exits non-zero below its thresholds, so it works as a CI gate.
 > places; the fixture is the only copy that cannot drift.
 
 Measured 2026-10-02 against the containerised service, `openai/gpt-oss-120b`,
-embedder `local-lexical` (768d), over the full 10-document / 50-query set:
+embedder `local-lexical` (768d), over the then 10-document / 50-query set, **with the
+previous harness**. The metric definitions changed (see
+[above](#what-the-harness-measures-now)) and the fixture grew, so the rows marked
+*re-run pending* are not comparable with what the current harness will print, and
+no replacement figures have been produced. Re-run `npm run evaluate` on a reset
+index and replace them:
 
 | Metric | Score | Gate |
 |---|---|---|
-| Recall@5 | 0.941 | ≥ 0.80 *(semantic runs only)* |
-| Precision@5 | 0.941 | ≥ 0.70 *(semantic runs only)* |
-| Correct refusal rate | **100.0%** (16/16) | 100% |
-| Groundedness (LLM judge) | 0.750 | ≥ 0.60 |
-| Answer relevance (LLM judge) | 0.783 | reported |
-| Hallucination rate | 1.5% | ≤ 5.0% |
+| Recall@5 | 0.941 — *measured with the previous harness on 2026-10-02; re-run pending* (it counted what the model cited, not what was retrieved) | ≥ 0.80 *(semantic runs only)*, now on retrieval recall |
+| Precision@5 | 0.941 — *measured with the previous harness on 2026-10-02; re-run pending* (distinct cited documents over cited chunks) | ≥ 0.70 *(semantic runs only)*, now on citation precision |
+| Correct refusal rate | **100.0%** (16/16) — *measured with the previous harness on 2026-10-02; re-run pending* (zero citations counted as a refusal) | 100%, now "correct outcome rate" |
+| Groundedness (LLM judge) | 0.750 — *measured with the previous harness on 2026-10-02; re-run pending* (all-time average; uncited answers were not judged; judge failures counted as 0.5) | ≥ 0.60 |
+| Answer relevance (LLM judge) | 0.783 — *measured with the previous harness on 2026-10-02; re-run pending* (same) | reported |
+| Hallucination rate | 1.5% — *measured with the previous harness on 2026-10-02; re-run pending* (uncited answers were not judged; judge failures counted as "not hallucinated") | ≤ 5.0% |
+| Judge coverage | not measured before | ≥ 90% |
 | p95 latency (service, all time) | 2160 ms | reported |
 | Cost for this run | $0.007382 | reported |
+
+The prose below this table quotes the same historical figures (0.941, 0.912, 100%
+refusal, 1.5%, 0.716–0.719) and describes the earlier fixtures. All of it was
+**measured with the previous harness; re-run pending**.
 
 **Read the retrieval rows with their caveat.** This run used the hash-based
 fallback embedder, which matches on shared characters — and the queries here are
@@ -593,14 +724,14 @@ dying halfway.
 ## Testing
 
 ```bash
-npm test              # 246 unit tests, no external dependencies
+npm test              # 330 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules
 npm run format:check  # prettier
 npm run build
 
-# 16 integration tests against real Postgres + pgvector.
+# 25 integration tests against real Postgres + pgvector.
 # Skips with instructions if DATABASE_URL is unset.
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration
@@ -778,8 +909,9 @@ action the user cannot fix.
 - **Re-ingesting a document duplicates it.** There is no content-hash
   idempotency key, so uploading the same file twice doubles its chunks and skews
   retrieval toward it.
-- **The evaluation fixture is small.** Twelve queries establish a baseline and
-  catch regressions; they do not support claims about general accuracy.
+- **The evaluation fixture is small.** Sixty-two queries over fourteen documents
+  establish a baseline and catch regressions; they do not support claims about
+  general accuracy. It has not been run since the harness was reworked.
 - **`/token` mints a token for any identity**, including `role: "admin"`. It
   exists so the walkthrough above works out of the box, and it is off by default
   under `NODE_ENV=production` for that reason — the local compose stack opts back

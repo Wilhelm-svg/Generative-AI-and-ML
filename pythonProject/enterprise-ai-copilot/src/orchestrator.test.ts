@@ -19,6 +19,7 @@ const { createEmbedder } = await import("./embeddings.js");
 const { HttpError } = await import("./errors.js");
 
 import type { OrchestratorDeps } from "./orchestrator.js";
+import type { MemoryStore as MemoryStoreType } from "./memory.js";
 import type { TokenPayload } from "./auth.js";
 import type { RetrievedChunk } from "./types.js";
 
@@ -219,7 +220,139 @@ describe("handleChat", () => {
     expect(executeToolCall).toHaveBeenCalledWith(
       expect.objectContaining({ tool: "write_db_record", userId: "alice" }),
       { userId: "alice", allowedTools: token.allowedTools },
+      { requestId: undefined },
     );
+  });
+
+  it("passes the request id to the tool and to the model for log correlation", async () => {
+    executeToolCall.mockResolvedValue({ tool: "write_db_record", success: true, message: "ok" });
+    await handleChat({ message: "store this: x" }, deps(), token, undefined, "req-9");
+    expect(executeToolCall.mock.calls[0][2]).toEqual({ requestId: "req-9" });
+
+    hybridRetrieve.mockResolvedValue([chunk(0, "context")]);
+    generate.mockResolvedValue({ content: "[1]", tokensIn: 1, tokensOut: 1, model: "m" });
+    await handleChat({ message: "question" }, deps(), token, undefined, "req-10");
+    expect(generate.mock.calls[0][2]).toBe("req-10");
+  });
+
+  describe("refusal and the evidence an answer is judged against", () => {
+    it("marks the no-context path as refused, with nothing retrieved", async () => {
+      hybridRetrieve.mockResolvedValue([]);
+
+      const response = await handleChat({ message: "unknown topic" }, deps(), token);
+
+      expect(response).toMatchObject({ refused: true, contexts: [], retrieved: [] });
+    });
+
+    it("does not call an uncited answer a refusal, and judges it against what was retrieved", async () => {
+      // A confident answer with no [n] marker is exactly the ungrounded case. It
+      // used to come back with no contexts, so it was never judged, and a harness
+      // that counted zero citations as a refusal scored it as one.
+      hybridRetrieve.mockResolvedValue([
+        chunk(0, "Reports are due by the 5th."),
+        chunk(1, "Other"),
+      ]);
+      generate.mockResolvedValue({
+        content: "Reports are due by the 20th.",
+        tokensIn: 1,
+        tokensOut: 1,
+        model: "m",
+      });
+
+      const response = await handleChat({ message: "When are reports due?" }, deps(), token);
+
+      expect(response.refused).toBe(false);
+      expect(response.citations).toEqual([]);
+      expect(response.contexts).toEqual(["Reports are due by the 5th.", "Other"]);
+    });
+
+    it("judges a cited answer against only the cited chunks", async () => {
+      hybridRetrieve.mockResolvedValue([chunk(0, "cited text"), chunk(1, "unused text")]);
+      generate.mockResolvedValue({ content: "See [1].", tokensIn: 1, tokensOut: 1, model: "m" });
+
+      const response = await handleChat({ message: "q" }, deps(), token);
+
+      expect(response.refused).toBe(false);
+      expect(response.contexts).toEqual(["cited text"]);
+    });
+
+    it("reports every retrieved chunk, in rank order, with its document id", async () => {
+      hybridRetrieve.mockResolvedValue([
+        { ...chunk(0, "a"), documentId: "doc-A" },
+        { ...chunk(1, "b"), documentId: "doc-B" },
+        chunk(2, "c"),
+      ]);
+      generate.mockResolvedValue({ content: "[2]", tokensIn: 1, tokensOut: 1, model: "m" });
+
+      const response = await handleChat({ message: "q" }, deps(), token);
+
+      // Retrieval is scored on this list, not on what the model chose to cite.
+      expect(response.retrieved).toEqual([
+        { documentId: "doc-A", documentName: "doc-0.txt", chunkId: "chunk-0", chunkIndex: 0 },
+        { documentId: "doc-B", documentName: "doc-1.txt", chunkId: "chunk-1", chunkIndex: 1 },
+        { documentId: null, documentName: "doc-2.txt", chunkId: "chunk-2", chunkIndex: 2 },
+      ]);
+    });
+
+    it("leaves `refused` unset for a tool call", async () => {
+      executeToolCall.mockResolvedValue({ tool: "write_db_record", success: true, message: "ok" });
+      const response = await handleChat({ message: "store this: x" }, deps(), token);
+      expect(response.refused).toBeUndefined();
+    });
+  });
+
+  describe("a memory failure after the tool has acted", () => {
+    const failingStore = (): MemoryStoreType => {
+      const store = new MemoryStore(new InMemoryKVStore());
+      vi.spyOn(store, "appendInteraction").mockRejectedValue(new Error("redis went away"));
+      return store;
+    };
+
+    it("does not fail the request, and logs it with the request id", async () => {
+      // The email has been sent. A 5xx here makes the client retry, and the retry
+      // sends it again.
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      executeToolCall.mockResolvedValue({
+        tool: "send_email",
+        success: true,
+        message: "Email sent",
+      });
+
+      try {
+        const response = await handleChat(
+          { message: "send email to ops@example.com about x" },
+          deps({ memoryStore: failingStore() }),
+          token,
+          undefined,
+          "req-mem",
+        );
+
+        expect(response.toolResult?.success).toBe(true);
+        const logged = consoleError.mock.calls.map((entry) => String(entry[0])).join("\n");
+        expect(logged).toContain("req-mem");
+        expect(logged).toContain("send_email");
+        expect(logged).toContain("redis went away");
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    it("still fails the request when no side effect happened", async () => {
+      // Nothing irreversible occurred, so surfacing the fault is the honest result.
+      executeToolCall.mockResolvedValue({ tool: "send_email", success: false, message: "denied" });
+      await expect(
+        handleChat(
+          { message: "send email to ops@example.com about x" },
+          deps({ memoryStore: failingStore() }),
+          token,
+        ),
+      ).rejects.toThrow(/redis went away/);
+
+      hybridRetrieve.mockResolvedValue([]);
+      await expect(
+        handleChat({ message: "plain question" }, deps({ memoryStore: failingStore() }), token),
+      ).rejects.toThrow(/redis went away/);
+    });
   });
 
   it("records the turn in memory after answering", async () => {

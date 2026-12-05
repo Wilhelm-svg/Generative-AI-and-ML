@@ -19,7 +19,7 @@
 
   Stages needing a live dependency are SKIPPED with a reason rather than failed,
   so a green report never silently means "most of it did not run". The
-  evaluation is opt-in via -WithEvaluation: it makes real model calls over 50
+  evaluation is opt-in via -WithEvaluation: it makes real model calls over 62
   queries plus an LLM-as-judge pass on each answer.
 #>
 param(
@@ -148,7 +148,7 @@ try {
   } else {
     Add-Line ""
     Add-Line "=== EVALUATE ==="
-    Add-Line "  NOT REQUESTED: pass -WithEvaluation to run it (real model calls, 50 queries + judge)."
+    Add-Line "  NOT REQUESTED: pass -WithEvaluation to run it (real model calls, 62 queries + judge)."
     $results["EVALUATE"] = "skipped"
   }
 }

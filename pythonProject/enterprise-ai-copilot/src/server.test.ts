@@ -48,8 +48,10 @@ vi.mock("../../shared/observability.js", () => ({
   computeCost: () => 0,
 }));
 
+const getEvalRows = vi.fn((..._args: unknown[]) => Promise.resolve<unknown>([]));
 vi.mock("../../shared/evaluation.js", () => ({
   getEvalSummary: (...args: unknown[]) => getEvalSummary(...args),
+  getEvalRows: (...args: unknown[]) => getEvalRows(...args),
 }));
 
 import type { ServerDeps } from "./server.js";
@@ -114,6 +116,8 @@ afterEach(() => {
   getStats.mockResolvedValue({ total_requests: 3 });
   getEvalSummary.mockReset();
   getEvalSummary.mockResolvedValue({ total_evals: 2, avg_groundedness: "0.900" });
+  getEvalRows.mockReset();
+  getEvalRows.mockResolvedValue([]);
 });
 
 const request = (
@@ -209,7 +213,11 @@ describe("HTTP contract", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ answer: NO_CONTEXT_ANSWER, citations: [] });
+    expect(await response.json()).toEqual({
+      answer: NO_CONTEXT_ANSWER,
+      citations: [],
+      refused: true,
+    });
     // Generating an answer with no context is how a RAG system hallucinates.
     expect(generate).not.toHaveBeenCalled();
     // Nothing was retrieved, so there is nothing to score.
@@ -240,12 +248,95 @@ describe("HTTP contract", () => {
     expect(response.status).toBe(200);
     // `contexts` is internal plumbing and must not leak into the client contract.
     const body = (await response.json()) as Record<string, unknown>;
-    expect(Object.keys(body).sort()).toEqual(["answer", "citations"]);
+    // `retrieved` is admin-only, so an ordinary caller never sees it.
+    expect(Object.keys(body).sort()).toEqual(["answer", "citations", "refused"]);
+    expect(body.refused).toBe(false);
     expect(evaluateResponse).toHaveBeenCalledWith({
       question: "When?",
       answer: "Due by the 5th [1].",
       contexts: ["Due by the 5th."],
       requestId,
+    });
+  });
+
+  describe("ungrounded answers", () => {
+    const retrieved = [
+      {
+        id: "c1",
+        documentId: "doc-1",
+        documentName: "policy.txt",
+        chunkIndex: 0,
+        text: "Due by the 5th.",
+        permissions: ["alice"],
+        score: 1,
+      },
+      {
+        id: "c2",
+        documentId: "doc-2",
+        documentName: "other.txt",
+        chunkIndex: 3,
+        text: "Mileage is 0.30 EUR.",
+        permissions: ["alice"],
+        score: 0.5,
+      },
+    ];
+
+    it("judges an answer that cites nothing, against everything that was retrieved", async () => {
+      // This is the answer most likely to be made up, and it used to be the only
+      // kind that skipped the judge: no [n] marker meant no contexts.
+      hybridRetrieve.mockResolvedValue(retrieved);
+      generate.mockResolvedValue({
+        content: "It is due on the 20th.",
+        tokensIn: 1,
+        tokensOut: 1,
+        model: "m",
+      });
+
+      const response = await post("/chat", JSON.stringify({ message: "When?" }), tokenFor("user"));
+      const body = (await response.json()) as { citations: unknown[]; refused: boolean };
+
+      expect(body.citations).toEqual([]);
+      expect(body.refused).toBe(false);
+      expect(evaluateResponse).toHaveBeenCalledTimes(1);
+      expect(evaluateResponse.mock.calls[0][0]).toMatchObject({
+        answer: "It is due on the 20th.",
+        contexts: ["Due by the 5th.", "Mileage is 0.30 EUR."],
+      });
+    });
+
+    it("does not judge a refusal, which wrote no answer", async () => {
+      hybridRetrieve.mockResolvedValue([]);
+      await post("/chat", JSON.stringify({ message: "?" }), tokenFor("user"));
+      expect(evaluateResponse).not.toHaveBeenCalled();
+    });
+
+    it("shows retrieved document ids to an admin and to nobody else", async () => {
+      hybridRetrieve.mockResolvedValue(retrieved);
+      generate.mockResolvedValue({ content: "[1]", tokensIn: 1, tokensOut: 1, model: "m" });
+
+      const asAdmin = (await (
+        await post("/chat", JSON.stringify({ message: "When?" }), tokenFor("admin"))
+      ).json()) as { retrieved?: unknown[] };
+      expect(asAdmin.retrieved).toEqual([
+        { documentId: "doc-1", documentName: "policy.txt", chunkId: "c1", chunkIndex: 0 },
+        { documentId: "doc-2", documentName: "other.txt", chunkId: "c2", chunkIndex: 3 },
+      ]);
+
+      for (const role of ["user", "readonly"] as const) {
+        const body = (await (
+          await post("/chat", JSON.stringify({ message: "When?" }), tokenFor(role))
+        ).json()) as Record<string, unknown>;
+        expect(body.retrieved, role).toBeUndefined();
+      }
+    });
+
+    it("hands the request id to the model call so an upstream failure can be correlated", async () => {
+      hybridRetrieve.mockResolvedValue(retrieved);
+      generate.mockResolvedValue({ content: "[1]", tokensIn: 1, tokensOut: 1, model: "m" });
+
+      const response = await post("/chat", JSON.stringify({ message: "When?" }), tokenFor("user"));
+
+      expect(generate.mock.calls[0][2]).toBe(response.headers.get("x-request-id"));
     });
   });
 });
@@ -963,6 +1054,71 @@ describe("/telemetry", () => {
     const body = (await response.json()) as { observability: unknown; requests: unknown[] };
     expect(body.observability).toBeNull();
     expect(body.requests).toHaveLength(1);
+  });
+});
+
+describe("/eval", () => {
+  it("summarises everything when no run is named", async () => {
+    const response = await request("GET", "/eval", { token: tokenFor("admin") });
+
+    expect(response.status).toBe(200);
+    expect(getEvalSummary).toHaveBeenCalledWith("enterprise-ai-copilot", {});
+    expect(getEvalRows).not.toHaveBeenCalled();
+    expect(await response.json()).toMatchObject({ evaluation: { total_evals: 2 } });
+  });
+
+  it("scopes the summary and returns per-request verdicts for a request id prefix", async () => {
+    // The harness picks its own request ids, so it can read exactly its own run
+    // rather than an average over every row ever written.
+    const rows = [{ query_id: "run-1:3", judged: true, hallucinated: false }];
+    getEvalRows.mockResolvedValue(rows);
+
+    const response = await request("GET", "/eval?requestIdPrefix=run-1%3A", {
+      token: tokenFor("admin"),
+    });
+
+    expect(response.status).toBe(200);
+    expect(getEvalSummary).toHaveBeenCalledWith("enterprise-ai-copilot", {
+      queryIdPrefix: "run-1:",
+    });
+    expect(getEvalRows).toHaveBeenCalledWith("enterprise-ai-copilot", { queryIdPrefix: "run-1:" });
+    expect(await response.json()).toMatchObject({ rows });
+  });
+
+  it("rejects an empty or oversized prefix", async () => {
+    for (const prefix of ["", "x".repeat(201)]) {
+      const response = await request("GET", `/eval?requestIdPrefix=${prefix}`, {
+        token: tokenFor("admin"),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "invalid_field" });
+    }
+    expect(getEvalSummary).not.toHaveBeenCalled();
+  });
+
+  it("returns a fixed message when the query fails, and logs the cause under the request id", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    getEvalSummary.mockRejectedValue(
+      new Error('connect ECONNREFUSED 10.0.0.5:5432 relation "eval_results" does not exist'),
+    );
+
+    try {
+      const response = await request("GET", "/eval", { token: tokenFor("admin") });
+      const requestId = response.headers.get("x-request-id");
+      const text = await response.text();
+
+      expect(response.status).toBe(200);
+      expect(JSON.parse(text)).toMatchObject({
+        evaluation: { code: "eval_unavailable", error: "Evaluation summary is unavailable" },
+      });
+      expect(text).not.toMatch(/ECONNREFUSED|10\.0\.0\.5|eval_results/);
+
+      const logged = consoleError.mock.calls.map((entry) => String(entry[0])).join("\n");
+      expect(logged).toContain(String(requestId));
+      expect(logged).toContain("ECONNREFUSED");
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });
 
