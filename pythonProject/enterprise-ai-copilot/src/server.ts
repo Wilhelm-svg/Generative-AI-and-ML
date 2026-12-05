@@ -482,6 +482,21 @@ async function handleIngest(
     );
   }
 
+  // `principalsFor` grants a reader access through their user id, their role and
+  // "default", so any shared principal other than the caller's own id puts the
+  // document in other users' RAG context. Only an admin may share that widely.
+  // A non-admin's own role is refused too: it names every user holding that role.
+  if (token.role !== "admin") {
+    const denied = requestedPermissions.filter((principal) => principal !== token.userId);
+    if (denied.length > 0) {
+      throw new HttpError(
+        403,
+        "forbidden",
+        `Role '${token.role}' may only share a document with its own user id; ` +
+          `not permitted: ${denied.join(", ")}`,
+      );
+    }
+  }
   // The uploader is always granted access; extra principals may be added.
   const permissions = [...new Set([token.userId, ...requestedPermissions])];
 
@@ -581,7 +596,11 @@ async function handleStatus(
 ): Promise<void> {
   const corpus = await countChunks().then(
     (value) => ({ ok: true as const, value }),
-    (error: Error) => ({ ok: false as const, error: error.message }),
+    (error: Error) => {
+      // The driver message names host, port and user: log it, never return it.
+      console.error(`[server] ${context.requestId} database_unavailable: ${error.message}`);
+      return { ok: false as const };
+    },
   );
 
   const body: Record<string, unknown> = {
@@ -602,9 +621,7 @@ async function handleStatus(
     embeddingDimensions: deps.embedder.dimensions,
     llmCircuit: circuitState("groq-chat"),
     database: corpus.ok ? "connected" : "unavailable",
-    ...(corpus.ok
-      ? { corpus: corpus.value }
-      : { error: corpus.error, code: "database_unavailable" }),
+    ...(corpus.ok ? { corpus: corpus.value } : { code: "database_unavailable" }),
   };
 
   if (isAdmin(request)) {

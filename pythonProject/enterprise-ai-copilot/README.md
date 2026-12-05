@@ -593,7 +593,7 @@ dying halfway.
 ## Testing
 
 ```bash
-npm test              # 234 unit tests, no external dependencies
+npm test              # 241 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules

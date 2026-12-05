@@ -347,6 +347,21 @@ describe("/status", () => {
     });
   });
 
+  it("does not leak the raw database error to the caller", async () => {
+    const raw = "connect ECONNREFUSED 10.0.0.5:5432 user=copilot";
+    countChunks.mockRejectedValue(new Error(raw));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const response = await request("GET", "/status");
+    const text = await response.text();
+    expect(response.status).toBe(503);
+    expect(text).not.toContain("ECONNREFUSED");
+    expect(text).not.toContain("10.0.0.5");
+    expect(JSON.parse(text)).toMatchObject({ code: "database_unavailable" });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining(raw));
+    log.mockRestore();
+  });
+
   it("keeps /health dependency-free so a database outage does not kill the container", async () => {
     countChunks.mockRejectedValue(new Error("connection refused"));
 
@@ -371,7 +386,7 @@ describe("/ingest encodings", () => {
     const response = await post(
       "/ingest",
       JSON.stringify({ text: "Due by the 5th.", fileName: "policy.txt", permissions: ["finance"] }),
-      tokenFor("user"),
+      tokenFor("admin"),
     );
 
     expect(response.status).toBe(201);
@@ -382,6 +397,57 @@ describe("/ingest encodings", () => {
     ];
     expect(ingestRequest.fileBuffer.toString("utf-8")).toBe("Due by the 5th.");
     expect(ingestRequest.permissions).toEqual(["alice", "finance"]);
+  });
+
+  it.each(["bob", "default", "admin", "user"])(
+    "refuses a user sharing with '%s' and stores nothing",
+    async (principal) => {
+      const response = await post(
+        "/ingest",
+        JSON.stringify({ text: "Poison.", fileName: "p.txt", permissions: [principal] }),
+        tokenFor("user"),
+      );
+
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "forbidden" });
+      expect(ingestDocument).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a user sharing via base64 and raw-bytes uploads", async () => {
+    const base64 = await post(
+      "/ingest",
+      JSON.stringify({ fileBase64: "JVBERg==", fileName: "p.pdf", permissions: ["bob"] }),
+      tokenFor("user"),
+    );
+    expect(base64.status).toBe(403);
+
+    const raw = await request("POST", "/ingest?permissions=default", {
+      body: Buffer.from([0x25, 0x50, 0x44, 0x46]),
+      token: tokenFor("user"),
+      headers: { "Content-Type": "application/pdf" },
+    });
+    expect(raw.status).toBe(403);
+    expect(ingestDocument).not.toHaveBeenCalled();
+  });
+
+  it("lets a user share with only their own id, and an admin share with default", async () => {
+    ingestDocument.mockResolvedValue(ingested);
+
+    const own = await post(
+      "/ingest",
+      JSON.stringify({ text: "Mine.", fileName: "p.txt", permissions: ["alice"] }),
+      tokenFor("user"),
+    );
+    expect(own.status).toBe(201);
+
+    const shared = await post(
+      "/ingest",
+      JSON.stringify({ text: "Everyone.", fileName: "p.txt", permissions: ["default"] }),
+      tokenFor("admin"),
+    );
+    expect(shared.status).toBe(201);
+    expect(await shared.json()).toMatchObject({ permissions: ["alice", "default"] });
   });
 
   it("accepts base64 bytes, preserving values a JSON string would corrupt", async () => {
