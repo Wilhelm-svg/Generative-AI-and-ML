@@ -1,0 +1,49 @@
+# Weekly dependency updates, grouped so each ecosystem arrives as one PR.
+#
+# The image scan in ci.yml fails on any fixed HIGH/CRITICAL CVE, and the
+# vulnerability database changes daily without a commit here. Without this
+# file the first sign of a stale dependency is a red build; with it, the fix
+# arrives as a PR that the same CI gates before merge.
+version: 2
+updates:
+  # One npm workspace and one lockfile for all four Node services.
+  - package-ecosystem: npm
+    directory: /pythonProject
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: pip
+    directory: /pythonProject/multimodal-intelligence-app
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      pip-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Base images, which is where most of an image's CVEs live.
+  - package-ecosystem: docker
+    directories:
+      - /pythonProject/enterprise-ai-copilot
+      - /pythonProject/ai-planning-agent
+      - /pythonProject/ai-automation-system
+      - /pythonProject/multimodal-intelligence-app
+      - /pythonProject/ai-decision-system
+    schedule:
+      interval: weekly
+    groups:
+      base-images:
+        patterns: ["*"]
+
+  # Actions are pinned to commit SHAs; this keeps those pins current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
