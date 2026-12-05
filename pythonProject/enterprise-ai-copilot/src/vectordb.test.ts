@@ -14,6 +14,12 @@ interface RecordedQuery {
 
 const queries: RecordedQuery[] = [];
 
+/** Session settings applied with SET LOCAL, kept apart from the data queries. */
+const sessionSettings: string[] = [];
+
+/** How many times the retrieval code opened a transaction. */
+let transactionCount = 0;
+
 /** Rows returned for the next queries, in order. */
 let responses: Record<string, unknown>[][] = [];
 
@@ -23,6 +29,12 @@ function nextRows(): Record<string, unknown>[] {
 
 const client = {
   query: (sql: string, values?: unknown[]) => {
+    // A SET LOCAL returns no rows, so it must not consume the canned responses
+    // meant for the queries that follow it.
+    if (/^SET LOCAL/.test(sql)) {
+      sessionSettings.push(sql);
+      return Promise.resolve({ rows: [] });
+    }
     queries.push({ sql, values: values ?? [] });
     return Promise.resolve({ rows: nextRows() });
   },
@@ -30,7 +42,10 @@ const client = {
 
 vi.mock("../../shared/db.js", () => ({
   getDbAsync: () => Promise.resolve(client),
-  transaction: (fn: (c: typeof client) => Promise<unknown>) => fn(client),
+  transaction: (fn: (c: typeof client) => Promise<unknown>) => {
+    transactionCount++;
+    return fn(client);
+  },
 }));
 
 const { countChunks, deleteDocument, hybridRetrieve, ingestDocument } =
@@ -43,6 +58,8 @@ const permissions = ["alice", "default"];
 
 beforeEach(() => {
   queries.length = 0;
+  sessionSettings.length = 0;
+  transactionCount = 0;
   responses = [];
 });
 
@@ -246,10 +263,28 @@ describe("hybridRetrieve", () => {
 
     const vectorLeg = queries.find((query) => /embedding <=> /.test(query.sql));
     expect(vectorLeg).toBeDefined();
-    expect(vectorLeg?.sql).toMatch(/\(embedding <=> \$1::vector\) < \$4/);
+    expect(vectorLeg?.sql).toMatch(/WHERE distance < \$4/);
     expect(vectorLeg?.values[3]).toBe(embedder.maxCosineDistance);
     // Both legs must be scoped to the caller's principals.
     expect(vectorLeg?.values[1]).toEqual(principals);
+  });
+
+  it("enables iterative HNSW scans inside one transaction for the vector leg", async () => {
+    // The permissions filter runs after the HNSW scan, which returns about 40
+    // candidates. Without iterative scans a caller with a small share of the
+    // corpus gets nothing back, and the empty result reads as a refusal.
+    // SET LOCAL only lasts for a transaction, and the transaction holds one
+    // client, so the setting cannot leak onto a pooled connection.
+    responses = [[row("a")], []];
+
+    await hybridRetrieve("expense policy", principals, embedder, 5);
+
+    expect(transactionCount).toBe(1);
+    expect(sessionSettings).toEqual(["SET LOCAL hnsw.iterative_scan = relaxed_order"]);
+    // Relaxed order is only safe because the rows are put back in exact order.
+    const vectorLeg = queries.find((query) => /embedding <=> /.test(query.sql));
+    expect(vectorLeg?.sql).toMatch(/AS MATERIALIZED/);
+    expect(vectorLeg?.sql).toMatch(/ORDER BY distance \+ 0/);
   });
 
   it("runs an any-term keyword leg so one missing word does not discard a chunk", async () => {
@@ -561,5 +596,102 @@ describe("PDF extraction", () => {
     );
 
     expect(result.warnings.length).toBeGreaterThan(0);
+  });
+
+  /**
+   * A PDF with `pageCount` pages that all share one content stream and font.
+   * Sharing keeps the file small, since the cap is about page count and not size.
+   */
+  function pagedPdf(pageCount: number, text = "page"): Buffer {
+    const content = `BT /F1 12 Tf 20 100 Td (${text}) Tj ET`;
+    const kids = Array.from({ length: pageCount }, (_, index) => `${5 + index} 0 R`).join(" ");
+    const objects = [
+      "<</Type/Catalog/Pages 2 0 R>>",
+      `<</Type/Pages/Kids[${kids}]/Count ${pageCount}>>`,
+      "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+      `<</Length ${content.length}>>\nstream\n${content}\nendstream`,
+      ...Array.from(
+        { length: pageCount },
+        () =>
+          // Wide, because pdf.js drops text that falls outside the page box.
+          "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100000 200]/Contents 4 0 R" +
+          "/Resources<</Font<</F1 3 0 R>>>>>>",
+      ),
+    ];
+    let pdf = "%PDF-1.7\n";
+    const offsets: number[] = [];
+    objects.forEach((object, index) => {
+      offsets.push(pdf.length);
+      pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    });
+    const xrefOffset = pdf.length;
+    const size = objects.length + 1;
+    pdf += `xref\n0 ${size}\n0000000000 65535 f \n`;
+    for (const offset of offsets) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+    pdf += `trailer\n<</Size ${size}/Root 1 0 R>>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+    return Buffer.from(pdf, "latin1");
+  }
+
+  it("accepts a PDF at the page cap", async () => {
+    responses = [[{ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }], []];
+
+    const result = await ingestDocument(
+      { fileBuffer: pagedPdf(500), fileName: "at-cap.pdf", permissions },
+      embedder,
+    );
+
+    expect(result.documentName).toBe("at-cap.pdf");
+  });
+
+  it("rejects a PDF over the page cap with 413 instead of truncating it", async () => {
+    // pdf.js parses on the main thread, so an unbounded page count stalls the
+    // event loop and /health with it. Indexing the first N pages would be worse:
+    // answers would come from a fragment presented as the whole document.
+    const call = ingestDocument(
+      { fileBuffer: pagedPdf(501), fileName: "huge.pdf", permissions },
+      embedder,
+    );
+
+    await expect(call).rejects.toMatchObject({ status: 413, code: "payload_too_large" });
+    await expect(call).rejects.toThrow(/501 pages.*limit is 500/);
+    expect(queries).toHaveLength(0);
+  });
+
+  it("rejects a PDF whose extracted text exceeds the length cap", async () => {
+    // 401 pages of 5,000 characters is just over the 2,000,000 character cap and under the page cap.
+    const wordy = pagedPdf(401, "x".repeat(5_000));
+
+    await expect(
+      ingestDocument({ fileBuffer: wordy, fileName: "wordy.pdf", permissions }, embedder),
+    ).rejects.toMatchObject({ status: 413, code: "payload_too_large" });
+    expect(queries).toHaveLength(0);
+  });
+
+  it("stops at the extraction deadline and fails with a 422", async () => {
+    // Every clock read advances 15 s, so the 20 s budget is spent within a couple
+    // of pages without the test having to wait.
+    let clock = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => (clock += 15_000));
+
+    try {
+      await expect(
+        ingestDocument({ fileBuffer: pagedPdf(10), fileName: "slow.pdf", permissions }, embedder),
+      ).rejects.toMatchObject({ status: 422, code: "unparsable_document" });
+      await expect(
+        ingestDocument({ fileBuffer: pagedPdf(10), fileName: "slow.pdf", permissions }, embedder),
+      ).rejects.toThrow(/exceeded .* ms at page/);
+    } finally {
+      now.mockRestore();
+    }
+
+    // Nothing was written, and a later upload still parses: the aborted
+    // extraction did not leave the parser in a broken state.
+    expect(queries).toHaveLength(0);
+    responses = [[{ id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }], []];
+    const result = await ingestDocument(
+      { fileBuffer: minimalPdf("Reports are due by the fifth"), fileName: "ok.pdf", permissions },
+      embedder,
+    );
+    expect(result.documentName).toBe("ok.pdf");
   });
 });

@@ -593,14 +593,14 @@ dying halfway.
 ## Testing
 
 ```bash
-npm test              # 241 unit tests, no external dependencies
+npm test              # 246 unit tests, no external dependencies
 npm run coverage      # same suite with enforced thresholds
 npm run typecheck     # type-checks src/ and the test suites
 npm run lint          # eslint, type-aware rules
 npm run format:check  # prettier
 npm run build
 
-# 15 integration tests against real Postgres + pgvector.
+# 16 integration tests against real Postgres + pgvector.
 # Skips with instructions if DATABASE_URL is unset.
 docker compose up -d postgres   # from pythonProject/
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration

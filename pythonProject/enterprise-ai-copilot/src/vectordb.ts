@@ -31,6 +31,24 @@ const CANDIDATE_MULTIPLIER = 2;
 
 export const DEFAULT_TOP_K = 5;
 
+/**
+ * Most pages a PDF may have. The 2 MiB body limit bounds the compressed upload,
+ * not the decoded document, and pdf.js parses on the main thread: a small file
+ * with thousands of pages would otherwise stall the event loop, and /health with
+ * it. Over the cap is rejected outright. Truncating would index a fragment of the
+ * document and answer from it as if it were the whole.
+ */
+const MAX_PDF_PAGES = 500;
+
+/** Most characters extracted from one PDF, for the same reason as the page cap. */
+const MAX_PDF_TEXT_CHARS = 2_000_000;
+
+/**
+ * Wall-clock budget for extracting one PDF. Checked between pages, so it bounds
+ * the loop but cannot interrupt a single page that is slow to parse.
+ */
+const PDF_EXTRACTION_TIMEOUT_MS = 20_000;
+
 /** Every PDF begins with these five bytes. */
 const PDF_MAGIC = Buffer.from("%PDF-", "latin1");
 
@@ -75,8 +93,9 @@ function standardFontDataUrl(): string {
  */
 async function extractPdfText(fileBuffer: Buffer): Promise<string> {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const deadline = Date.now() + PDF_EXTRACTION_TIMEOUT_MS;
 
-  const document = await pdfjs.getDocument({
+  const loadingTask = pdfjs.getDocument({
     // A copy, because pdf.js transfers ownership of the buffer it is given and
     // the caller still needs these bytes for the injection scan afterwards.
     data: new Uint8Array(fileBuffer),
@@ -90,34 +109,61 @@ async function extractPdfText(fileBuffer: Buffer): Promise<string> {
     useSystemFonts: false,
     disableFontFace: true,
     isEvalSupported: false,
-  }).promise;
+  });
 
   try {
+    const document = await loadingTask.promise;
+
+    if (document.numPages > MAX_PDF_PAGES) {
+      throw new HttpError(
+        413,
+        "payload_too_large",
+        `PDF has ${document.numPages} pages; the limit is ${MAX_PDF_PAGES}. Split it and upload the parts.`,
+      );
+    }
+
     const pages: string[] = [];
+    let totalChars = 0;
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+      if (Date.now() > deadline) {
+        throw new HttpError(
+          422,
+          "unparsable_document",
+          `PDF extraction exceeded ${PDF_EXTRACTION_TIMEOUT_MS} ms at page ${pageNumber} of ${document.numPages}.`,
+        );
+      }
       const page = await document.getPage(pageNumber);
       const content = await page.getTextContent();
       // `items` carries positioned runs, not lines. Joining on a space and
       // letting the chunker re-segment is deliberate: reconstructing layout
       // from coordinates is guesswork, and guessing wrong splits sentences in
       // the middle, which is what produces unreadable citations.
-      pages.push(
-        content.items
-          .map((item) => ("str" in item ? item.str : ""))
-          .join(" ")
-          .replace(/\s+/g, " ")
-          .trim(),
-      );
+      const pageText = content.items
+        .map((item) => ("str" in item ? item.str : ""))
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
       page.cleanup();
+
+      totalChars += pageText.length;
+      if (totalChars > MAX_PDF_TEXT_CHARS) {
+        throw new HttpError(
+          413,
+          "payload_too_large",
+          `PDF text exceeds ${MAX_PDF_TEXT_CHARS} characters (reached at page ${pageNumber}).`,
+        );
+      }
+      pages.push(pageText);
     }
     return pages.filter((page) => page.length > 0).join("\n\n");
   } finally {
-    // Releases the worker and its buffers. Without this a long-running process
-    // leaks one worker per uploaded document.
-    await document.destroy();
+    // Destroys the document and the worker on every exit path, including a
+    // failed load, a cap rejection and a timeout. Destroying only the document
+    // would leave a pending loading task behind. Without this a long-running
+    // process leaks one worker per uploaded document.
+    await loadingTask.destroy();
   }
 }
-
 // ── Ingestion ─────────────────────────────────────────────────────────────
 
 async function extractText(request: IngestRequest): Promise<string> {
@@ -145,6 +191,8 @@ async function extractText(request: IngestRequest): Promise<string> {
     try {
       return await extractPdfText(request.fileBuffer);
     } catch (error) {
+      // A cap or deadline rejection already carries the right status and code.
+      if (error instanceof HttpError) throw error;
       throw new HttpError(
         422,
         "unparsable_document",
@@ -323,15 +371,36 @@ export async function hybridRetrieve(
     // unbounded nearest-neighbour search always yields its top-k however
     // irrelevant they are, which turns "I don't know" into a confident answer
     // built from unrelated context.
-    db.query(
-      `SELECT id, doc_name, chunk_index, chunk_text, permissions
-       FROM document_chunks
-       WHERE permissions && $2::text[]
-         AND (embedding <=> $1::vector) < $4
-       ORDER BY embedding <=> $1::vector
-       LIMIT $3`,
-      [toVectorLiteral(queryEmbedding), principals, candidateLimit, embedder.maxCosineDistance],
-    ),
+    //
+    // The permissions filter runs after the HNSW scan, which on its own yields
+    // about hnsw.ef_search (40) candidates. A caller who can see a small share of
+    // the corpus would get none of them back, and that empty result is
+    // indistinguishable from a real refusal. Iterative scans (pgvector >= 0.8.0)
+    // keep scanning the index until LIMIT rows pass the filter or
+    // hnsw.max_scan_tuples (20,000 by default) is reached. relaxed_order is used
+    // because it has better recall; the materialized CTE and `distance + 0` put
+    // the rows back in exact order, which RRF depends on. The distance ceiling
+    // sits outside the CTE, as the pgvector README advises for distance filters.
+    // SET LOCAL needs a transaction, and transaction() pins one client for it, so
+    // the setting cannot leak onto a pooled connection.
+    transaction(async (client) => {
+      await client.query("SET LOCAL hnsw.iterative_scan = relaxed_order");
+      return client.query(
+        `WITH nearest AS MATERIALIZED (
+           SELECT id, doc_name, chunk_index, chunk_text, permissions,
+                  embedding <=> $1::vector AS distance
+           FROM document_chunks
+           WHERE permissions && $2::text[]
+           ORDER BY distance
+           LIMIT $3
+         )
+         SELECT id, doc_name, chunk_index, chunk_text, permissions
+         FROM nearest
+         WHERE distance < $4
+         ORDER BY distance + 0`,
+        [toVectorLiteral(queryEmbedding), principals, candidateLimit, embedder.maxCosineDistance],
+      );
+    }),
     // `plainto_tsquery` ANDs every term, so one word absent from a chunk
     // discards it entirely — "when do I need a receipt?" fails to match a chunk
     // about receipts purely because it lacks "need". Rewriting the parsed query

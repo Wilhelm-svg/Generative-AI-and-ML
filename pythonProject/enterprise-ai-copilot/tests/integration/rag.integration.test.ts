@@ -3,8 +3,8 @@
  *
  * These exist because the unit suite cannot catch the class of bug that
  * mattered most here: SQL that references columns the shipped schema does not
- * have. They run against the schema in infra/postgres/init.sql — never against
- * tables defined inline in a test — so a drift between code and schema fails the
+ * have. They run against the schema in infra/postgres/init.sql â€” never against
+ * tables defined inline in a test â€” so a drift between code and schema fails the
  * build instead of surfacing in production.
  *
  * Run with:
@@ -29,6 +29,12 @@ All employees must submit expense reports by the 5th of each month. Receipts are
 
 Remote work is approved for up to three days per week with manager sign-off.`;
 
+// The filtered-search test needs the planner to choose the HNSW index, as it does
+// on a production-sized corpus. A test-sized table is cheaper to scan in full, so
+// seq and bitmap scans are disabled for this file's connections (libpq reads
+// PGOPTIONS, and pg passes it through). It must be set before the pool is created.
+process.env.PGOPTIONS = "-c enable_seqscan=off -c enable_bitmapscan=off";
+
 const embedder = createEmbedder();
 
 /** Unique per run so repeated runs cannot see each other's documents. */
@@ -46,7 +52,7 @@ const describeIntegration = hasDatabase ? describe : describe.skip;
 
 if (!hasDatabase) {
   console.warn(
-    "[integration] DATABASE_URL is not set — skipping. To run these:\n" +
+    "[integration] DATABASE_URL is not set â€” skipping. To run these:\n" +
       "  docker compose up -d postgres\n" +
       "  DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform npm run test:integration",
   );
@@ -155,6 +161,88 @@ describeIntegration("ingestion and retrieval", () => {
         embedder,
       ),
     ).rejects.toThrow(/Unsupported file type/);
+  });
+});
+
+describeIntegration("filtered vector search", () => {
+  const decoyPrincipal = `decoy-${owner}`;
+  const query = "zebra migration";
+  // The keyword leg must not be able to rescue the answer, or this test would
+  // pass whether or not the vector leg dropped the hit.
+  const relevantText = "Wildebeest herds cross the river each autumn.";
+
+  /** Deterministic noise, so a failure reproduces. */
+  function noise(seed: number, scale: number, dimensions: number): number[] {
+    let state = seed >>> 0 || 1;
+    return Array.from({ length: dimensions }, () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return (state / 0xffffffff - 0.5) * scale;
+    });
+  }
+
+  function normalise(vector: number[]): number[] {
+    const length = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
+    return vector.map((value) => value / length);
+  }
+
+  const literal = (vector: number[]): string => `[${vector.join(",")}]`;
+
+  afterAll(async () => {
+    const db = await getDbAsync();
+    await db.query(`DELETE FROM documents WHERE permissions @> $1::text[]`, [[decoyPrincipal]]);
+  });
+
+  it("still finds the caller's only relevant chunk behind 200 closer chunks they cannot see", async () => {
+    // HNSW hands back about hnsw.ef_search (40) candidates and only then applies
+    // the permissions filter. 200 closer chunks owned by someone else fill that
+    // window, so without iterative scans the caller gets nothing and the service
+    // reports a refusal for a document they own.
+    const db = await getDbAsync();
+    const base = await embedder.embed(query);
+    const dimensions = base.length;
+
+    const decoyDocument = await db.query(
+      `INSERT INTO documents (name, content, permissions) VALUES ($1, $2, $3) RETURNING id`,
+      ["decoys.txt", "decoys", [decoyPrincipal]],
+    );
+    const decoyId = decoyDocument.rows[0].id as string;
+    const relevantDocument = await db.query(
+      `INSERT INTO documents (name, content, permissions) VALUES ($1, $2, $3) RETURNING id`,
+      ["herds.txt", relevantText, [owner]],
+    );
+    const relevantId = relevantDocument.rows[0].id as string;
+
+    // Decoys sit almost exactly on the query; the caller's chunk is a little
+    // further out, but still inside the relevance ceiling.
+    for (let index = 0; index < 200; index++) {
+      const jitter = noise(index + 1, 0.02, dimensions);
+      const vector = normalise(base.map((value, i) => value + jitter[i]));
+      await db.query(
+        `INSERT INTO document_chunks
+           (document_id, doc_name, chunk_index, chunk_text, embedding, permissions)
+         VALUES ($1, 'decoys.txt', $2, $3, $4::vector, $5)`,
+        [decoyId, index, `decoy filler number ${index}`, literal(vector), [decoyPrincipal]],
+      );
+    }
+    const offset = noise(9_999, 0.05, dimensions);
+    const relevantVector = normalise(base.map((value, i) => value + offset[i]));
+    await db.query(
+      `INSERT INTO document_chunks
+         (document_id, doc_name, chunk_index, chunk_text, embedding, permissions)
+       VALUES ($1, 'herds.txt', 0, $2, $3::vector, $4)`,
+      [relevantId, relevantText, literal(relevantVector), [owner]],
+    );
+    // Statistics so the planner has a reason to prefer the HNSW index.
+    await db.query("ANALYZE document_chunks");
+
+    const { rows } = await db.query(`SELECT ($1::vector <=> $2::vector) AS distance`, [
+      literal(base),
+      literal(relevantVector),
+    ]);
+    expect(Number(rows[0].distance)).toBeLessThan(embedder.maxCosineDistance);
+
+    const chunks = await hybridRetrieve(query, principals, embedder, 5);
+    expect(chunks.map((chunk) => chunk.text)).toContain(relevantText);
   });
 });
 
