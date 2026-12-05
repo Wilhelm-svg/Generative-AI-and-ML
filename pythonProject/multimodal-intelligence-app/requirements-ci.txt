@@ -14,17 +14,21 @@
 # difference between a sub-minute check and a ten-minute one, and a slow gate is
 # a gate people skip.
 #
-# Pinned to match requirements.txt. Where a package appears in both, the
-# constraint is identical on purpose: a gate that resolves different versions
-# than production is testing something that will not ship.
+# Pinned to match requirements.lock. Where a package appears in both, the version
+# is exactly the locked one on purpose: a gate that resolves different versions
+# than production is testing something that will not ship. The install itself
+# uses requirements-ci.lock, which lock.sh compiles from this file constrained to
+# requirements.lock, so transitive packages (starlette, httpx's dependencies) match
+# production too. When requirements.lock moves, update the == pins below to match;
+# lock.sh fails to compile if they disagree.
 
-fastapi~=0.165.0
-pydantic~=2.10.0
-python-multipart~=0.0.20
-PyJWT~=2.15.0
-openai~=1.59.0
-httpx~=0.28.0
-psycopg2-binary~=2.9.9
+fastapi==0.165.1
+pydantic==2.10.6
+python-multipart==0.0.34
+PyJWT==2.15.1
+openai==1.59.9
+httpx==0.28.1
+psycopg2-binary==2.9.13
 
 pytest~=8.3.0
 pytest-cov~=6.0.0

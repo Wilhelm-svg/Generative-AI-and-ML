@@ -250,7 +250,7 @@ docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh gate.sh
 docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh fmt.sh
 
 # Or locally:
-pip install -r requirements-ci.txt
+pip install --require-hashes -r requirements-ci.lock
 ruff check . && black --check . \
   && mypy app && mypy tests && mypy scripts \
   && pytest -q --cov=app && coverage report
@@ -352,7 +352,7 @@ cd pythonProject
 docker compose up -d postgres multimodal-intelligence-app
 
 cd multimodal-intelligence-app
-pip install -r requirements-ci.txt
+pip install --require-hashes -r requirements-ci.lock
 BASE_URL=http://localhost:8000 \
 DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
   python scripts/evaluate.py

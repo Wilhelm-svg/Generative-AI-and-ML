@@ -8,9 +8,16 @@
 # failure in a build nobody had changed.
 #
 # `~=X.Y.Z` allows patch upgrades and pins the minor, which is the right trade for
-# a service whose image is rebuilt on every push. For a hard lock, run
-# `pip-compile --generate-hashes` over this file; that is a deliberate follow-up
-# rather than something to fake with hand-written hashes here.
+# a service whose image is rebuilt on every push.
+#
+# THIS FILE IS THE INPUT, NOT WHAT THE IMAGE INSTALLS. The Dockerfile installs
+# requirements.lock (every package pinned `==` with sha256 hashes, torch as its
+# `+cpu` wheel) with `pip install --require-hashes`. After editing this file,
+# regenerate the locks from this directory:
+#
+#   docker run --rm -v "$PWD:/src" -w /src python:3.11-slim sh lock.sh
+#
+# (PowerShell: use ${PWD} or the absolute path.) lock.sh documents the flags.
 
 fastapi~=0.165.0
 uvicorn[standard]~=0.34.0

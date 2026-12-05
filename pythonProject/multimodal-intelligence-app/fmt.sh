@@ -11,7 +11,7 @@
 report=/src/fmt-report.txt
 : > "$report"
 
-pip install --disable-pip-version-check --quiet -r requirements-ci.txt >/tmp/pip.log 2>&1
+pip install --disable-pip-version-check --quiet --require-hashes -r requirements-ci.lock >/tmp/pip.log 2>&1
 install_rc=$?
 if [ "$install_rc" -ne 0 ]; then
   echo "install failed" | tee -a "$report"

@@ -17,17 +17,23 @@ WORKDIR /app
 # Torch first and alone, because it is ~1.8GB and its layer should survive every
 # other change. The CPU wheel index is what keeps it that size instead of ~4GB.
 #
-# The version is pinned here as well as in requirements.txt. That duplication is
-# deliberate: this layer exists purely for caching, and an unpinned install here
-# would silently resolve a different torch than the one requirements.txt asks for,
-# which is the sort of drift that produces "works in CI, not in the image".
-RUN pip install --no-cache-dir --timeout=600 --retries=10 \
-    --extra-index-url https://download.pytorch.org/whl/cpu \
-    "torch~=2.10"
-
-# openai-whisper next, and deliberately not through requirements.txt.
+# requirements-torch.lock is torch and its dependencies, hashed, compiled by
+# lock.sh constrained to requirements.lock. So this layer installs exactly the
+# torch the full lock names rather than resolving its own, which is the sort of
+# drift that produces "works in CI, not in the image". Only a change to the torch
+# pin (or its dependencies) rebuilds it.
 #
-# WHY THIS NEEDS ITS OWN STEP
+# --require-hashes makes pip refuse any file whose sha256 is not in the lock. The
+# `+cpu` wheel exists only on the extra index, so that flag stays; the hashes are
+# what stop the same name on PyPI from being substituted.
+COPY multimodal-intelligence-app/requirements-torch.lock ./
+RUN pip install --no-cache-dir --timeout=600 --retries=10 --require-hashes \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    -r requirements-torch.lock
+
+# The build tools for openai-whisper next, in a step of their own.
+#
+# WHY THE BUILD NEEDS SPECIAL HANDLING
 #
 # openai-whisper publishes only a source distribution, and its `setup.py` begins
 # `import pkg_resources`. setuptools removed `pkg_resources` in version 81, and
@@ -42,24 +48,39 @@ RUN pip install --no-cache-dir --timeout=600 --retries=10 \
 # constrain the runtime install, which is a wider blast radius than the problem.
 #
 # The version stays pinned in requirements.txt as well, so the manifest is still
-# the complete picture; this layer just builds it differently.
-RUN pip install --no-cache-dir "setuptools<81" wheel \
-    && pip install --no-cache-dir --timeout=300 --retries=5 --no-build-isolation \
-    "openai-whisper==20240930"
+# the complete picture; the install below just builds it differently.
+#
+# UNDER --require-hashes
+#
+# Two things have to be hashed: the sdist itself, and the tools that build it.
+# The sdist is in requirements.lock like any other package. With
+# --no-build-isolation pip does not fetch build dependencies at all; pip's
+# documentation says they "must be already installed". So they are installed
+# first, from their own hashed lock (requirements-build.lock: setuptools<81 and
+# wheel). Nothing in the build is therefore unhashed. torch declares a setuptools
+# requirement, so the torch layer above installs a newer one; this step replaces
+# it with the 80.x the build needs, and the next step puts the locked one back.
+COPY multimodal-intelligence-app/requirements-build.lock ./
+RUN pip install --no-cache-dir --timeout=300 --retries=5 --require-hashes \
+    -r requirements-build.lock
 
-# Everything else from the pinned manifest.
+# Everything else, from the hash-pinned lock.
 #
 # The previous image did not use requirements.txt at all — it ran four ad-hoc
 # `pip install` commands naming bare packages, so the image, CI and the manifest
 # each resolved a different dependency set and none of them was reproducible. It
 # also installed pytest and hypothesis into the production image.
 #
-# openai-whisper is already satisfied by the layer above, so pip skips it.
+# This is requirements.lock, not requirements.txt: every package pinned with
+# hashes, installed with --require-hashes. openai-whisper is built here, without
+# build isolation, against the setuptools from the previous step (see above).
+# torch is already satisfied by the first layer, so pip skips it.
 #
 # setuptools is removed afterwards: it was only needed to build openai-whisper,
 # and the old version that build requires vendors packages with known CVEs.
-COPY multimodal-intelligence-app/requirements.txt ./
-RUN pip install --no-cache-dir --timeout=300 --retries=5 -r requirements.txt \
+COPY multimodal-intelligence-app/requirements.lock ./
+RUN pip install --no-cache-dir --timeout=300 --retries=5 --require-hashes \
+    --no-build-isolation -r requirements.lock \
     && pip uninstall -y setuptools
 
 # Pre-download the sentence-transformers weights at build time so the first /qa

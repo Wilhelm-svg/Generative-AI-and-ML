@@ -59,7 +59,7 @@ log "=== INSTALL ==="
 # and with --quiet producing no output, grep finds nothing and returns 1, so a
 # successful install reported as a failure and the gate exited before running
 # a single check.
-pip install --disable-pip-version-check --quiet -r requirements-ci.txt >/tmp/pip.log 2>&1
+pip install --disable-pip-version-check --quiet --require-hashes -r requirements-ci.lock >/tmp/pip.log 2>&1
 install_rc=$?
 grep -v 'Running pip as the' /tmp/pip.log | tee -a "$report"
 log "install rc=$install_rc"
