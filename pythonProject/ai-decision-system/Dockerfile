@@ -6,7 +6,7 @@
 # Node 24 "Krypton", the Active LTS line. This image was on node:20-alpine, which
 # reached end of life on 2026-04-30 — an unsupported runtime receiving no security
 # patches, which is exactly what an image scan is for.
-FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS builder
+FROM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS builder
 WORKDIR /workspace
 
 # Every workspace manifest, then the root lockfile. `npm ci` in a workspace root
@@ -28,7 +28,7 @@ COPY ai-decision-system/src ./ai-decision-system/src
 RUN npm run build --workspace=ai-decision-system
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
-FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54
+FROM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4
 WORKDIR /app
 ENV NODE_ENV=production
 
