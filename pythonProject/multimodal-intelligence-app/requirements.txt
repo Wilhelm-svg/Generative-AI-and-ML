@@ -53,6 +53,6 @@ psycopg2-binary~=2.9.9
 # remains the complete dependency picture, but note that
 # `pip install -r requirements.txt` needs that same workaround outside Docker.
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch~=2.10
+torch~=2.15
 openai-whisper==20240930
 sentence-transformers~=6.3.0
