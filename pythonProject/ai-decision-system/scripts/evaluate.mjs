@@ -694,7 +694,7 @@ emit(
 );
 emit(
   `| Brier score | ${fixed(brier)} | ${fixed(brierCI.low)}–${fixed(brierCI.high)} | ` +
-    `≤ ${fixed(MAX_BRIER, 2)} | ${fixed(constantBrier)} (always base rate) |`,
+    `≤ ${fixed(MAX_BRIER, 3)} | ${fixed(constantBrier)} (always base rate) |`,
 );
 emit(
   `| Expected calibration error | ${fixed(ece)} | — | ≤ ${fixed(MAX_ECE, 3)} | ` +
@@ -1058,7 +1058,7 @@ if (labelDisagreements.length > 0) {
 }
 if (!(auc >= MIN_AUC)) failures.push(`ROC AUC ${fixed(auc)} < ${fixed(MIN_AUC, 2)}`);
 if (!(prAuc >= MIN_PR_AUC)) failures.push(`PR-AUC ${fixed(prAuc)} < ${fixed(MIN_PR_AUC, 2)}`);
-if (!(brier <= MAX_BRIER)) failures.push(`Brier ${fixed(brier)} > ${fixed(MAX_BRIER, 2)}`);
+if (!(brier <= MAX_BRIER)) failures.push(`Brier ${fixed(brier)} > ${fixed(MAX_BRIER, 3)}`);
 if (!(brier < constantBrier)) {
   failures.push(
     `Brier ${fixed(brier)} is no better than always predicting the base rate ` +

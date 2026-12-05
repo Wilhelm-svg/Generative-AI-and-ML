@@ -53,9 +53,14 @@ This platform provides a unified, production-grade architecture where five speci
   to reproduce; this line previously said "8/8 across 16 labelled tasks", which
   was the set's earlier size
 
-**Structured Extraction vs Regex** — *rationale only, not yet measured*
+**Structured Extraction vs Regex** (see `ai-automation-system/README.md`)
 - Traditional: `/\$(\d+\.\d{2})/` fails on "$1,299.99", "99.99 USD", "ninety-nine dollars"
-- GenAI: Few-shot prompting generalizes across formats
+- GenAI: Few-shot prompting generalizes across formats, and a local verifier
+  checks the extracted total against the source document
+- Result: invoice-total accuracy **100% (14/14)** with a **0%** digit-truncation
+  rate, and the verification verdict correct on **16/16** documents of a
+  deliberately adversarial set. Run `npm run evaluate` in `ai-automation-system/`
+  to reproduce (see section 4)
 
 **Grounded Video Q&A vs Answering From Model Knowledge**
 - Traditional: human transcription is slow and expensive at scale
