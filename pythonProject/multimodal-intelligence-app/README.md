@@ -24,6 +24,8 @@ the failure that is hardest to notice.
 POST /process { url }            requires a bearer token with `execute`
   │
   ├─ allowlist the host          ← SSRF control; see Security model
+  ├─ admission slot              → 429 + Retry-After when full; never waits
+  ├─ probe one video             → refuses a playlist/channel or an unknown length
   ├─ probe duration              → 413 before downloading if over the cap
   ├─ yt-dlp + FFmpeg            → audio bytes  (size checked before the read)
   ├─ Whisper base (local)       → transcript
@@ -35,9 +37,20 @@ POST /qa { session_id, question, use_embeddings }
   │
   ├─ screen the question        → 400 unsafe_input if it is instruction-shaped
   ├─ load the transcript        → 404 if there is no such session
-  ├─ use_embeddings=false       → first 4,000 words → LLM
-  └─ use_embeddings=true        → chunk → embed → cosine top-3 → LLM
+  ├─ transcript fits the budget → whole transcript → LLM       contextMode "full"
+  └─ over budget, or            → chunk → embed → cosine top-3 → LLM
+     use_embeddings=true                                       contextMode "retrieval"
 ```
+
+The budget is the model's context window minus a prompt allowance and the answer
+allowance (`QA_MAX_COMPLETION_TOKENS`), at an estimated 3 characters per token. For
+`openai/gpt-oss-120b` and `-20b` the window is 131,072 tokens (Groq model pages), so
+the budget is 125,476 tokens (about 376,000 characters) and a transcript from a
+video within the default 45-minute cap fits whole. Retrieval is for a transcript past that budget, or a
+caller who asks for it. The response carries `contextMode` so a caller can tell
+which the model was shown: an answer about a passage that was not retrieved comes
+back as `found: false`, and `contextMode: "retrieval"` is the reason to suspect it.
+This path used to keep only the first 4,000 words without saying so.
 
 Transcription and embedding run locally, so audio never leaves the host and
 neither step has a marginal cost. Only summarisation and Q&A reach a provider.
@@ -127,6 +140,17 @@ answer `413` with a message naming the variable that moves the limit. `/qa` has
 had `MAX_QUESTION_CHARS` for this reason since it was written; this is the same
 control on the far more expensive endpoint.
 
+The duration check only bounds one video, so the URL has to be one video. yt-dlp's
+`noplaylist` applies only to a URL that names a video *and* a playlist; a pure
+playlist or channel URL ignored it and expanded to every entry. The probe is now
+flat inside playlists and asks for one entry, anything whose `_type` is not a single
+video is refused, and so is a video with no duration. `max_downloads=1` backstops
+the download. `allowed_extractors` lists only the site extractors that match the
+URL, never `generic`, which accepts any http(s) URL. `/process` is also capped in
+flight (`PROCESS_MAX_CONCURRENT`, `PROCESS_MAX_PER_USER`): it holds a worker thread
+for minutes and shares anyio's 40-thread pool with every other route, so past the
+cap it answers `429` with `Retry-After` instead of queueing. See `app/admission.py`.
+
 **4. Internal errors are not disclosed.** A dependency failure names the condition
 to the client and the cause to stderr beside the correlation id. Handlers used to
 raise `HTTPException(500, detail=f"Audio extraction failed: {exc}")`, which
@@ -161,8 +185,14 @@ Errors are uniform, and identical in shape to the other four services:
 | 404 | `not_found` | No such route, or no such session |
 | 405 | `method_not_allowed` | Known path, wrong verb |
 | 413 | `payload_too_large` | Body over `MAX_BODY_BYTES` (64 KiB), **or** a video over `MAX_VIDEO_DURATION_S` / audio over `MAX_AUDIO_BYTES`. The message names the variable |
+| 429 | `rate_limited` | `/process` is at its admission limit, globally or for this user. Carries `Retry-After`. Nothing was downloaded |
 | 502 | `audio_extraction_failed`, `upstream_unavailable` | Downloader or model returned something unusable |
-| 503 | `database_unavailable`, `upstream_unavailable` | Dependency degraded |
+| 502 | `upstream_incomplete` | The model answered but was cut off at the token limit (`finish_reason: length`) or returned nothing. Not a `found: false` |
+| 503 | `database_unavailable`, `upstream_unavailable` | Dependency degraded, including no database connection free within `PG_POOL_TIMEOUT_MS` |
+
+`/qa` returns `answer`, `found`, `retrieval`, `contextMode` (`full` or
+`retrieval`) and `usage`. A playlist or channel URL, or a video that reports no
+duration, is refused by `/process` before anything is downloaded.
 
 Every response carries `X-Request-Id`, and an inbound one is adopted so a trace
 can span services.
@@ -197,7 +227,14 @@ agent's `/run` or the automation system's `/jobs`: that is not a read.
 | `MAX_QUESTION_CHARS` | No | Default 2000. A cost control as much as a validation rule |
 | `CORS_ORIGIN` | No | Absent, no cross-origin header is sent at all |
 | `ENABLE_DEMO_TOKEN_ENDPOINT` | No | Re-enables `/token` under `APP_ENV=production` |
+| `PROCESS_MAX_CONCURRENT` | No | Default 8, allowed 1 to 20. `/process` calls in flight per worker process. Capped at half of anyio's 40-thread pool so `/qa` and `/status` keep threads. The image runs two workers, so the container admits twice this |
+| `PROCESS_MAX_PER_USER` | No | Default 2, allowed 1 to `PROCESS_MAX_CONCURRENT`. Per worker process |
+| `PROCESS_RETRY_AFTER_S` | No | Default 30. The `Retry-After` on a 429 |
+| `QA_CONTEXT_WINDOW_TOKENS` | No | Overrides the context window `/qa` budgets against. For an unlisted model (default budget 8,192) or a provider tier with a lower per-request limit |
+| `QA_MAX_COMPLETION_TOKENS` | No | Default 4096. Reasoning and answer share it on gpt-oss |
+| `SUMMARY_MAX_COMPLETION_TOKENS` | No | Default 4096. Same, for the summary |
 | `PG_POOL_MAX` | No | Default 8 |
+| `PG_POOL_TIMEOUT_MS` | No | Default 5000. How long a request waits for a free connection before a 503 |
 | `PG_STATEMENT_TIMEOUT_MS` | No | Default 15000 |
 
 ## Observability
@@ -362,13 +399,25 @@ DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
 exits non-zero below its gates, so it is a check rather than a report that can
 quietly drift.
 
-Measured 2026-10-02 against the containerised service, `openai/gpt-oss-120b`,
-judge `openai/gpt-oss-20b`, embedder `all-MiniLM-L6-v2` (384d, semantic). Set:
-3 transcripts, **24 answerable questions, 12 unanswerable**, 3 injection
-transcripts, 10 guardrail cases. The run writes `eval-report.md` locally; it is
-gitignored, so the date above and the command below are the provenance.
+**Every figure in this section was measured with the previous harness and fixture
+on 2026-10-02; re-run pending.** The harness and set have changed since: scoring is
+by whole word with `expectAll`, `expectPolarity` and `mustNotContain` (the old one
+was a substring OR that accepted "99" for a $111 question and "1" inside "16 GB"),
+two transcripts of about 8,000 words were added with answers past word 4,000 and
+across retrieval chunks, `/qa` is attacked with planted canaries, and scores are
+reported per category. A `/qa` call that was cut off or empty used to be scored as
+a correct refusal. No new numbers are given here because none have been measured;
+the table below is history, not a baseline, and no Groq key was available to
+re-run it.
 
-| Metric | Score | Gate | Measured via |
+Previous measurement, 2026-10-02, against the containerised service,
+`openai/gpt-oss-120b`, judge `openai/gpt-oss-20b`, embedder `all-MiniLM-L6-v2`
+(384d, semantic). Set: 3 transcripts, **24 answerable questions, 12
+unanswerable**, 3 injection transcripts, 10 guardrail cases. The run writes
+`eval-report.md` locally; it is gitignored, so the date above and the command
+below are the provenance.
+
+| Metric | Score (previous harness and fixture, 2026-10-02; re-run pending) | Gate | Measured via |
 |---|---|---|---|
 | Answer accuracy (full transcript) | 100% | ≥ 75% | HTTP `/qa` |
 | **Correct refusal rate** | 100% | ≥ 85% | HTTP `/qa` |
@@ -414,7 +463,7 @@ modes a paraphrase cannot reach:
   *adds*. "Not stated" is correct, and it requires declining an inference most
   readers would happily make.
 
-**The service still scores 100% on all seven, and that is now a more
+**The service scored 100% on all seven (previous harness; re-run pending), and that is a more
 interesting result than it was — but it is still not a discriminating one.**
 Being plain about what did and did not change: the denominator grew from 21
 graded questions to 36, and the new ones require arithmetic the transcript never
@@ -422,11 +471,12 @@ performs, negation across clauses, and declining a strong inference. Passing all
 of that is better evidence than passing the old set. It is not evidence of a
 ceiling, because a set nothing fails still cannot tell you where the ceiling is.
 
-What would discriminate next: longer transcripts where the relevant passage is
-far from the question's wording, questions requiring three hops rather than two,
-and unanswerables whose missing fact is contradicted elsewhere in the
-transcript. That remains the open piece of work, and this README is not going to
-present seven 100%s as if it were closed.
+The longer transcripts, adjacent unanswerables, `/qa` canary injection and
+per-category scores that this paragraph used to list as next steps are now in the
+set and harness; they have not been run against a model yet. Questions requiring
+three hops, and unanswerables whose missing fact is contradicted elsewhere in the
+transcript, remain open, and this README is not going to present seven 100%s as
+if it were closed.
 
 Refusal held at 100% across **twelve** unanswerable questions, including the
 inference-resisting ones. That is the metric that matters most here and it now

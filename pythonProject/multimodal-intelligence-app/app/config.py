@@ -106,6 +106,60 @@ def model_id() -> str:
 DEFAULT_WHISPER_MODEL = "base"
 
 
+# ── Q&A context budget ────────────────────────────────────────────────────────
+
+# Context windows from Groq's model pages (console.groq.com/docs/model/<id>):
+# both gpt-oss models list "CONTEXT WINDOW 131,072" and "MAX OUTPUT TOKENS
+# 65,536". A model that is not listed gets a deliberately small default, so an
+# unknown model falls to retrieval rather than being sent a prompt it may refuse.
+_CONTEXT_WINDOWS: dict[str, int] = {
+    "openai/gpt-oss-120b": 131_072,
+    "openai/gpt-oss-20b": 131_072,
+}
+DEFAULT_CONTEXT_WINDOW_TOKENS = 8_192
+
+# Tokens reserved for everything in the prompt that is not the transcript: the
+# system prompt (~300), the fence and instructions (~150), and a question of up
+# to MAX_QUESTION_CHARS (2,000 chars, ~700 tokens at 3 chars per token).
+QA_PROMPT_ALLOWANCE_TOKENS = 1_500
+
+# `max_completion_tokens` for /qa. On a reasoning model this bounds the reasoning
+# and the answer together (see `llm.completion_text`), and 512 was small enough
+# for the reasoning alone to use all of it. Answers are short, so the headroom is
+# for thinking and costs nothing when unused.
+QA_MAX_COMPLETION_TOKENS = env_int("QA_MAX_COMPLETION_TOKENS", 4_096)
+
+
+# `max_completion_tokens` for the summary. Same reasoning as above: a reasoning
+# model's thinking counts against it, and a summary is up to 200 words plus seven
+# highlights, so 4,096 leaves room for both.
+SUMMARY_MAX_COMPLETION_TOKENS = env_int("SUMMARY_MAX_COMPLETION_TOKENS", 4_096)
+
+
+def context_window_tokens(model: str) -> int:
+    """The context window /qa budgets against for `model`.
+
+    `QA_CONTEXT_WINDOW_TOKENS` overrides the table. It exists for a model that is
+    not listed and for a provider tier whose per-request token limit is lower than
+    the model's window; either way the operator, not a guess, sets the number.
+    """
+    return env_int("QA_CONTEXT_WINDOW_TOKENS", _CONTEXT_WINDOWS.get(model, 0)) or (
+        DEFAULT_CONTEXT_WINDOW_TOKENS
+    )
+
+
+def supports_reasoning_effort(model: str) -> bool:
+    """Whether Groq accepts `reasoning_effort` for this model.
+
+    Groq's `reasoning_effort` parameter documents per-model value sets and says
+    "Values outside a model's supported set are rejected with a 400". The two
+    gpt-oss models accept low, medium and high (default medium). Anything else
+    is not sent the parameter, because a 400 here would take /qa down for an
+    operator who set `GROQ_MODEL` to a model that has no such knob.
+    """
+    return model in ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+
+
 def whisper_model_id() -> str:
     """The Whisper size this service loads."""
     return env_str("WHISPER_MODEL") or DEFAULT_WHISPER_MODEL
@@ -195,6 +249,33 @@ MAX_VIDEO_DURATION_S = env_int("MAX_VIDEO_DURATION_S", 45 * 60)
 # Checked against the file on disk before it is read into memory. A video that
 # reports no duration still cannot blow the process up.
 MAX_AUDIO_BYTES = env_int("MAX_AUDIO_BYTES", 96 * 1024 * 1024)
+
+# ── Admission control for /process ────────────────────────────────────────────
+#
+# See `app/admission.py` for the reasoning and the arithmetic. In short: sync
+# handlers share anyio's default limiter of 40 threads, and `/process` holds one
+# for minutes, so it is capped well below the pool.
+THREADPOOL_THREADS = 40
+PROCESS_MAX_CONCURRENT = env_int("PROCESS_MAX_CONCURRENT", 8)
+PROCESS_MAX_PER_USER = env_int("PROCESS_MAX_PER_USER", 2)
+# Sent as `Retry-After` on a 429. A /process call takes minutes, so retrying in
+# a second would only be refused again.
+PROCESS_RETRY_AFTER_S = env_int("PROCESS_RETRY_AFTER_S", 30)
+
+# A refused configuration rather than a clamped one: an operator who set 30 should
+# be told it cannot be honoured, not left believing /process has 30 slots while
+# /qa quietly starves.
+if not 1 <= PROCESS_MAX_CONCURRENT <= THREADPOOL_THREADS // 2:
+    raise ValueError(
+        f"PROCESS_MAX_CONCURRENT must be between 1 and {THREADPOOL_THREADS // 2} "
+        f"(half the {THREADPOOL_THREADS}-thread pool, so /qa and /status keep the rest) "
+        f"— received {PROCESS_MAX_CONCURRENT}."
+    )
+if not 1 <= PROCESS_MAX_PER_USER <= PROCESS_MAX_CONCURRENT:
+    raise ValueError(
+        f"PROCESS_MAX_PER_USER must be between 1 and PROCESS_MAX_CONCURRENT "
+        f"({PROCESS_MAX_CONCURRENT}) — received {PROCESS_MAX_PER_USER}."
+    )
 
 # ── Egress allowlist ──────────────────────────────────────────────────────────
 

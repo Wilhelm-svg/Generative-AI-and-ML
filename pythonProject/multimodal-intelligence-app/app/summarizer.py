@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import secrets
 
-from app.config import model_id
-from app.llm import classify_error, client, usage_from
+from app.config import SUMMARY_MAX_COMPLETION_TOKENS, model_id, supports_reasoning_effort
+from app.llm import classify_error, client, completion_text, usage_from
 from app.models import SummaryResult
 
 _SYSTEM_PROMPT = """You are a helpful assistant that summarizes video transcripts.
@@ -101,6 +101,7 @@ def summarize(transcript: str) -> SummaryResult:
     Raises:
         ModelConfigurationError: the model id or key is wrong; retrying will not help.
         ModelUnavailableError: transient provider failure.
+        ModelIncompleteError: the answer was cut off at the token limit, or empty.
         RuntimeError: the model returned output that does not meet the contract.
     """
     if not transcript or not transcript.strip():
@@ -117,11 +118,17 @@ def summarize(transcript: str) -> SummaryResult:
             # Deterministic: the same transcript should summarise the same way twice.
             temperature=0,
             response_format={"type": "json_object"},
+            max_completion_tokens=SUMMARY_MAX_COMPLETION_TOKENS,
+            # Sent only where Groq documents it; see `qa.answer`.
+            extra_body={"reasoning_effort": "medium"} if supports_reasoning_effort(model) else None,
         )
     except Exception as exc:
         raise classify_error(exc) from exc
 
-    raw = response.choices[0].message.content or ""
+    # A `length` finish is checked before parsing: JSON cut off mid-string would
+    # otherwise be reported as "invalid JSON", blaming the model's formatting
+    # for what was a token limit.
+    raw = completion_text(response)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:

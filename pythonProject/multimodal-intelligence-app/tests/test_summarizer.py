@@ -29,11 +29,18 @@ from hypothesis import strategies as st
 from app.llm import ModelConfigurationError, ModelUnavailableError
 
 
-def _completion(payload: object, *, tokens_in: int = 120, tokens_out: int = 60) -> MagicMock:
+def _completion(
+    payload: object,
+    *,
+    tokens_in: int = 120,
+    tokens_out: int = 60,
+    finish_reason: str = "stop",
+) -> MagicMock:
     message = MagicMock()
     message.content = payload if isinstance(payload, str) else json.dumps(payload)
     choice = MagicMock()
     choice.message = message
+    choice.finish_reason = finish_reason
     response = MagicMock()
     response.choices = [choice]
     response.usage = MagicMock(prompt_tokens=tokens_in, completion_tokens=tokens_out)
@@ -105,6 +112,33 @@ class TestAccepts:
 
         assert client.chat.completions.create.call_args.kwargs["temperature"] == 0
 
+    def test_bounds_the_completion_and_pins_reasoning_effort_on_gpt_oss(self) -> None:
+        from app.config import SUMMARY_MAX_COMPLETION_TOKENS
+        from app.summarizer import summarize
+
+        payload = {"summary": "s", "highlights": ["a", "b", "c"]}
+        with (
+            _patched(_completion(payload)) as client,
+            patch.dict("os.environ", {"GROQ_MODEL": "openai/gpt-oss-20b"}),
+        ):
+            summarize("a transcript")
+
+        kwargs = client.chat.completions.create.call_args.kwargs
+        assert kwargs["max_completion_tokens"] == SUMMARY_MAX_COMPLETION_TOKENS
+        assert kwargs["extra_body"] == {"reasoning_effort": "medium"}
+
+    def test_does_not_send_reasoning_effort_to_a_model_without_it(self) -> None:
+        from app.summarizer import summarize
+
+        payload = {"summary": "s", "highlights": ["a", "b", "c"]}
+        with (
+            _patched(_completion(payload)) as client,
+            patch.dict("os.environ", {"GROQ_MODEL": "llama-3.1-8b-instant"}),
+        ):
+            summarize("a transcript")
+
+        assert client.chat.completions.create.call_args.kwargs["extra_body"] is None
+
 
 class TestRefuses:
     @pytest.mark.parametrize("highlight_count", [0, 1, 2, 8, 20])
@@ -123,6 +157,37 @@ class TestRefuses:
             _patched(_completion("I'm afraid I can't do that.")),
             pytest.raises(RuntimeError, match="invalid JSON"),
         ):
+            summarize("a transcript")
+
+    def test_a_length_finish_is_reported_as_truncation_not_bad_json(self) -> None:
+        """JSON cut off mid-string used to read "invalid JSON", blaming the
+        model's formatting for what was the token limit."""
+        from app.llm import ModelIncompleteError
+        from app.summarizer import summarize
+
+        truncated = '{"summary": "The talk covers", "highl'
+        with (
+            _patched(_completion(truncated, finish_reason="length")),
+            pytest.raises(ModelIncompleteError, match="tokens"),
+        ):
+            summarize("a transcript")
+
+    def test_a_length_finish_is_refused_even_when_the_json_parses(self) -> None:
+        from app.llm import ModelIncompleteError
+        from app.summarizer import summarize
+
+        payload = {"summary": "s", "highlights": ["a", "b", "c"]}
+        with (
+            _patched(_completion(payload, finish_reason="length")),
+            pytest.raises(ModelIncompleteError),
+        ):
+            summarize("a transcript")
+
+    def test_empty_content_is_reported_as_empty(self) -> None:
+        from app.llm import ModelIncompleteError
+        from app.summarizer import summarize
+
+        with _patched(_completion("")), pytest.raises(ModelIncompleteError, match="empty"):
             summarize("a transcript")
 
     def test_rejects_empty_summary(self) -> None:

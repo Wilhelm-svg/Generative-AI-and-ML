@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 import yt_dlp
 
-from app.audio import AudioTooLargeError, extract_audio
+from app.audio import AudioTooLargeError, _allowed_extractors, extract_audio
 
 # ── fake yt-dlp ───────────────────────────────────────────────────────────────
 
@@ -32,6 +32,8 @@ def _ydl_factory(
     *,
     duration: float | None = 60.0,
     is_live: bool = False,
+    probe_type: str | None = "video",
+    raise_max_downloads: bool = True,
     download_error: Exception | None = None,
     download_returns_none: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
@@ -39,6 +41,12 @@ def _ydl_factory(
 
     The record is what makes "the duration cap runs before the download" an
     assertion rather than a hope.
+
+    `raise_max_downloads` defaults to True because real yt-dlp does it: with
+    `max_downloads=1` `process_info` ends in `check_max_downloads`, which raises
+    `MaxDownloadsReached` once the one file is written, and `extract_info` lets
+    it out. A fake that returned normally would pin a path production never takes.
+    `probe_type=None` leaves `_type` out, as a plain video's info dict may.
     """
     calls: dict[str, Any] = {"probe": 0, "download": 0, "opts": None}
 
@@ -58,7 +66,10 @@ def _ydl_factory(
         def extract_info(self, url: str, download: bool = False) -> dict[str, Any] | None:
             if not download:
                 calls["probe"] += 1
-                return {"id": "abc123", "duration": duration, "is_live": is_live}
+                info: dict[str, Any] = {"id": "abc123", "duration": duration, "is_live": is_live}
+                if probe_type is not None:
+                    info["_type"] = probe_type
+                return info
 
             calls["download"] += 1
             if download_error is not None:
@@ -68,6 +79,8 @@ def _ydl_factory(
                     handle.write(content)
             if download_returns_none:
                 return None
+            if raise_max_downloads:
+                raise yt_dlp.utils.MaxDownloadsReached("Maximum number of downloads reached")
             return {"id": "abc123", "duration": duration}
 
     return FakeYDL, calls
@@ -104,6 +117,96 @@ def test_sets_options_that_bound_the_download(patch_ydl: Any) -> None:
     assert opts["noplaylist"] is True
     assert opts["socket_timeout"] > 0
     assert opts["quiet"] is True
+
+
+def test_options_bound_playlists_and_downloads(patch_ydl: Any) -> None:
+    """`noplaylist` alone does nothing for a pure playlist or channel URL."""
+    calls = patch_ydl({"audio.mp3": b"data"})
+
+    extract_audio("https://www.youtube.com/watch?v=abc123")
+
+    opts = calls["opts"]
+    # Flat inside playlists: the probe lists, it does not extract every entry.
+    assert opts["extract_flat"] == "in_playlist"
+    assert opts["playlist_items"] == "1"
+    assert opts["max_downloads"] == 1
+
+
+def test_generic_extractor_is_not_allowed(patch_ydl: Any) -> None:
+    """The generic extractor claims any http(s) URL, so it must not be loadable."""
+    calls = patch_ydl({"audio.mp3": b"data"})
+
+    extract_audio("https://www.youtube.com/watch?v=abc123")
+
+    assert calls["opts"]["allowed_extractors"] == ["^youtube$"]
+
+
+def test_allowed_extractors_are_anchored_names_and_never_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Tab:
+        IE_NAME = "youtube:tab"
+
+        @classmethod
+        def suitable(cls, url: str) -> bool:
+            return True
+
+    class Other:
+        IE_NAME = "vimeo"
+
+        @classmethod
+        def suitable(cls, url: str) -> bool:
+            return False
+
+    class Generic:
+        IE_NAME = "generic"
+
+        @classmethod
+        def suitable(cls, url: str) -> bool:
+            return True
+
+    monkeypatch.setattr("app.audio.gen_extractor_classes", lambda: [Generic, Other, Tab])
+
+    assert _allowed_extractors("https://www.youtube.com/@x") == ["^youtube:tab$"]
+
+
+def test_a_tab_extractor_brings_in_its_sites_video_extractor_but_not_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`watch?v=...&list=...` is claimed by `youtube:tab`, which under `noplaylist`
+    returns the single video as a `url` result for `youtube`. yt-dlp's
+    `extract_info(ie_key=...)` only searches the allowed set, so `youtube` has to
+    be in it or the URL a user copies out of a playlist fails."""
+
+    def ie(name: str, suits: bool) -> Any:
+        class Fake:
+            IE_NAME = name
+
+            @classmethod
+            def suitable(cls, url: str) -> bool:
+                return suits
+
+        return Fake
+
+    monkeypatch.setattr(
+        "app.audio.gen_extractor_classes",
+        lambda: [ie("Generic", True), ie("youtube", False), ie("youtube:tab", True)],
+    )
+
+    assert _allowed_extractors("https://www.youtube.com/watch?v=a&list=b") == [
+        "^youtube$",
+        "^youtube:tab$",
+    ]
+
+
+def test_url_no_site_extractor_claims_is_refused_before_yt_dlp(patch_ydl: Any) -> None:
+    """With only `generic` left there is nothing safe to hand to yt-dlp."""
+    calls = patch_ydl({"audio.mp3": b"data"})
+
+    with pytest.raises(ValueError, match="extractor"):
+        extract_audio("https://media.example.test/clip")
+
+    assert calls["opts"] is None, "yt-dlp must not be constructed"
 
 
 # ── Input validation ──────────────────────────────────────────────────────────
@@ -155,12 +258,67 @@ def test_video_at_the_limit_is_allowed(patch_ydl: Any) -> None:
 
 
 @pytest.mark.parametrize("duration", [None, 0])
-def test_unknown_duration_still_downloads(patch_ydl: Any, duration: float | None) -> None:
-    """Live streams report no duration. The byte cap is what covers them."""
+def test_unknown_duration_is_refused_before_downloading(
+    patch_ydl: Any, duration: float | None
+) -> None:
+    """This used to download. The byte cap bounds one file, not the length of the
+    recording or the Whisper time spent on it, so an unknown duration is refused."""
     calls = patch_ydl({"audio.mp3": b"data"}, duration=duration)
 
-    assert extract_audio("https://www.youtube.com/watch?v=live") == b"data"
+    with pytest.raises(AudioTooLargeError, match="no duration"):
+        extract_audio("https://www.youtube.com/watch?v=live")
+
+    assert calls["probe"] == 1
+    assert calls["download"] == 0
+
+
+@pytest.mark.parametrize("probe_type", ["playlist", "multi_video", "url", "url_transparent"])
+def test_non_video_result_is_refused_before_downloading(patch_ydl: Any, probe_type: str) -> None:
+    calls = patch_ydl({"audio.mp3": b"data"}, probe_type=probe_type)
+
+    with pytest.raises(ValueError, match="single video"):
+        extract_audio("https://www.youtube.com/playlist?list=PL123")
+
+    assert calls["probe"] == 1
+    assert calls["download"] == 0, "a playlist must never reach the download"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.youtube.com/playlist?list=PLabc",
+        "https://www.youtube.com/@somechannel/videos",
+        "https://www.youtube.com/channel/UCabc",
+    ],
+)
+def test_playlist_and_channel_urls_are_refused_not_expanded(patch_ydl: Any, url: str) -> None:
+    """Pure playlist and channel URLs are not stopped by `noplaylist`."""
+    calls = patch_ydl({"audio.mp3": b"data"}, probe_type="playlist", duration=None)
+
+    with pytest.raises(ValueError, match="playlist or channel"):
+        extract_audio(url)
+
+    assert calls["download"] == 0
+
+
+def test_missing_type_is_a_plain_video(patch_ydl: Any) -> None:
+    """yt-dlp's own default: `info_dict.get('_type', 'video')`."""
+    patch_ydl({"audio.mp3": b"data"}, probe_type=None)
+
+    assert extract_audio("https://www.youtube.com/watch?v=x") == b"data"
+
+
+def test_max_downloads_reached_is_the_success_path(patch_ydl: Any) -> None:
+    calls = patch_ydl({"audio.mp3": b"data"}, raise_max_downloads=True)
+
+    assert extract_audio("https://www.youtube.com/watch?v=x") == b"data"
     assert calls["download"] == 1
+
+
+def test_normal_return_from_download_still_works(patch_ydl: Any) -> None:
+    patch_ydl({"audio.mp3": b"data"}, raise_max_downloads=False)
+
+    assert extract_audio("https://www.youtube.com/watch?v=x") == b"data"
 
 
 def test_oversized_audio_is_refused_before_being_read(patch_ydl: Any) -> None:
@@ -241,7 +399,7 @@ def test_extractor_error_becomes_value_error(patch_ydl: Any) -> None:
 
 
 def test_missing_info_becomes_value_error(patch_ydl: Any) -> None:
-    patch_ydl({"audio.mp3": b"data"}, download_returns_none=True)
+    patch_ydl({"audio.mp3": b"data"}, download_returns_none=True, raise_max_downloads=False)
 
     with pytest.raises(ValueError, match="Could not retrieve video info"):
         extract_audio("https://www.youtube.com/watch?v=x")

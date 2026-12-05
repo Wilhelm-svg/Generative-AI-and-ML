@@ -87,6 +87,9 @@ UNSAFE_INPUT = "unsafe_input"
 PAYLOAD_TOO_LARGE = "payload_too_large"
 RATE_LIMITED = "rate_limited"
 UPSTREAM_UNAVAILABLE = "upstream_unavailable"
+# The model answered, but cut off at the token limit or with nothing. Not a
+# refusal, and not worth retrying unchanged.
+UPSTREAM_INCOMPLETE = "upstream_incomplete"
 DATABASE_UNAVAILABLE = "database_unavailable"
 TRANSCRIPTION_FAILED = "transcription_failed"
 AUDIO_EXTRACTION_FAILED = "audio_extraction_failed"

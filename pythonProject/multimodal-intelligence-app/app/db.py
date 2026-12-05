@@ -40,7 +40,22 @@ from psycopg2.extras import Json
 from app.config import env_int, env_str
 
 _pool: pg_pool.ThreadedConnectionPool | None = None
+# One slot per pooled connection. psycopg2's `getconn` does not wait: with every
+# connection checked out it raises `PoolError("connection pool exhausted")` at
+# once. With forty request threads and eight connections that is ordinary load,
+# not a fault, and it surfaced as a 503 for a caller who only needed to queue for
+# a few milliseconds. Taking a slot first turns "exhausted" into "wait".
+_slots: threading.BoundedSemaphore | None = None
 _pool_lock = threading.Lock()
+
+
+class PoolTimeoutError(RuntimeError):
+    """No connection became free within `PG_POOL_TIMEOUT_MS`.
+
+    Callers already turn any database exception into 503
+    `database_unavailable`, so this needs no new handling. It is its own type so
+    a log line can tell "the pool was saturated" from "the database is down".
+    """
 
 
 def database_url() -> str | None:
@@ -64,18 +79,31 @@ def _statement_timeout_ms() -> int:
     return env_int("PG_STATEMENT_TIMEOUT_MS", 15_000)
 
 
+def _pool_timeout_ms() -> int:
+    """How long a request waits for a free connection before giving up.
+
+    Bounded because an unbounded wait just moves the pile-up from the pool to the
+    thread pool. Five seconds is longer than any statement should hold a
+    connection here (`PG_STATEMENT_TIMEOUT_MS` is 15s, and the statements are
+    single-row reads and inserts) and shorter than a client or probe will wait.
+    """
+    return env_int("PG_POOL_TIMEOUT_MS", 5_000)
+
+
 def get_pool() -> pg_pool.ThreadedConnectionPool | None:
     """The process-wide pool, created on first use. None when unconfigured."""
-    global _pool
+    global _pool, _slots
     url = database_url()
     if not url:
         return None
     if _pool is None:
         with _pool_lock:
             if _pool is None:
+                maxconn = env_int("PG_POOL_MAX", 8)
+                _slots = threading.BoundedSemaphore(maxconn)
                 _pool = pg_pool.ThreadedConnectionPool(
                     minconn=1,
-                    maxconn=env_int("PG_POOL_MAX", 8),
+                    maxconn=maxconn,
                     dsn=url,
                     options=f"-c statement_timeout={_statement_timeout_ms()}",
                 )
@@ -83,11 +111,12 @@ def get_pool() -> pg_pool.ThreadedConnectionPool | None:
 
 
 def close_pool() -> None:
-    global _pool
+    global _pool, _slots
     with _pool_lock:
         if _pool is not None:
             _pool.closeall()
             _pool = None
+            _slots = None
 
 
 @contextmanager
@@ -99,17 +128,25 @@ def connection() -> Iterator[Any]:
     from a slow query until the pool is empty.
     """
     current = get_pool()
-    if current is None:
+    slots = _slots
+    if current is None or slots is None:
         raise RuntimeError("DATABASE_URL is not configured")
-    conn = current.getconn()
+    if not slots.acquire(timeout=_pool_timeout_ms() / 1000):
+        raise PoolTimeoutError(f"No database connection became free within {_pool_timeout_ms()}ms.")
     try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+        conn = current.getconn()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            current.putconn(conn)
     finally:
-        current.putconn(conn)
+        # Released after the connection is back in the pool, so a waiter that
+        # wakes always finds one to take.
+        slots.release()
 
 
 def is_reachable() -> bool:

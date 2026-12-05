@@ -23,12 +23,14 @@ against columns that do not exist.
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from psycopg2 import pool as pg_pool
 
 from app import db
 
@@ -355,3 +357,167 @@ class TestLoadSessionScope:
         sql = cursor.execute.call_args[0][0]
         assert "user_id" not in sql
         assert cursor.execute.call_args[0][1] == ("s1",)
+
+
+# ── Pool: wait for a connection, with a bound ─────────────────────────────────
+
+
+class _FakePool:
+    """psycopg2's contract where it matters here: `getconn` never waits, and
+    raises `PoolError` the moment every connection is checked out."""
+
+    def __init__(self, maxconn: int) -> None:
+        self.maxconn = maxconn
+        self.checked_out = 0
+        self.getconn_calls = 0
+        self._lock = threading.Lock()
+
+    def getconn(self) -> MagicMock:
+        with self._lock:
+            self.getconn_calls += 1
+            if self.checked_out >= self.maxconn:
+                raise pg_pool.PoolError("connection pool exhausted")
+            self.checked_out += 1
+        return MagicMock()
+
+    def putconn(self, conn: Any) -> None:
+        with self._lock:
+            self.checked_out -= 1
+
+    def closeall(self) -> None:
+        return None
+
+
+class _WatchedSemaphore(threading.BoundedSemaphore):
+    """Counts `acquire` calls, so a test can know a thread has reached the wait
+    without sleeping and hoping."""
+
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self.attempts = threading.Semaphore(0)
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        self.attempts.release()
+        return super().acquire(blocking, timeout)
+
+
+@pytest.fixture
+def small_pool(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[_FakePool, _WatchedSemaphore]]:
+    """A one-connection pool installed where `db.connection` looks for it."""
+    pool = _FakePool(maxconn=1)
+    slots = _WatchedSemaphore(1)
+    monkeypatch.setattr(db, "_pool", pool)
+    monkeypatch.setattr(db, "_slots", slots)
+    yield pool, slots
+
+
+class TestPoolWaitsInsteadOfFailing:
+    def test_a_second_caller_waits_for_the_first_to_return_its_connection(
+        self,
+        small_pool: tuple[_FakePool, _WatchedSemaphore],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With the bare pool the second caller got `PoolError` immediately, which
+        the routes reported as a 503 for what was a few milliseconds of queueing."""
+        pool, slots = small_pool
+        monkeypatch.setenv("PG_POOL_TIMEOUT_MS", "10000")
+        holding = threading.Event()
+        release = threading.Event()
+        outcome: list[object] = []
+
+        def holder() -> None:
+            with db.connection():
+                holding.set()
+                release.wait(timeout=10)
+
+        def waiter() -> None:
+            try:
+                with db.connection():
+                    outcome.append("served")
+            except Exception as exc:
+                outcome.append(exc)
+
+        first = threading.Thread(target=holder)
+        first.start()
+        assert holding.wait(timeout=10)
+
+        second = threading.Thread(target=waiter)
+        second.start()
+        # One attempt from the holder, one from the waiter. The waiter cannot
+        # get past `acquire` until the holder releases, so what is asserted
+        # next does not depend on how fast either thread runs.
+        for _ in range(2):
+            assert slots.attempts.acquire(timeout=10)
+        assert outcome == []
+        assert pool.getconn_calls == 1, "the waiter must not have touched the pool"
+
+        release.set()
+        first.join(timeout=10)
+        second.join(timeout=10)
+
+        assert outcome == ["served"]
+        assert pool.getconn_calls == 2
+        assert pool.checked_out == 0
+
+    def test_a_caller_that_waits_too_long_gets_a_pool_timeout(
+        self,
+        small_pool: tuple[_FakePool, _WatchedSemaphore],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pool, _ = small_pool
+        monkeypatch.setenv("PG_POOL_TIMEOUT_MS", "50")
+
+        with db.connection():
+            with pytest.raises(db.PoolTimeoutError, match="50ms"), db.connection():
+                pass
+            assert pool.getconn_calls == 1, "a timed-out caller must not reach the pool"
+
+        # Nothing leaked: the connection came back and the slot with it.
+        with db.connection():
+            pass
+        assert pool.checked_out == 0
+
+    def test_a_pool_timeout_is_a_runtime_error_so_callers_turn_it_into_503(self) -> None:
+        assert issubclass(db.PoolTimeoutError, RuntimeError)
+
+    def test_the_slot_is_released_when_getconn_itself_fails(
+        self, small_pool: tuple[_FakePool, _WatchedSemaphore], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pool, _ = small_pool
+        monkeypatch.setenv("PG_POOL_TIMEOUT_MS", "50")
+        real_getconn = pool.getconn
+        failures = iter([OSError("connection refused")])
+
+        def flaky() -> MagicMock:
+            error = next(failures, None)
+            if error is not None:
+                raise error
+            return real_getconn()
+
+        monkeypatch.setattr(pool, "getconn", flaky)
+
+        with pytest.raises(OSError), db.connection():
+            pass
+        # A leaked slot would make this a PoolTimeoutError.
+        with db.connection():
+            pass
+
+    def test_the_timeout_has_a_default_and_is_overridable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("PG_POOL_TIMEOUT_MS", raising=False)
+        assert db._pool_timeout_ms() == 5_000
+        monkeypatch.setenv("PG_POOL_TIMEOUT_MS", "250")
+        assert db._pool_timeout_ms() == 250
+
+    def test_a_pool_timeout_reaches_the_client_as_503_database_unavailable(
+        self, client: Any, user_token: str
+    ) -> None:
+        with patch("app.main.db.load_session", side_effect=db.PoolTimeoutError("busy")):
+            response = client.post(
+                "/qa",
+                json={"session_id": "s", "question": "what?"},
+                headers={"Authorization": f"Bearer {user_token}"},
+            )
+        assert response.status_code == 503
+        assert response.json()["code"] == "database_unavailable"

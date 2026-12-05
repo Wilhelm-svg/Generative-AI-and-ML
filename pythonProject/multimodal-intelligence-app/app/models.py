@@ -48,6 +48,13 @@ class QAResponse:
     # so a caller can tell whether semantic retrieval actually ran, rather than
     # assuming it did because they asked for it.
     retrieval: str = "full-transcript"
+    # What the model was actually shown: "full" is the whole transcript, and
+    # "retrieval" is the top-ranked chunks only. Separate from `retrieval` because
+    # that field names the mechanism and this one names the consequence: a caller
+    # who sees "retrieval" knows an answer about a passage that was not retrieved
+    # would have come back as not found. Selected automatically when the
+    # transcript exceeds the token budget, or when the caller asked for embeddings.
+    context_mode: str = "full"
 
 
 @dataclass

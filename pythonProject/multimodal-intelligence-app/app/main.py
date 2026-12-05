@@ -38,9 +38,10 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import db
+from app.admission import AdmissionDenied, process_admission
 from app.audio import AudioTooLargeError, extract_audio
-from app.auth import authorize, generate_token, token_endpoint_enabled
-from app.config import MAX_BODY_BYTES, model_id
+from app.auth import Principal, authorize, generate_token, token_endpoint_enabled
+from app.config import MAX_BODY_BYTES, PROCESS_RETRY_AFTER_S, model_id
 from app.embeddings import describe as describe_embedder
 from app.errors import (
     AUDIO_EXTRACTION_FAILED,
@@ -51,12 +52,14 @@ from app.errors import (
     METHOD_NOT_ALLOWED,
     NOT_FOUND,
     PAYLOAD_TOO_LARGE,
+    RATE_LIMITED,
     TRANSCRIPTION_FAILED,
+    UPSTREAM_INCOMPLETE,
     UPSTREAM_UNAVAILABLE,
     ApiError,
     json_error,
 )
-from app.llm import ModelConfigurationError, ModelUnavailableError
+from app.llm import ModelConfigurationError, ModelIncompleteError, ModelUnavailableError
 from app.models import QAResponse
 from app.qa import answer
 from app.security import (
@@ -385,6 +388,30 @@ def process_video(
     url = validate_video_url(req.url)
     _screen_or_refuse(url, field="url", user_id=principal.user_id)
 
+    # Admission is decided here, after the cheap refusals and before any work, and
+    # never waits: a full service answers 429 at once rather than parking another
+    # thread. See app/admission.py for why the limit is well below the pool size.
+    try:
+        with process_admission.slot(principal.user_id):
+            return _process_admitted(url, request, principal, started)
+    except AdmissionDenied as exc:
+        raise ApiError(
+            429,
+            RATE_LIMITED,
+            (
+                "You have too many videos processing; wait for one to finish."
+                if exc.scope == "user"
+                else "The service is processing as many videos as it can; try again shortly."
+            ),
+            headers={"Retry-After": str(PROCESS_RETRY_AFTER_S)},
+            cause=exc,
+        ) from exc
+
+
+def _process_admitted(
+    url: str, request: Request, principal: Principal, started: float
+) -> dict[str, Any]:
+    """The download, transcription, summary and persistence for one admitted call."""
     try:
         audio_bytes = extract_audio(url)
     except AudioTooLargeError as exc:
@@ -415,6 +442,8 @@ def process_video(
         raise ApiError(503, UPSTREAM_UNAVAILABLE, str(exc), cause=exc) from exc
     except ModelUnavailableError as exc:
         raise ApiError(503, UPSTREAM_UNAVAILABLE, str(exc), cause=exc) from exc
+    except ModelIncompleteError as exc:
+        raise ApiError(502, UPSTREAM_INCOMPLETE, str(exc), cause=exc) from exc
     except RuntimeError as exc:
         raise ApiError(
             502, UPSTREAM_UNAVAILABLE, "The model returned an unusable summary", cause=exc
@@ -502,6 +531,11 @@ def qa(
         )
     except (ModelConfigurationError, ModelUnavailableError) as exc:
         raise ApiError(503, UPSTREAM_UNAVAILABLE, str(exc), cause=exc) from exc
+    except ModelIncompleteError as exc:
+        # 502, not a `found: false`: an answer cut off at the token limit is a
+        # failed call, and reporting it as a refusal is what made a reasoning
+        # model that ran out of tokens look like a correct NOT_FOUND.
+        raise ApiError(502, UPSTREAM_INCOMPLETE, str(exc), cause=exc) from exc
 
     _record(request, "/qa", principal.user_id, started, "success", usage=response.usage)
 
@@ -509,6 +543,7 @@ def qa(
         "answer": response.answer,
         "found": response.found,
         "retrieval": response.retrieval,
+        "contextMode": response.context_mode,
         "usage": _usage_body(response.usage),
     }
 

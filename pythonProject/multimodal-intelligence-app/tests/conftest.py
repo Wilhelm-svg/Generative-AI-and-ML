@@ -60,12 +60,39 @@ if "yt_dlp" not in sys.modules:
     class _ExtractorError(Exception):
         pass
 
+    class _MaxDownloadsReached(Exception):
+        pass
+
     utils = types.ModuleType("yt_dlp.utils")
     utils.DownloadError = _DownloadError  # type: ignore[attr-defined]
     utils.ExtractorError = _ExtractorError  # type: ignore[attr-defined]
+    utils.MaxDownloadsReached = _MaxDownloadsReached  # type: ignore[attr-defined]
     sys.modules["yt_dlp.utils"] = utils
     yt_dlp_stub.utils = utils  # type: ignore[attr-defined]
     yt_dlp_stub.YoutubeDL = MagicMock()  # type: ignore[attr-defined]
+
+    class _YoutubeIE:
+        """The shape of a site extractor: a name and a URL predicate."""
+
+        IE_NAME = "youtube"
+
+        @classmethod
+        def suitable(cls, url: str) -> bool:
+            return "youtube.com/" in url or "youtu.be/" in url
+
+    class _GenericIE:
+        """Claims every URL, as the real generic extractor does."""
+
+        IE_NAME = "generic"
+
+        @classmethod
+        def suitable(cls, url: str) -> bool:
+            return True
+
+    extractor = types.ModuleType("yt_dlp.extractor")
+    extractor.gen_extractor_classes = lambda: [_YoutubeIE, _GenericIE]  # type: ignore[attr-defined]
+    sys.modules["yt_dlp.extractor"] = extractor
+    yt_dlp_stub.extractor = extractor  # type: ignore[attr-defined]
 
 
 @pytest.fixture

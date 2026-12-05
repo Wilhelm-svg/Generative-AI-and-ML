@@ -2,15 +2,36 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 
-from app.config import model_id
+from app.config import (
+    QA_MAX_COMPLETION_TOKENS,
+    QA_PROMPT_ALLOWANCE_TOKENS,
+    context_window_tokens,
+    model_id,
+    supports_reasoning_effort,
+)
 from app.embeddings import cosine_similarity, embed, embed_batch
-from app.llm import classify_error, client, usage_from
+from app.llm import classify_error, client, completion_text, usage_from
 from app.models import QAResponse
 
 _CHUNK_SIZE = 500
 _TOP_K = 3
+
+# The whole answer is the sentinel, give or take punctuation and markdown: the
+# model has been seen to write `NOT_FOUND.` and `**NOT_FOUND**`, and an exact
+# string compare turned each into a "found" answer that said NOT_FOUND to the
+# caller. `\W` does not match `_`, so the sentinel's own underscore is safe. It
+# is a whole-answer match on purpose: an answer that merely *mentions* NOT_FOUND
+# in a sentence is not a refusal.
+_NOT_FOUND = re.compile(r"^\W*NOT_FOUND\W*$", re.IGNORECASE)
+
+# No tokenizer is installed, so tokens are estimated at 3 characters each. English
+# averages nearer 4, and numbers and names run lower, so this over-counts, which is
+# the safe direction for a budget: the cost of being wrong is retrieving when the
+# transcript would have fitted, not an oversized request.
+_CHARS_PER_TOKEN = 3
 
 _SYSTEM = """You are a helpful assistant that answers questions about video content.
 Answer ONLY based on the provided transcript context.
@@ -59,6 +80,21 @@ def _vector_search(question: str, chunks: list[str], top_k: int = _TOP_K) -> lis
     return [chunk for _, chunk in scored[:top_k]]
 
 
+def _estimate_tokens(text: str) -> int:
+    return -(-len(text) // _CHARS_PER_TOKEN)
+
+
+def transcript_budget_tokens(model: str) -> int:
+    """Tokens of transcript that can be sent whole: window minus prompt and answer.
+
+    The answer allowance is `QA_MAX_COMPLETION_TOKENS` because that is the most
+    the provider may generate, and it counts against the same window.
+    """
+    return max(
+        0, context_window_tokens(model) - QA_PROMPT_ALLOWANCE_TOKENS - QA_MAX_COMPLETION_TOKENS
+    )
+
+
 def _build_prompt(context: str, question: str) -> str:
     """Delimit the transcript with a nonce and put the caller's question last.
 
@@ -96,14 +132,23 @@ def answer(question: str, transcript: str, use_embeddings: bool = False) -> QARe
     if not transcript or not transcript.strip():
         return QAResponse(answer="", found=False)
 
-    if use_embeddings:
-        context = "\n\n".join(_vector_search(question, _chunk_text(transcript)))
-        retrieval = "vector-search"
-    else:
-        context = " ".join(transcript.split()[:4000])
-        retrieval = "full-transcript"
-
     model = model_id()
+    full_text = " ".join(transcript.split())
+
+    # The transcript goes in whole whenever it fits. It used to be cut to its
+    # first 4,000 words without saying so, so a question about the end of a
+    # 45-minute video got NOT_FOUND, which the evaluation harness scored as a
+    # correct refusal. Only when it cannot fit is it retrieved from in chunks.
+    fits = _estimate_tokens(full_text) <= transcript_budget_tokens(model)
+    if use_embeddings or not fits:
+        context = "\n\n".join(_vector_search(question, _chunk_text(full_text)))
+        retrieval = "vector-search"
+        context_mode = "retrieval"
+    else:
+        context = full_text
+        retrieval = "full-transcript"
+        context_mode = "full"
+
     try:
         response = client().chat.completions.create(
             model=model,
@@ -112,19 +157,28 @@ def answer(question: str, transcript: str, use_embeddings: bool = False) -> QARe
                 {"role": "user", "content": _build_prompt(context, question)},
             ],
             temperature=0,
-            max_tokens=512,
+            max_completion_tokens=QA_MAX_COMPLETION_TOKENS,
+            # Sent only where Groq documents it: other models reject it with a
+            # 400. Pinned to the provider default (medium) so a change of default
+            # cannot silently change what this endpoint costs.
+            extra_body={"reasoning_effort": "medium"} if supports_reasoning_effort(model) else None,
         )
     except Exception as exc:
         raise classify_error(exc) from exc
 
     usage = usage_from(response, model)
-    raw = (response.choices[0].message.content or "").strip()
+    # Raises ModelIncompleteError for a `length` finish or empty content. Neither
+    # is a refusal, and both used to be reported as one.
+    raw = completion_text(response)
 
-    if not raw or raw == "NOT_FOUND":
+    if _NOT_FOUND.match(raw):
         return QAResponse(
             answer="The answer is not available in the video.",
             found=False,
             usage=usage,
             retrieval=retrieval,
+            context_mode=context_mode,
         )
-    return QAResponse(answer=raw, found=True, usage=usage, retrieval=retrieval)
+    return QAResponse(
+        answer=raw, found=True, usage=usage, retrieval=retrieval, context_mode=context_mode
+    )
