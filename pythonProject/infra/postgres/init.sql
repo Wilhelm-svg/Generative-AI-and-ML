@@ -296,6 +296,13 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT 'unknown
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_pipeline ON jobs(pipeline, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_job_id ON jobs(job_id);
+-- Earliest time a retried job may be claimed. Added after the fact, so an
+-- idempotent ALTER like `user_id` above. A failed attempt used to be re-queued
+-- immediately, so a 429 burned every attempt inside one rate-limit window; the
+-- delay lives in the row rather than in a timer so a restart cannot lose it.
+-- NULL means "eligible now".
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS run_after TIMESTAMPTZ;
+
 -- Serves the per-caller listing, which is the only way a tenant reads its jobs.
 CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at DESC);
 -- Serves the worker's claim and the stalled-job sweep, both of which filter on
@@ -390,6 +397,13 @@ CREATE INDEX IF NOT EXISTS idx_predictions_prediction_id ON predictions(predicti
 CREATE INDEX IF NOT EXISTS idx_predictions_created ON predictions(created_at DESC);
 -- Supports the tenant-scoped listing, which is the common read.
 CREATE INDEX IF NOT EXISTS idx_predictions_user ON predictions(user_id, created_at DESC);
+-- Keyset pagination for GET /predictions: ordered by (created_at, prediction_id)
+-- descending, with the tie-break in the "C" collation to match the query. One
+-- index for the admin (unscoped) listing, one for the per-owner listing.
+CREATE INDEX IF NOT EXISTS idx_predictions_keyset
+  ON predictions(created_at DESC, prediction_id COLLATE "C" DESC);
+CREATE INDEX IF NOT EXISTS idx_predictions_user_keyset
+  ON predictions(user_id, created_at DESC, prediction_id COLLATE "C" DESC);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- SEED DATA
