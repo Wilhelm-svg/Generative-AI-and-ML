@@ -1,0 +1,181 @@
+{
+ "generatedBy": "train_model.py",
+ "modelHash": "96a61d4da3757eee302d46493ff8bffad834459cefb999275b318960fd0f3bc0",
+ "data": {
+  "url": "https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/1fd6fd70906479be1712e64cfc0ea89f58466629/data/Telco-Customer-Churn.csv",
+  "sha256": "16320c9c1ec72448db59aa0a26a0b95401046bef5d02fd3aeb906448e3055e91",
+  "rows": 7043
+ },
+ "split": {
+  "testSize": 0.3,
+  "randomState": 42,
+  "stratify": "Churn",
+  "trainRows": 4930,
+  "testRows": 2113
+ },
+ "thresholdSelection": "TunedThresholdClassifierCV(scoring='f1', 5-fold stratified, 161-point grid 0.10-0.90, refit=True) on the training split",
+ "searchBudget": {
+  "trialsBase": 30,
+  "trialsMeta": 20
+ },
+ "servedLogisticRegression": {
+  "C": 0.007099,
+  "threshold": 0.335,
+  "train": {
+   "split": "In-sample (train)",
+   "accuracy": 0.7876,
+   "auc": 0.8534,
+   "avg_prec": 0.678,
+   "brier": 0.1315,
+   "f1": 0.6438,
+   "precision": 0.58,
+   "recall": 0.7232,
+   "cm": [
+    [
+     2937,
+     685
+    ],
+    [
+     362,
+     946
+    ]
+   ]
+  },
+  "test": {
+   "split": "Out-of-sample (test)",
+   "accuracy": 0.7747,
+   "auc": 0.8497,
+   "avg_prec": 0.6696,
+   "brier": 0.1335,
+   "f1": 0.6333,
+   "precision": 0.5577,
+   "recall": 0.7326,
+   "cm": [
+    [
+     1226,
+     326
+    ],
+    [
+     150,
+     411
+    ]
+   ]
+  }
+ },
+ "benchmarkEnsemble": {
+  "threshold": 0.29,
+  "train": {
+   "split": "In-sample (train)",
+   "accuracy": 0.8065,
+   "auc": 0.882,
+   "avg_prec": 0.7334,
+   "brier": 0.1385,
+   "f1": 0.6697,
+   "precision": 0.612,
+   "recall": 0.7393,
+   "cm": [
+    [
+     3009,
+     613
+    ],
+    [
+     341,
+     967
+    ]
+   ]
+  },
+  "test": {
+   "split": "Out-of-sample (test)",
+   "accuracy": 0.7814,
+   "auc": 0.8465,
+   "avg_prec": 0.6577,
+   "brier": 0.1475,
+   "f1": 0.6356,
+   "precision": 0.57,
+   "recall": 0.7184,
+   "cm": [
+    [
+     1248,
+     304
+    ],
+    [
+     158,
+     403
+    ]
+   ]
+  }
+ },
+ "pairedEnsembleMinusLogReg": {
+  "method": "paired percentile bootstrap, delta = ensemble - logistic regression",
+  "iterations": 2000,
+  "seed": 42,
+  "rows": 2113,
+  "auc": {
+   "delta": -0.0031,
+   "ci95": [
+    -0.0078,
+    0.0012
+   ],
+   "verdict": "no detectable difference (CI includes 0)"
+  },
+  "brier": {
+   "delta": 0.014,
+   "ci95": [
+    0.0104,
+    0.0178
+   ],
+   "verdict": "logistic regression better"
+  }
+ },
+ "tenureBandProbe": {
+  "folds": [
+   {
+    "fold": 1,
+    "train_size": 2012,
+    "test_size": 1006,
+    "test_churn_rate": 0.3071570576540755,
+    "auc": 0.6576
+   },
+   {
+    "fold": 2,
+    "train_size": 3018,
+    "test_size": 1006,
+    "test_churn_rate": 0.21570576540755468,
+    "auc": 0.5011
+   },
+   {
+    "fold": 3,
+    "train_size": 4024,
+    "test_size": 1006,
+    "test_churn_rate": 0.18588469184890655,
+    "auc": 0.4951
+   },
+   {
+    "fold": 4,
+    "train_size": 5030,
+    "test_size": 1006,
+    "test_churn_rate": 0.1172962226640159,
+    "auc": 0.3431
+   },
+   {
+    "fold": 5,
+    "train_size": 6036,
+    "test_size": 1006,
+    "test_churn_rate": 0.05666003976143141,
+    "auc": 0.3101
+   }
+  ],
+  "mean_auc": 0.4614,
+  "std_auc": 0.125
+ },
+ "libraries": {
+  "python": "3.11.16",
+  "numpy": "2.4.6",
+  "pandas": "3.1.2",
+  "scikit-learn": "1.9.1",
+  "scipy": "1.17.1",
+  "xgboost": "3.2.0",
+  "lightgbm": "4.7.0",
+  "optuna": "5.1.0"
+ }
+}

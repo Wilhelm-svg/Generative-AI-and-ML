@@ -33,8 +33,8 @@ makes every number it prints contingent on a URL staying up and staying
 identical, which is not a property to hang a CI gate on. Committing the holdout
 makes `npm run evaluate` hermetic, deterministic and reviewable in a diff.
 
-Requires: pandas, scikit-learn (already needed by train_model.py). Needs network
-access once, to fetch the source CSV.
+Requires the locked requirements.txt (make-fixture.ps1 installs it with
+--require-hashes). Needs network access once, to fetch the pinned source CSV.
 """
 
 from __future__ import annotations
@@ -54,8 +54,10 @@ sys.path.insert(0, SERVICE_ROOT)
 
 # Imported, not copied — see the docstring. train_model guards its pipeline
 # behind `if __name__ == "__main__"`, so importing it is cheap and side-effect
-# free apart from the warning filters it installs at module scope.
+# free apart from the warning filter it installs at module scope (pandas
+# ChainedAssignmentError becomes an error).
 from train_model import (  # noqa: E402
+    DATA_SHA256,
     DATA_URL,
     RANDOM_STATE,
     REQUIRED_FIELDS,
@@ -190,7 +192,12 @@ def main() -> None:
             },
             "holdoutRows": len(cases),
             "baseRate": round(base_rate, 6),
+            # The CSV file's own digest, verified by load_data before use.
+            "sourceFileSha256": DATA_SHA256,
             "modelVersion": read_engine_constant("MODEL_VERSION"),
+            # The model's identity. scripts/evaluate.mjs refuses to score this
+            # fixture against an engine whose recomputed hash differs.
+            "modelHash": read_engine_constant("MODEL_HASH"),
             "note": (
                 "Every row of the 30% stratified test split — not a sample, so "
                 "there is no sampling parameter to justify. Labels are the "
@@ -211,6 +218,7 @@ def main() -> None:
     size_kb = os.path.getsize(FIXTURE_PATH) / 1024
     print(f"  Churn base rate: {base_rate:.4f}")
     print(f"  Model version:   {fixture['provenance']['modelVersion'] or '(unread)'}")
+    print(f"  Model hash:      {fixture['provenance']['modelHash'] or '(unread)'}")
     print(f"  Written: {FIXTURE_PATH} ({size_kb:.0f} KB)")
     print("\nNext: npm run build && npm run evaluate")
 

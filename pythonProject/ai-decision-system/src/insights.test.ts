@@ -101,26 +101,37 @@ describe("generateInsights", () => {
    * does not produce, so this insight was unreachable with real data — and
    * invisible to a suite whose fixtures used the same wrong spelling.
    */
-  it("reports the high-confidence churn rate, which was previously unreachable", () => {
+  it("reports the high churn-probability rate, which was previously unreachable", () => {
     const predictions = [
       ...Array.from({ length: 5 }, () => makePrediction(CHURN, 0.9)),
       ...Array.from({ length: 5 }, () => makePrediction(NO_CHURN, 0.1)),
     ];
     const statements = generateInsights(predictions).map((insight) => insight.statement);
 
-    expect(statements.some((statement) => statement.includes("high-confidence churn risk"))).toBe(
-      true,
-    );
+    expect(statements.some((statement) => statement.includes("high churn risk"))).toBe(true);
     expect(statements.some((statement) => statement.includes("50%"))).toBe(true);
   });
 
-  it("omits the high-confidence insight when no prediction qualifies", () => {
+  it("omits the high churn-probability insight when no prediction qualifies", () => {
     // The complement of the test above: the insight appears because the data
     // warrants it, not unconditionally.
     const predictions = Array.from({ length: 10 }, () => makePrediction(CHURN, 0.6));
     const statements = generateInsights(predictions).map((insight) => insight.statement);
 
-    expect(statements.some((statement) => statement.includes("high-confidence churn risk"))).toBe(
+    expect(statements.some((statement) => statement.includes("high churn risk"))).toBe(false);
+  });
+
+  it("describes the stored value as a churn probability, not as confidence in the label", () => {
+    // `confidence` is P(churn) even on "No Churn" rows. Ten "No Churn" rows at
+    // 0.1 are ten customers with a 10% churn probability; calling that "10%
+    // confidence" would say the model doubts its own "No Churn" answers.
+    const predictions = Array.from({ length: 10 }, () => makePrediction(NO_CHURN, 0.1));
+    const statements = generateInsights(predictions).map((insight) => insight.statement);
+
+    expect(statements).toContain(
+      "Average predicted churn probability across all records is 10.0%.",
+    );
+    expect(statements.some((statement) => statement.toLowerCase().includes("confidence"))).toBe(
       false,
     );
   });

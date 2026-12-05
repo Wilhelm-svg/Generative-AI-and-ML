@@ -1,8 +1,8 @@
 {
  "provenance": {
   "generatedBy": "scripts/export_holdout.py",
-  "generatedAt": "2026-10-02T14:52:29+00:00",
-  "sourceUrl": "https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/master/data/Telco-Customer-Churn.csv",
+  "generatedAt": "2026-12-05T13:22:48+00:00",
+  "sourceUrl": "https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/1fd6fd70906479be1712e64cfc0ea89f58466629/data/Telco-Customer-Churn.csv",
   "sourceSha256": "a0ea74c48c1063be89a73ce3fb868593604c0129f2bf581934f04983d728b3b5",
   "sourceRows": 7043,
   "rowsAfterCleaning": 7043,
@@ -15,7 +15,9 @@
   },
   "holdoutRows": 2113,
   "baseRate": 0.265499,
-  "modelVersion": "churn-logreg-55f-thr0.3300",
+  "sourceFileSha256": "16320c9c1ec72448db59aa0a26a0b95401046bef5d02fd3aeb906448e3055e91",
+  "modelVersion": "churn-logreg-55f-thr0.3350-96a61d4da375",
+  "modelHash": "96a61d4da3757eee302d46493ff8bffad834459cefb999275b318960fd0f3bc0",
   "note": "Every row of the 30% stratified test split \u2014 not a sample, so there is no sampling parameter to justify. Labels are the dataset's own Churn values. Re-run this script after any retrain: a new split can move rows from test into train, and a stale fixture would report training performance as holdout performance."
  },
  "cases": [

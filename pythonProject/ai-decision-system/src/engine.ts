@@ -27,35 +27,14 @@
  *
  * ── WHY THE SIMPLE MODEL IS THE ONE THAT SHIPS ──────────────────────────────
  *
- * Not because the ensemble was too awkward to serve — because it does not beat
- * this model. Both scored on the same held-out rows, through the same metric
- * code, each at its own F1-optimal threshold:
- *
- *                          ensemble    this model
- *   Threshold-independent (these decide it):
- *     ROC AUC              0.8470      0.8495
- *     PR-AUC               0.6610      0.6690
- *     Brier                0.1804      0.1337
- *   At each model's own operating point:
- *     F1                   0.6163      0.6355
- *     Precision            0.5944      0.5570
- *     Recall               0.6399      0.7398
- *     Accuracy             0.7885      0.7747
- *
- * The split matters. Precision, recall, accuracy and F1 move when a threshold
- * moves, and these two models sit at different operating points by
- * construction, so they describe a choice as much as a capability. ROC AUC and
- * PR-AUC cannot be changed by thresholding, and the Brier score is a proper
- * scoring rule over the probabilities themselves — those are the comparison,
- * and this model is ahead on all three.
- *
- * So a stacked ensemble of XGBoost, LightGBM and a random forest, tuned over
- * 110 Optuna trials, does not out-rank a 55-weight dot product on this dataset.
- * The ensemble is therefore kept as a benchmark rather than a candidate: it is
- * what makes "we ship a logistic regression" a measured decision instead of a
- * preference. Where it leads on precision and accuracy, that is its higher
- * threshold — it predicts churn less often, so it is right more often when it
- * does and misses more churners.
+ * train_model.py scores both models on the same held-out rows and writes the
+ * comparison — ROC AUC and Brier differences with a paired bootstrap 95% CI —
+ * to training-report.json, not here. This file is the served artefact, and its
+ * bytes depend only on the served model; the benchmark's numbers belong to a
+ * different model and are kept out so a retrain of the ensemble cannot change
+ * them. Both models are fitted unweighted and both thresholds are chosen out of
+ * fold, so the comparison is between architectures rather than between a
+ * prior-shifted model and a calibrated one.
  *
  * Shipping this model also buys two things the ensemble cannot. The attribution
  * is exact — each feature's contribution is precisely wᵢ·(xᵢ−μᵢ)/σᵢ, not an
@@ -70,21 +49,21 @@
  *      quoted for it belonged to something else. Both models are now scored
  *      above, and `scripts/evaluate.mjs` independently scores *this file*
  *      through its compiled public API against a committed holdout.
- *   2. Its threshold belonged to another model. The shipped value was
- *      F1-maximised on the *stack's* validation probabilities and then applied
- *      here. It is now chosen on this model's own validation predictions —
- *      0.3300 — from a split carved out of the training data, so the
- *      holdout stays out-of-sample.
+ *   2. Its threshold belonged to another model, and then to rows the model
+ *      had been fitted on. It was first F1-maximised on the *stack's*
+ *      probabilities, then on this model's own predictions for a validation
+ *      split that was a subset of its training rows. It is now chosen by
+ *      TunedThresholdClassifierCV: F1 is scored on the held-out fold of a
+ *      5-fold split of the training data, and the model is refitted on all
+ *      training rows with the threshold fixed at 0.3350.
  *
- * This model is also fitted WITHOUT `class_weight="balanced"`, unlike the
- * stack's meta-learner. Balanced weighting is equivalent to fitting on a 50/50
- * dataset, so it returns probabilities calibrated to a prior the data does not
- * have: expected calibration error measured 0.1506 with all ten deciles
- * over-predicting, and a single prior-shift constant accounted for 90.2% of it.
- * Unweighted maximum likelihood is calibrated on the training distribution by
- * construction, and the class imbalance is handled in the threshold instead,
- * which is where a decision belongs. Estimating a probability and choosing an
- * operating point are separate jobs. ECE after the change: 0.0163.
+ * This model is fitted WITHOUT `class_weight="balanced"`, and so is the
+ * benchmark stack's meta-learner. Balanced weighting is equivalent to fitting on
+ * a 50/50 dataset, so it returns probabilities calibrated to a prior the data
+ * does not have: expected calibration error once measured 0.1506 with all ten
+ * deciles over-predicting. Unweighted maximum likelihood is calibrated on the
+ * training distribution by construction, and the class imbalance is handled in
+ * the threshold instead. `scripts/evaluate.mjs` reports the current ECE.
  *
  * ── MEASURED PERFORMANCE OF THIS MODEL ──────────────────────────────────────
  *
@@ -92,20 +71,22 @@
  * ensemble's. Earlier revisions printed the ensemble's here and labelled them as
  * if they belonged to the served model.
  *
- *   IN-SAMPLE     (train): AUC=0.8533 | F1=0.6444 | Acc=0.7866
- *   OUT-OF-SAMPLE (test) : AUC=0.8495 | F1=0.6355 | Acc=0.7747
- *   Brier (test)         : 0.1337   (0=perfect, 0.25=uninformative)
- *   PR-AUC (test)        : 0.6690
- *   Precision / recall   : 0.5570 / 0.7398  @ threshold 0.3300
- *   Train→test AUC gap   : +0.0038
- *   Regularisation       : L2, C=0.0050 (selected by Optuna on the training split)
+ *   IN-SAMPLE     (train): AUC=0.8534 | F1=0.6438 | Acc=0.7876
+ *   OUT-OF-SAMPLE (test) : AUC=0.8497 | F1=0.6333 | Acc=0.7747
+ *   Brier (test)         : 0.1335   (0=perfect, 0.25=uninformative)
+ *   PR-AUC (test)        : 0.6696
+ *   Precision / recall   : 0.5577 / 0.7326  @ threshold 0.3350
+ *   Train→test AUC gap   : +0.0037
+ *   Regularisation       : L2, C=0.0071 (selected by Optuna on the training split, unweighted)
+ *   Model hash (SHA-256) : 96a61d4da3757eee302d46493ff8bffad834459cefb999275b318960fd0f3bc0
  *
  * `scripts/evaluate.mjs` reproduces these independently against a committed
  * holdout, through the compiled artefact, and fails the build if they regress.
  *
  * ── THE TENURE-EXTRAPOLATION PROBE, AND WHY IT READS ≈0.5 ───────────────────
  *
- *   Tenure-band extrapolation: AUC=0.4777 ± 0.1368 (5 expanding folds)
+ * The probe's figure is in training-report.json (it is a stacked-ensemble
+ * measurement, not a property of this file).
  *
  * This number used to be labelled "WALK-FORWARD" and described as "simulates
  * production deployment: train on past, test on future", printed beside a tick
@@ -137,8 +118,12 @@
  * name rather than deleted, because deleting an inconvenient measurement is
  * worse than mislabelling one.
  *
- * SHAP method: wᵢ·(xᵢ − μᵢ)/σᵢ — exact for a logistic regression, which is one
- *              genuine advantage of serving the meta-learner alone.
+ * Attribution: wᵢ·(xᵢ − μᵢ)/σᵢ, in log-odds, relative to the training-mean
+ *              customer (every standardised feature at 0, where z = INTERCEPT).
+ *              Exact for a logistic regression. It says how far this
+ *              customer's score moves from that baseline because of each
+ *              feature; it is a correlational statement about the model, not a
+ *              causal one about the customer.
  * Survival   : Kaplan-Meier median time-to-churn by contract × internet.
  *
  * Generated by train_model.py — do not edit manually, run python train_model.py
@@ -154,10 +139,17 @@ import type { InputRecord, FeatureContribution, ValidationError } from "./types"
 // service whose whole product is explainable decisions, "which model said this"
 // is not an optional field.
 //
-// Derived from what the model *is* rather than from a date, so it changes when
-// the model changes and can be checked against this file. It names the served
-// architecture — not the training pipeline.
-export const MODEL_VERSION = "churn-logreg-55f-thr0.3300";
+// Derived from what the model *is* rather than from a date. It used to encode
+// only the feature count and threshold, so a retrain that moved every weight
+// and kept the threshold produced the same string. It now ends in the first 12
+// hex digits of MODEL_HASH.
+export const MODEL_VERSION = "churn-logreg-55f-thr0.3350-96a61d4da375";
+
+// SHA-256 over the canonical serialisation of (feature names, weights,
+// intercept, means, stds, threshold) — see `model_hash` in train_model.py.
+// `scripts/evaluate.mjs` recomputes it from `modelParameters()` and fails on a
+// mismatch with this constant or with the holdout fixture's provenance.
+export const MODEL_HASH = "96a61d4da3757eee302d46493ff8bffad834459cefb999275b318960fd0f3bc0";
 
 // ── Labels ─────────────────────────────────────────────────────────────────
 //
@@ -175,12 +167,12 @@ export type ChurnLabel = typeof CHURN | typeof NO_CHURN;
 export const REQUIRED_FIELDS = ["tenure", "MonthlyCharges", "TotalCharges", "SeniorCitizen", "Partner", "Dependents", "PhoneService", "MultipleLines", "InternetService", "OnlineSecurity", "OnlineBackup", "DeviceProtection", "TechSupport", "StreamingTV", "StreamingMovies", "Contract", "PaperlessBilling", "PaymentMethod"];
 
 // ── Model parameters ──────────────────────────────────────────────────────
-const THRESHOLD   = 0.3300;
-const INTERCEPT   = -1.543174;
+const THRESHOLD   = 0.3350;
+const INTERCEPT   = -1.566275;
 const FEATURE_NAMES: string[] = ["SeniorCitizen", "log_tenure", "log_monthly", "monthly_to_total", "charges_per_month", "tenure_sq", "value_score", "loyalty_score", "contract_risk", "internet_risk", "payment_risk", "is_new", "is_loyal", "high_charges", "no_support", "paperless_echeck", "Partner_No", "Partner_Yes", "Dependents_No", "Dependents_Yes", "PhoneService_No", "PhoneService_Yes", "MultipleLines_No", "MultipleLines_No phone service", "MultipleLines_Yes", "InternetService_DSL", "InternetService_Fiber optic", "InternetService_No", "OnlineSecurity_No", "OnlineSecurity_No internet service", "OnlineSecurity_Yes", "OnlineBackup_No", "OnlineBackup_No internet service", "OnlineBackup_Yes", "DeviceProtection_No", "DeviceProtection_No internet service", "DeviceProtection_Yes", "TechSupport_No", "TechSupport_No internet service", "TechSupport_Yes", "StreamingTV_No", "StreamingTV_No internet service", "StreamingTV_Yes", "StreamingMovies_No", "StreamingMovies_No internet service", "StreamingMovies_Yes", "Contract_Month-to-month", "Contract_One year", "Contract_Two year", "PaperlessBilling_No", "PaperlessBilling_Yes", "PaymentMethod_Bank transfer (automatic)", "PaymentMethod_Credit card (automatic)", "PaymentMethod_Electronic check", "PaymentMethod_Mailed check"];
-const WEIGHTS: number[]       = [0.05152851586908411, -0.21777247533513577, 0.044507607474965724, 0.22240189151505593, 0.02012590781007088, -0.10790171083628057, -0.06870293584150973, -0.16209327508887716, 0.18815401933814677, 0.09918795333013548, 0.04664826219236834, 0.06805382387403124, -0.030886436613031306, 0.0379163170539387, 0.08975571597212151, 0.06664019761864404, 0.004362188080927493, -0.004362188080927493, 0.05074286603188361, -0.050742866031883604, 0.019734629527848668, -0.019734629527848668, -0.0780254439337225, 0.019734629527848668, 0.06685397935694791, -0.10401348668350448, 0.1275243401368233, -0.03396297419400009, 0.07583497736987241, -0.03396297419400009, -0.05279784716228172, 0.05800048925960417, -0.03396297419400009, -0.03096643873841114, 0.024534055577242486, -0.03396297419400009, 0.003840870092340444, 0.06186883889510087, -0.03396297419400009, -0.037161672234651916, -0.02633495156714694, -0.03396297419400009, 0.054923047642099834, -0.04212986617540331, -0.03396297419400009, 0.07079263272122378, 0.17749895352866638, -0.048313214035218204, -0.16036362544997973, -0.08042450291885662, 0.08042450291885661, -0.012531086138183342, -0.027130666427943245, 0.055067684596830924, -0.02297277409188328];
-const MEANS: number[]         = [0.161055, 3.040498, 4.045588, 0.154026, 59.175233, 0.320544, 0.453052, 0.450989, 0.653347, 0.612475, 0.625963, 0.147667, 0.326775, 0.385396, 0.359229, 0.249493, 0.518864, 0.481136, 0.702434, 0.297566, 0.100609, 0.899391, 0.476065, 0.100609, 0.423327, 0.341785, 0.441582, 0.216633, 0.494726, 0.216633, 0.288641, 0.434483, 0.216633, 0.348884, 0.434077, 0.216633, 0.34929, 0.489047, 0.216633, 0.29432, 0.389655, 0.216633, 0.393712, 0.391684, 0.216633, 0.391684, 0.548479, 0.209736, 0.241785, 0.407708, 0.592292, 0.220284, 0.21643, 0.335497, 0.227789];
-const STDS: number[]          = [0.367581, 1.153978, 0.58144, 0.273771, 30.710564, 0.347895, 0.254658, 0.342276, 0.417194, 0.389748, 0.307551, 0.35477, 0.469034, 0.486689, 0.479775, 0.43272, 0.499644, 0.499644, 0.457188, 0.457188, 0.30081, 0.30081, 0.499427, 0.30081, 0.494086, 0.474308, 0.496576, 0.41195, 0.499972, 0.41195, 0.453131, 0.495689, 0.41195, 0.476617, 0.495635, 0.41195, 0.476746, 0.49988, 0.41195, 0.455737, 0.487672, 0.41195, 0.488572, 0.488127, 0.41195, 0.488127, 0.497644, 0.40712, 0.428165, 0.491408, 0.491408, 0.414438, 0.411811, 0.472164, 0.419406];
+const WEIGHTS: number[]       = [0.05201642023143319, -0.23795080119650344, 0.040880840458855164, 0.23509646876473722, 0.014737891365124416, -0.10627796606675875, -0.07124698491684889, -0.1720870898835084, 0.20194623559316152, 0.10407750415570304, 0.04547833449633089, 0.05327463993724467, -0.01672009054984118, 0.030866190940529843, 0.09103143857626722, 0.0648045204207138, 0.002109991394049928, -0.002109991394049928, 0.05259137490175633, -0.052591374901756346, 0.020914645186064482, -0.020914645186064482, -0.08341334545343625, 0.020914645186064482, 0.07158170129388743, -0.11049289223977306, 0.13445643125910686, -0.03485889310986435, 0.07487605260017889, -0.03485889310986435, -0.05092529706101496, 0.05769587328331733, -0.03485889310986435, -0.029875272262225736, 0.022616086499307575, -0.03485889310986435, 0.006608984746376524, 0.06025868410340184, -0.03485889310986435, -0.03458571493283314, -0.02935650337787708, -0.03485889310986435, 0.05869444558236252, -0.046766621784389006, -0.03485889310986435, 0.07618549156730292, 0.18665512957311392, -0.04243039077256476, -0.1765992835461437, -0.0831087814077373, 0.08310878140773738, -0.01200988318387643, -0.025938665688729094, 0.05452367642509328, -0.024045777997176197];
+const MEANS: number[]         = [0.161055, 3.040498, 4.045588, 0.155401, 59.231774, 0.320544, 0.453052, 0.450989, 0.653347, 0.612475, 0.625963, 0.147667, 0.326775, 0.385396, 0.359229, 0.249493, 0.518864, 0.481136, 0.702434, 0.297566, 0.100609, 0.899391, 0.476065, 0.100609, 0.423327, 0.341785, 0.441582, 0.216633, 0.494726, 0.216633, 0.288641, 0.434483, 0.216633, 0.348884, 0.434077, 0.216633, 0.34929, 0.489047, 0.216633, 0.29432, 0.389655, 0.216633, 0.393712, 0.391684, 0.216633, 0.391684, 0.548479, 0.209736, 0.241785, 0.407708, 0.592292, 0.220284, 0.21643, 0.335497, 0.227789];
+const STDS: number[]          = [0.367581, 1.153978, 0.58144, 0.275422, 30.647975, 0.347895, 0.254658, 0.342276, 0.417194, 0.389748, 0.307551, 0.35477, 0.469034, 0.486689, 0.479775, 0.43272, 0.499644, 0.499644, 0.457188, 0.457188, 0.30081, 0.30081, 0.499427, 0.30081, 0.494086, 0.474308, 0.496576, 0.41195, 0.499972, 0.41195, 0.453131, 0.495689, 0.41195, 0.476617, 0.495635, 0.41195, 0.476746, 0.49988, 0.41195, 0.455737, 0.487672, 0.41195, 0.488572, 0.488127, 0.41195, 0.488127, 0.497644, 0.40712, 0.428165, 0.491408, 0.491408, 0.414438, 0.411811, 0.472164, 0.419406];
 
 // ── Survival table (median months-to-churn by contract × internet) ─────────
 //
@@ -356,8 +348,20 @@ export function validateRecord(record: unknown, requiredFields: string[]): Valid
   return missing.length > 0 ? { error: "MISSING_FIELDS", missing } : null;
 }
 
-// ── Predict (WHO + confidence) ────────────────────────────────────────────
-export function predict(record: InputRecord): { label: ChurnLabel; confidence: number } {
+// ── Predict (WHO + probability) ───────────────────────────────────────────
+//
+// `churnProbability` is P(churn | x), whichever label is returned.
+//
+// `confidence` is the same number, kept under its old name for backward
+// compatibility: it is persisted in `predictions.confidence`, returned by every
+// existing API response and averaged by `/status`, so redefining it would
+// silently change the meaning of every stored row. It is NOT the probability of
+// the predicted label — a "No Churn" answer with confidence 0.10 means a 10%
+// chance of churn, i.e. 90% for the label. New callers should read
+// `churnProbability`.
+export function predict(
+  record: InputRecord,
+): { label: ChurnLabel; churnProbability: number; confidence: number } {
   const err = validateRecord(record, REQUIRED_FIELDS);
   if (err) throw new Error(`Validation error: missing fields [${err.missing.join(", ")}]`);
 
@@ -373,7 +377,33 @@ export function predict(record: InputRecord): { label: ChurnLabel; confidence: n
 
   const churnProba = 1 / (1 + Math.exp(-z));
   const label: ChurnLabel = churnProba >= THRESHOLD ? CHURN : NO_CHURN;
-  return { label, confidence: Math.round(churnProba * 10000) / 10000 };
+  const rounded = Math.round(churnProba * 10000) / 10000;
+  return { label, churnProbability: rounded, confidence: rounded };
+}
+
+/**
+ * The served parameters, exactly as held in this file.
+ *
+ * Exposed so `scripts/evaluate.mjs` can recompute MODEL_HASH from what actually
+ * runs, rather than trusting the constant. Copies, so a caller cannot mutate
+ * the model.
+ */
+export function modelParameters(): {
+  featureNames: string[];
+  weights: number[];
+  intercept: number;
+  means: number[];
+  stds: number[];
+  threshold: number;
+} {
+  return {
+    featureNames: [...FEATURE_NAMES],
+    weights: [...WEIGHTS],
+    intercept: INTERCEPT,
+    means: [...MEANS],
+    stds: [...STDS],
+    threshold: THRESHOLD,
+  };
 }
 
 /** The decision threshold the shipped model uses. Exported so the evaluation
@@ -458,7 +488,16 @@ export function allContributions(record: InputRecord): FeatureContribution[] {
   return contributions;
 }
 
-// ── Explain (WHY — true SHAP for logistic regression) ─────────────────────
+// ── Explain (WHY — exact attribution for logistic regression) ─────────────
+//
+// Each magnitude is |wᵢ·(xᵢ − μᵢ)/σᵢ| in log-odds, measured against the
+// training-mean customer (all standardised features at 0, z = INTERCEPT).
+// "positive" means the feature moves this customer's score towards churn
+// relative to that baseline. It describes what the model associates with
+// churn in the training data; it does not show that changing the feature would
+// change the customer's behaviour.
+export const ATTRIBUTION_BASELINE = "training-mean customer, log-odds";
+
 export function explain(record: InputRecord, _label: string): FeatureContribution[] {
   const features = engineerFeatures(record.fields);
   const contributions: FeatureContribution[] = [];
@@ -549,29 +588,34 @@ function toNumber(v: number | string | undefined): number {
   return isNaN(n) ? 0 : n;
 }
 
+// The wording below is deliberately associational. The attributions come from a
+// model fitted to observational data, so "month-to-month customers churned more
+// often" is supported and "a contract will reduce this customer's risk" is not:
+// nobody has measured what an offer does. Suggestions are phrased as options to
+// test, not as predicted effects.
 function churnAdvice(f: string, tenure: number, monthly: number, contract: string, internet: string): string {
   if (f.includes("contract_risk") || f.includes("Contract")) {
-    if (contract === "Month-to-month") return "Offer a discounted annual or two-year contract to significantly reduce churn risk.";
+    if (contract === "Month-to-month") return "Month-to-month contracts are associated with higher churn in the training data — consider offering a discounted annual or two-year contract.";
     return "";
   }
   if (f.includes("log_tenure") || f.includes("loyalty") || f.includes("is_new")) {
-    if (tenure <= 3)  return "New customer at high risk — assign a dedicated success manager and prioritise onboarding.";
-    if (tenure <= 12) return "Early-stage customer churning — offer a loyalty discount or service upgrade.";
-    return "Unexpected churn for a long-tenure customer — escalate to retention team immediately.";
+    if (tenure <= 3)  return "New customer with an elevated churn score — consider a dedicated success manager and prioritised onboarding.";
+    if (tenure <= 12) return "Early-stage customer with an elevated churn score — consider a loyalty discount or service upgrade.";
+    return "Elevated churn score for a long-tenure customer, which is unusual — consider a review by the retention team.";
   }
   if (f.includes("monthly") || f.includes("charges") || f.includes("value_score")) {
-    if (monthly >= 80) return "High monthly charges are a churn driver — offer a price-lock or bundle discount.";
-    return "Review pricing plan and offer a tailored discount to improve perceived value.";
+    if (monthly >= 80) return "High monthly charges are associated with higher churn in the training data — consider a price-lock or bundle discount.";
+    return "Consider reviewing the pricing plan and testing a tailored discount.";
   }
   if (f.includes("internet_risk") || f.includes("InternetService")) {
-    if (internet === "Fiber optic") return "Fibre optic customers churn more — offer a speed upgrade, price lock, or premium SLA.";
+    if (internet === "Fiber optic") return "Fibre optic customers churned more often in the training data — consider a speed upgrade, price lock, or premium SLA.";
     return "";
   }
   if (f.includes("payment_risk") || f.includes("PaymentMethod") || f.includes("paperless_echeck")) {
-    return "Encourage automatic payment setup to reduce friction and missed payments.";
+    return "Electronic-check payment is associated with higher churn in the training data — consider encouraging automatic payment.";
   }
   if (f.includes("no_support") || f.includes("TechSupport") || f.includes("OnlineSecurity")) {
-    return "Enrol customer in proactive tech support and security bundle to increase stickiness.";
+    return "Customers without tech support or online security churned more often in the training data — consider offering a support and security bundle.";
   }
   return "";
 }

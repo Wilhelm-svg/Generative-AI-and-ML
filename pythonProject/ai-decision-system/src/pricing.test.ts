@@ -31,7 +31,8 @@ describe("model pricing coverage", () => {
   it("stays priced if the threshold is retuned again", () => {
     // The scenario that broke it. A threshold change renames the model; the
     // ledger must not care.
-    const retuned = MODEL_VERSION.replace(/thr[\d.]+$/, "thr0.4100");
+    // Not anchored at the end: the version now ends in the model hash.
+    const retuned = MODEL_VERSION.replace(/thr[\d.]+/, "thr0.4100");
     expect(retuned).not.toBe(MODEL_VERSION);
     expect(isPricedModel(retuned), retuned).toBe(true);
   });

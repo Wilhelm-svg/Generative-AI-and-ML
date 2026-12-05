@@ -4,9 +4,10 @@ Customer-churn scoring over HTTP: a label, a risk score, an exact per-feature
 attribution, an estimated time-to-churn and a recommendation — persisted,
 tenant-scoped and auditable.
 
-A *risk score*, not a calibrated probability. The distinction is measured, it is
-0.1506 of expected calibration error, and it is written up below rather than
-rounded off in an opening sentence.
+The score is P(churn), returned as `churnProbability` and, under its legacy
+name, `confidence`. It measures as calibrated (expected calibration error
+0.0162 on the committed holdout, 2026-12-05). It used to be 0.1506, and the
+reason is written up below.
 
 Project 5 of five. Port 4000.
 
@@ -18,13 +19,24 @@ A single logistic regression over 55 standardised features:
 
 ```
 z = INTERCEPT + Σ wᵢ·(xᵢ − μᵢ)/σᵢ        p = 1/(1 + e⁻ᶻ)
-label = p ≥ 0.3300 ? "Churn" : "No Churn"
+label = p ≥ 0.3350 ? "Churn" : "No Churn"
 ```
 
-The threshold is **0.3300**, F1-maximised on this model's own validation
-predictions. It read `0.5400` here until this pass, which was the *ensemble's*
-threshold — the same transfer-between-models mistake described below, left
-behind in the one place a reader would check first.
+The threshold is **0.3350**, chosen out of sample: `TunedThresholdClassifierCV`
+(scikit-learn 1.9) scores F1 on the held-out fold of a 5-fold split of the
+training rows, picks the best of a 161-point grid, and refits the model on all
+training rows with that threshold fixed. The previous 0.3300 was F1-maximised on
+a "validation" split that was a subset of the rows the model had just been
+fitted on, so it was tuned in-sample; before that it was the *ensemble's*
+0.5400.
+
+The served model's identity is `MODEL_HASH`, a SHA-256 over the feature names,
+weights, intercept, scaler means and stds, and threshold, exposed on
+`GET /status` as `modelHash` and recorded in the holdout fixture's provenance.
+The current model is
+`96a61d4da3757eee302d46493ff8bffad834459cefb999275b318960fd0f3bc0`, version
+`churn-logreg-55f-thr0.3350-96a61d4da375`. The old version string encoded only
+the threshold, so two different weight vectors could share it.
 
 Inference is hand-written TypeScript in `src/engine.ts` — no runtime ML
 dependency, no model server, no network call, no per-request cost. A prediction
@@ -48,36 +60,41 @@ by 5-fold cross-validation. **It is a benchmark, not a candidate.** Nothing
 deploys it, and its only job is to answer the question any reviewer should ask
 first: does the extra complexity earn its place?
 
-On this dataset it does not. Both models scored on the same held-out 2,113 rows,
-through the same metric code, each at its own F1-optimal threshold:
+On this dataset it does not. Measured 2026-12-05 by `train_model.py` (written to
+`training-report.json`): both models scored on the same held-out 2,113 rows,
+through the same metric code, each at its own out-of-fold F1 threshold.
 
-**Threshold-independent — these decide the comparison**
+The comparison is now like for like. The ensemble's meta-learner used to be
+fitted with `class_weight="balanced"` while the served model was not, and the
+served model's `C` was tuned under balanced weights and then reused unweighted.
+So the old Brier gap (0.1804 against 0.1337) compared a prior-shifted model
+with a calibrated one. Both are now unweighted, `C` is tuned for the unweighted
+configuration that ships, and both thresholds are chosen out of fold.
 
-| Metric | Stacked ensemble | Logistic regression (served) | Verdict |
-|---|---|---|---|
-| ROC AUC | 0.8470 | 0.8495 *(95% CI 0.8311–0.8663)* | indistinguishable |
-| PR-AUC | 0.6610 | 0.6690 *(95% CI 0.6291–0.7107)* | indistinguishable |
-| Brier (proper score) | 0.1804 | **0.1337** *(95% CI 0.1256–0.1426)* | **LR decisively better** |
-| Train→test AUC gap | +0.0360 | **+0.0038** | LR generalises better |
+**Threshold-independent — these decide the comparison.** Differences are
+ensemble minus logistic regression, with a *paired* percentile bootstrap (2,000
+seeded resamples; each resample scores both models on the same rows):
 
-The confidence intervals are what make this honest rather than flattering. The
-ensemble's AUC of 0.8470 sits *inside* the logistic regression's interval, so
-claiming a win on a 0.0025 difference over 2,113 rows would be over-reading the
-data. **The correct claim is that the ensemble does not out-discriminate the
-logistic regression.**
+| Metric | Stacked ensemble | Logistic regression (served) | Δ (95% paired CI) | Reading |
+|---|---|---|---|---|
+| ROC AUC | 0.8465 | 0.8497 | −0.0031 (−0.0078 to +0.0012) | no detectable difference |
+| Brier (proper score) | 0.1475 | **0.1335** | +0.0140 (+0.0104 to +0.0178) | **LR better** |
+| PR-AUC | 0.6577 | 0.6696 | not bootstrapped | — |
+| Train→test AUC gap | +0.0355 | **+0.0037** | — | LR generalises better |
 
-Brier is different: the ensemble's 0.1804 is nowhere near the interval
-0.1256–0.1426. That advantage is real, large, and it is the one that matters for
-a service returning a probability rather than only a label.
+The AUC interval includes zero, so **the ensemble does not out-discriminate the
+logistic regression**, and the LR's 0.0031 lead is not a demonstrated win
+either. The Brier interval excludes zero: with the weighting confound removed
+the gap shrank from 0.047 to 0.014, and it is still real.
 
 **At each model's own operating point** — reported, not decisive
 
-| Metric | Stacked ensemble @ 0.54 | Logistic regression @ 0.33 |
+| Metric | Stacked ensemble @ 0.29 | Logistic regression @ 0.335 |
 |---|---|---|
-| F1 | 0.6163 | **0.6355** |
-| Recall | 0.6399 | **0.7398** |
-| Precision | **0.5944** | 0.5570 |
-| Accuracy | **78.9%** | 77.5% |
+| F1 | **0.6356** | 0.6333 |
+| Recall | 0.7184 | **0.7326** |
+| Precision | **0.5700** | 0.5577 |
+| Accuracy | **78.1%** | 77.5% |
 
 That split is the honest way to read it. Precision, recall, accuracy and F1 all
 move when a threshold moves, and these two models sit at different operating
@@ -86,14 +103,13 @@ capability, and any model can be made to win precision by thresholding higher.
 ROC AUC and PR-AUC cannot be changed by thresholding, and Brier is a proper
 scoring rule over the probabilities themselves.
 
-Where the ensemble leads on precision and accuracy, that is its higher
-threshold showing: it predicts churn less often, so it is right more often when
-it does, and it misses 202 churners where the logistic regression misses 146.
-Which trade is correct is a business decision, which is why the threshold is
-exported from the engine and reported on `/status` rather than assumed.
+At these operating points the two models are close: the ensemble misses 158
+churners and the logistic regression 150. Which trade is correct is a business
+decision, which is why the threshold is exported from the engine and reported on
+`/status` rather than assumed.
 
-So shipping the simpler model costs nothing measurable in discrimination, gains
-materially in calibration, and brings two things the ensemble cannot:
+So shipping the simpler model costs nothing measurable in discrimination, is
+measurably better calibrated, and brings two things the ensemble cannot:
 
 - **The attribution is exact.** For a linear model in log-odds each feature's
   contribution is precisely wᵢ·(xᵢ−μᵢ)/σᵢ. The three drivers returned with every
@@ -122,33 +138,40 @@ through the compiled artefact.
 ## Measured numbers
 
 **The benchmark ensemble**, held-out 30% stratified test split, as printed by
-`train_model.py`:
+`train_model.py` on 2026-12-05 and recorded in `training-report.json`:
 
 | Metric | Train | Test |
 |---|---|---|
-| ROC AUC | 0.8830 | 0.8470 |
-| PR-AUC | 0.7354 | 0.6610 |
-| F1 @ 0.5400 | 0.6736 | 0.6163 |
-| Precision / recall | 0.6591 / 0.6888 | 0.5944 / 0.6399 |
-| Accuracy | 0.8229 | 0.7885 |
-| Brier | 0.1712 | 0.1804 |
+| ROC AUC | 0.8820 | 0.8465 |
+| PR-AUC | 0.7334 | 0.6577 |
+| F1 @ 0.2900 | 0.6697 | 0.6356 |
+| Precision / recall | 0.6120 / 0.7393 | 0.5700 / 0.7184 |
+| Accuracy | 0.8065 | 0.7814 |
+| Brier | 0.1385 | 0.1475 |
 
 Churn base rate is 0.2655, so a Brier of 0.1950 and a PR-AUC of 0.2655 are what
 predicting the base rate forever would score.
 
 **The served model** — this file, measured by `npm run evaluate` against the
-committed 2,113-row holdout, every figure reproducible with one command:
+committed 2,113-row holdout on 2026-12-05, every figure reproducible with one
+command:
 
 | Metric | Measured | 95% CI | Gate | Trivial baseline |
 |---|---|---|---|---|
-| ROC AUC | **0.8493** | 0.8311–0.8663 | ≥ 0.82 | 0.5000 (coin flip) |
-| PR-AUC | **0.6689** | 0.6291–0.7107 | ≥ 0.64 | 0.2655 (always churn) |
-| Brier | **0.1337** | 0.1256–0.1426 | ≤ 0.145 | 0.1950 (always base rate) |
-| Expected calibration error | **0.0163** | — | ≤ 0.035 | — |
-| Accuracy @ 0.3300 | 77.5% | — | reported | 73.5% (always stay) |
-| Precision @ 0.3300 | 55.7% | — | reported | 26.5% |
-| Recall @ 0.3300 | 74.0% | — | ≥ 70% | 100% (always churn) |
-| F1 @ 0.3300 | 0.6355 | — | ≥ 0.61 | — |
+| ROC AUC | **0.8497** | 0.8316–0.8667 | ≥ 0.82 | 0.5000 (coin flip) |
+| PR-AUC | **0.6696** | 0.6297–0.7115 | ≥ 0.64 | 0.2655 (always churn) |
+| Brier | **0.1335** | 0.1254–0.1425 | ≤ 0.145 | 0.1950 (always base rate) |
+| Expected calibration error | **0.0162** | — | ≤ 0.035 | — |
+| Accuracy @ 0.3350 | 77.5% | — | reported | 73.5% (always stay) |
+| Precision @ 0.3350 | 55.8% | — | reported | 26.5% |
+| Recall @ 0.3350 | 73.3% | — | ≥ 70% | 100% (always churn) |
+| F1 @ 0.3350 | 0.6333 | — | ≥ 0.61 | — |
+
+Previous model (threshold 0.3300 tuned in-sample): AUC 0.8493 (0.8311–0.8663),
+PR-AUC 0.6689 (0.6291–0.7107), Brier 0.1337 (0.1256–0.1426), ECE 0.0163,
+recall 74.0%. Every change is inside the intervals. The gates were not moved:
+the recall and F1 floors were set from that in-sample operating point, and the
+new model clears both.
 
 Intervals are percentile bootstrap over 2,000 seeded resamples of the holdout.
 They describe sampling variability in the *evaluation* — how much each figure
@@ -157,25 +180,17 @@ cover variability from a different train/test split or search seed; that needs
 repeated nested cross-validation, and it is in the limitations rather than
 implied here.
 
-> **Why AUC appears as both 0.8495 and 0.8493, and which one to quote.** The
-> model-selection table above reports **0.8495**; this table reports **0.8493**.
-> Both are correct and they are not the same measurement:
->
-> - **0.8495** is scikit-learn scoring the fitted Python model on its test split.
->   That is the right number for the ensemble comparison, because both models
->   have to be scored by the same code for the comparison to mean anything.
-> - **0.8493** is `npm run evaluate` scoring the **exported TypeScript engine**
->   on the committed holdout. That is the number to quote as the service's
->   performance, because `engine.ts` is what answers a request.
->
-> The 0.0002 difference is the cost of serialising 55 weights, means and standard
-> deviations into source at finite precision. It is reported rather than rounded
-> away, because the gap existing at all is the evidence that the export is
-> faithful — a mismatch of any size larger than this would mean the artefact and
-> the fitted model had diverged. Everywhere this repository states "the served
-> model scores X", X is the harness figure.
+> **Two measurements, one number.** The model-selection table above is
+> scikit-learn scoring the fitted Python model; this table is `npm run evaluate`
+> scoring the **exported TypeScript engine**. In the 2026-12-05 run they agree to
+> four decimals on AUC (0.8497), PR-AUC (0.6696), Brier (0.1335) and recall
+> (0.7326), and the confusion matrices are identical. The previous model showed
+> a 0.0002 AUC gap from serialising the parameters at finite precision; the
+> Python evaluation now uses the same rounded threshold the engine serves.
+> Everywhere this repository states "the served model scores X", X is the
+> harness figure.
 
-At the shipped threshold: 415 churners caught, 146 missed, 330 loyal customers
+At the shipped threshold: 411 churners caught, 150 missed, 326 loyal customers
 contacted unnecessarily. Which of those costs more is a business decision, which
 is why the threshold is exported from the engine and reported on `/status`
 instead of being assumed to be 0.5.
@@ -240,20 +255,32 @@ npm run load --workspace=ai-decision-system
 ### What a real response looks like
 
 Customer `5178-LMXOP`, the highest-probability row in the committed holdout,
-scored by `churn-logreg-55f-thr0.3300`:
+scored by `churn-logreg-55f-thr0.3350-96a61d4da375` (engine output, 2026-12-05):
 
 ```json
 {
   "label": "Churn",
-  "confidence": 0.9213,
+  "churnProbability": 0.9269,
+  "confidence": 0.9269,
   "explanation": [
-    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.6788 },
-    { "feature": "log_tenure",       "impact": "positive", "magnitude": 0.443 },
-    { "feature": "loyalty_score",    "impact": "positive", "magnitude": 0.207 }
+    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.7121 },
+    { "feature": "log_tenure",       "impact": "positive", "magnitude": 0.484 },
+    { "feature": "loyalty_score",    "impact": "positive", "magnitude": 0.2198 }
   ],
-  "recommendation": "High monthly charges are a churn driver — offer a price-lock or bundle discount. New customer at high risk — assign a dedicated success manager and prioritise onboarding."
+  "recommendation": "High monthly charges are associated with higher churn in the training data — consider a price-lock or bundle discount. New customer with an elevated churn score — consider a dedicated success manager and prioritised onboarding."
 }
 ```
+
+**What the numbers mean.** `churnProbability` is P(churn) whichever label is
+returned. `confidence` is the same value, kept for backward compatibility
+because it is persisted in `predictions.confidence` and averaged by `/status`;
+it is *not* the probability of the returned label (for "No Churn" that is
+1 − confidence). Each `magnitude` is |wᵢ·(xᵢ−μᵢ)/σᵢ| in **log-odds, relative
+to the training-mean customer** (every standardised feature at 0, where
+z = INTERCEPT); `GET /status` reports this as `attributionBaseline`. The
+attribution says what moves the model's score; it does not show that changing a
+feature would change the customer's behaviour, so the recommendations are
+phrased as associations and options to test, not as predicted effects.
 
 Producing that example found a defect, which is worth recording because of how
 it was found rather than what it was. `log_tenure` and `loyalty_score` are both
@@ -299,23 +326,23 @@ until the warning becomes unreachable.
 
 ### One global threshold hides a large effect
 
-The aggregate recall of 74% is an average over segments that behave completely
-differently. Measured per segment:
+The aggregate recall of 73.3% is an average over segments that behave
+completely differently. Measured per segment (2026-12-05):
 
 | Segment | n | Base rate | ROC AUC | Recall |
 |---|---|---|---|---|
-| Contract = Month-to-month | 1,171 | 42.4% | 0.7618 | 82.7% |
-| Contract = One year | 439 | 12.1% | 0.7590 | **9.4%** |
-| Contract = Two year | 503 | 2.4% | 0.7215 | **0.0%** |
-| tenure 61–72 | 408 | 4.7% | 0.7923 | **10.5%** |
-| InternetService = No | 458 | 8.5% | 0.8746 | **2.6%** |
+| Contract = Month-to-month | 1,171 | 42.4% | 0.7622 | 82.1% |
+| Contract = One year | 439 | 12.1% | 0.7610 | **7.5%** |
+| Contract = Two year | 503 | 2.4% | 0.7198 | **0.0%** |
+| tenure 61–72 | 408 | 4.7% | 0.7933 | **10.5%** |
+| InternetService = No | 458 | 8.5% | 0.8745 | **2.6%** |
 
 Read the AUC column next to the recall column. **Not one two-year-contract
 customer in the holdout is flagged** — and yet the model ranks that segment with
-an AUC of 0.7215, so the information is present and the operating point throws
+an AUC of 0.7198, so the information is present and the operating point throws
 it away. A two-year customer about to leave is scored correctly *relative to
-other two-year customers* and still never reaches 0.33, because almost nobody in
-a 2.4%-base-rate segment does.
+other two-year customers* and still never reaches 0.335, because almost nobody
+in a 2.4%-base-rate segment does.
 
 In practice that makes this a **month-to-month churn detector**. That may well be
 the right product — those are the customers a retention offer can still reach —
@@ -324,16 +351,17 @@ and it is invisible in every aggregate metric above. Fixing it means per-segment
 thresholds or a cost-sensitive objective, which is a product decision. The
 harness reports it; it does not choose.
 
-Weakest calibration is `SeniorCitizen = yes` at ECE 0.045 against 0.0163
-overall, on 348 customers — worth knowing for a protected-characteristic proxy,
-and small enough to be sampling noise at that n. The full per-segment table is
+Weakest calibration is `tenure 0–12` at ECE 0.040 against 0.0162 overall;
+`SeniorCitizen = yes` is at 0.038 on 348 customers — worth knowing for a
+protected-characteristic proxy, and small enough to be sampling noise at that n. The full per-segment table is
 in `eval-report.md`.
 
 ### The calibration story, because it is the most instructive part
 
-`confidence` is a **calibrated probability**: ECE 0.0163, and across the ten
-deciles the observed churn rate tracks the predicted rate to within about a
-point everywhere the buckets are well populated. That matters because this
+`churnProbability` (and its alias `confidence`) is a **calibrated
+probability**: ECE 0.0162 on 2026-12-05, with 3 deciles over-predicting and 7
+under-predicting. The largest gaps in well-populated buckets are ±0.058 (0.4–0.5
+and 0.7–0.8); the 0.9–1.0 bucket holds 3 rows. That matters because this
 service does not merely emit a label — it returns the confidence, persists it on
 every row, and `insights.ts` thresholds on it at 0.75 to flag high-confidence
 churn. A number consumed that way has to mean what it says.
@@ -367,12 +395,11 @@ two different jobs, and balanced weighting conflated them.
 | | ECE | Brier | ROC AUC | F1 |
 |---|---|---|---|---|
 | Balanced weighting | 0.1506 | 0.1630 | 0.8495 | 0.6354 |
-| **Unweighted (shipped)** | **0.0163** | **0.1337** | 0.8493 | 0.6355 |
+| Unweighted, threshold tuned in-sample (previous) | 0.0163 | 0.1337 | 0.8493 | 0.6355 |
+| **Unweighted, C tuned unweighted, threshold out of fold (shipped 2026-12-05)** | **0.0162** | **0.1335** | 0.8497 | 0.6333 |
 
-Calibration error down 89%, Brier down 18%, discrimination and F1 unchanged
-within noise. Recall moved 77.4% → 74.0% and precision 53.9% → 55.7%, which is a
-different point on the same curve — and now a point chosen on this model's own
-validation split rather than inherited from the ensemble's.
+Calibration error down 89% from the balanced model, Brier down 18%,
+discrimination and F1 unchanged within noise.
 
 The harness keeps a standing guard against the defect returning: it reapplies
 that same prior correction every run and asserts it makes calibration *worse*.
@@ -409,10 +436,10 @@ symmetrically across the collinear pair — visible directly in the exported
 vector:
 
 ```
-Partner_No     +0.002278301176592359
-Partner_Yes    -0.002278301176592359
-Dependents_No  +0.053027664317433554
-Dependents_Yes -0.053027664317433575
+Partner_No     +0.002109991394049928
+Partner_Yes    -0.002109991394049928
+Dependents_No  +0.05259137490175633
+Dependents_Yes -0.052591374901756346
 ```
 
 Exactly antisymmetric, which is the signature of ridge distributing a single
@@ -463,7 +490,8 @@ them as noise, and the honest statement is that their value is unmeasured.
 
 **The extrapolation probe measures the ensemble, not the served model.**
 `walk_forward_validation` builds its own stacked classifier per fold, so the AUC
-0.4924 ± 0.0826 figure describes the ensemble's behaviour across tenure bands.
+0.4614 ± 0.1250 figure (5 scorable folds, 2026-12-05, `training-report.json`)
+describes the ensemble's behaviour across tenure bands.
 `validation.ts` uses that result to justify refusing out-of-range input for the
 *logistic regression*. The conclusion is very likely to hold for both — the
 mechanism is the loss of `log_tenure`, which is the largest-magnitude weight in
@@ -482,9 +510,10 @@ bootstrap intervals over the holdout, which capture how much each figure would
 move on a different sample of 2,113 customers. They do *not* capture variability
 from a different train/test split or a different search seed. The honest version
 is repeated nested cross-validation; this is one split, and the headline numbers
-should be read with that in mind. It also means the served model's small lead
+should be read with that in mind. It also means the served model's 0.0031 lead
 over the benchmark ensemble on ROC AUC should be treated as "no worse", not as a
-demonstrated improvement — the intervals overlap.
+demonstrated improvement — the paired 95% interval for the difference,
+−0.0078 to +0.0012, includes zero.
 
 **2. `timeToChurn` is a segment median, not a hazard model.** Kaplan-Meier
 medians by contract × internet service, looked up and scaled by a confidence
@@ -539,8 +568,10 @@ describe a customer who cannot exist.
 
 ### Why one metric reads ≈0.5
 
-`train_model.py` reports a *tenure-band extrapolation* AUC of 0.4924 ± 0.0826
-over six expanding folds. Until recently this was labelled `WALK-FORWARD` and
+`train_model.py` reports a *tenure-band extrapolation* AUC of 0.4614 ± 0.1250
+over five scorable expanding folds (2026-12-05; it read 0.4924 ± 0.0826 before
+the TotalCharges imputation was fixed and the tree learners were made
+deterministic). Until recently this was labelled `WALK-FORWARD` and
 described as *"simulates production deployment: train on past, test on future"*,
 printed next to a tick.
 
@@ -665,22 +696,23 @@ curl -X POST localhost:4000/predict \
 {
   "id": "…",
   "label": "Churn",
-  "confidence": 0.7421,
+  "churnProbability": 0.7609,
+  "confidence": 0.7609,
   "explanation": [
-    { "feature": "log_tenure", "impact": "positive", "magnitude": 0.4132 },
-    { "feature": "Contract_Month-to-month", "impact": "positive", "magnitude": 0.2514 },
-    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.2208 }
+    { "feature": "log_tenure", "impact": "positive", "magnitude": 0.4004 },
+    { "feature": "monthly_to_total", "impact": "positive", "magnitude": 0.2919 },
+    { "feature": "loyalty_score", "impact": "positive", "magnitude": 0.2128 }
   ],
-  "recommendation": "New customer at high risk — assign a dedicated success manager and prioritise onboarding.",
-  "timeToChurn": { "medianMonths": 4, "rangeMonths": [1, 11], "confidence": "high" },
-  "modelVersion": "churn-logreg-55f-thr0.3300"
+  "recommendation": "New customer with an elevated churn score — consider a dedicated success manager and prioritised onboarding. High monthly charges are associated with higher churn in the training data — consider a price-lock or bundle discount.",
+  "timeToChurn": { "medianMonths": 4, "rangeMonths": [1, 12], "confidence": "high" },
+  "modelVersion": "churn-logreg-55f-thr0.3350-96a61d4da375"
 }
 ```
 
-The `confidence` and `magnitude` values above are illustrative of the shape, not
-of a specific run — run the request to get real ones. For a response captured
-from the committed holdout with every number real, see
-[What a real response looks like](#what-a-real-response-looks-like).
+These values are the compiled engine's output for exactly these fields on
+2026-12-05 (`id` omitted). `confidence` equals `churnProbability` by contract;
+see [What a real response looks like](#what-a-real-response-looks-like) for what
+each number means.
 
 `modelVersion` is **not** illustrative, and it read `churn-logreg-55f-thr0.5400`
 here until this pass. That string is a fact a reader can check against
@@ -787,7 +819,7 @@ DATABASE_URL=postgresql://ai:ai_secret@localhost:5432/ai_platform \
 ### Model evaluation
 
 ```bash
-python scripts/export_holdout.py   # once; needs network + pandas, sklearn
+powershell -ExecutionPolicy Bypass -File ai-decision-system\make-fixture.ps1   # after a retrain only
 npm run build --workspace=ai-decision-system
 npm run evaluate --workspace=ai-decision-system
 ```
@@ -811,8 +843,12 @@ Its gates: ROC AUC, PR-AUC and Brier against both trivial baselines and
 regression floors; F1 and recall at the shipped threshold; zero trained features
 that the feature builder fails to compute; zero holdout rows rejected by the
 service's own validator; zero disagreements between `predict()` and
-`churnProbability()`; and a fixture whose recorded model version matches the
-engine's, so a retrain cannot silently turn training rows into "holdout" rows.
+`churnProbability()` (label, the `churnProbability` field, and the `confidence`
+alias); a model hash recomputed from the compiled engine's parameters that must
+equal `MODEL_HASH`, the fixture's `provenance.modelHash` and
+`training-report.json`'s `modelHash`, so a retrain cannot silently turn training
+rows into "holdout" rows and a hand-edited weight cannot pass; and a fixture
+whose recorded model version matches the engine's.
 
 ### Smoke test
 
@@ -826,10 +862,10 @@ last group is the one worth knowing about.
 
 **Numerical fidelity: the API returns the model that was measured.** Everything
 else in this project establishes that the evaluation harness scores
-`dist/engine.js` at AUC 0.8493, and that `POST /predict` returns *a plausible*
+`dist/engine.js` at AUC 0.8497, and that `POST /predict` returns *a plausible*
 probability. Neither establishes that the number crossing the HTTP boundary is
 the number that was measured — so a rounding change, a serialisation quirk or a
-store that mangled a score would leave the harness reading 0.8493 while callers
+store that mangled a score would leave the harness reading 0.8497 while callers
 received something else, and every other test would still pass.
 
 So the smoke run takes twelve real holdout customers spread across the score
@@ -859,14 +895,52 @@ offset passes every shape-based assertion and fails that one.
 
 ### Retraining
 
-```bash
-pip install scikit-learn pandas numpy scipy xgboost lightgbm optuna
-python train_model.py
+```powershell
+powershell -ExecutionPolicy Bypass -File ai-decision-system\train.ps1
+powershell -ExecutionPolicy Bypass -File ai-decision-system\make-fixture.ps1
 ```
 
-This rewrites `src/engine.ts`. Afterwards, re-run `export_holdout.py` — the
-split changes, and the evaluation harness will refuse a fixture whose model
-version no longer matches.
+This rewrites `src/engine.ts` and `training-report.json`; the fixture step
+re-exports the holdout so its `modelHash` matches. The evaluation harness
+refuses a fixture or report recorded for a different model hash.
+
+**Retraining is reproducible, and that was checked rather than assumed.** The
+pieces:
+
+- Python dependencies are locked with exact versions and hashes in
+  `requirements.txt`, compiled from `requirements.in` by
+  `uv pip compile --generate-hashes --python-version 3.11` inside
+  `python:3.11-slim` (pinned by digest in both scripts), and installed with
+  `pip install --require-hashes`. Locked: scikit-learn 1.9.1, pandas 3.1.2,
+  numpy 2.4.6, scipy 1.17.1, xgboost 3.2.0, lightgbm 4.7.0, optuna 5.1.0.
+- The dataset URL is pinned to commit `1fd6fd7` of
+  `IBM/telco-customer-churn-on-icp4d` (the only commit that touches the file),
+  and `load_data` refuses bytes whose SHA-256 is not
+  `16320c9c1ec72448db59aa0a26a0b95401046bef5d02fd3aeb906448e3055e91`.
+- Every estimator, split, Optuna sampler and bootstrap is seeded;
+  `PYTHONHASHSEED`, `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` are fixed; every
+  `n_jobs` is 1 and LightGBM runs with `deterministic=True, force_row_wise=True`.
+- `engine.ts` contains only the served model. The ensemble's metrics, the paired
+  comparison and the tenure probe go to `training-report.json`, which carries no
+  timestamps.
+
+On 2026-12-05 two full-budget runs (30/30/30/20 Optuna trials) in separate fresh
+containers, each starting from an empty copy of the Python inputs, wrote
+`src/engine.ts` with SHA-256
+`9f705fb21c8283417c7d503debff1412cbcc73b4880c53178b5b098f4892863e` both times,
+and `training-report.json` with
+`128f0f73c290745f0b1d2f5ee7760ab1b6a5518117604dcd613c0167dfebdd4c` both times.
+Both runs installed from a local wheel directory that had been downloaded once
+with `--require-hashes`, because a direct download over this network returned a
+corrupted `nvidia-nccl-cu12` wheel that the hash check rejected. Each install
+re-verified every hash.
+
+**Warnings are no longer suppressed.** `train_model.py` used to start with
+`warnings.filterwarnings("ignore")`, and that hid a training defect: under pandas
+3.x, `df["TotalCharges"].fillna(..., inplace=True)` is chained assignment, which
+never updates `df`, so the 11 tenure-0 rows trained on NaN-derived zeros while
+serving imputes `TotalCharges || MonthlyCharges`. The fill is now a plain
+assignment, and `pandas.errors.ChainedAssignmentError` is raised as an error.
 
 ---
 

@@ -31,7 +31,7 @@ import { generateToken } from "./auth";
 import { InMemoryPredictionStore } from "./store";
 import { INSIGHTS_WINDOW } from "./insights";
 import type { StoredPrediction } from "./types";
-import { CHURN, NO_CHURN, MODEL_VERSION, decisionThreshold } from "./engine";
+import { CHURN, NO_CHURN, MODEL_HASH, MODEL_VERSION, decisionThreshold } from "./engine";
 import { setRateLimitBackend, type RateLimitBackend } from "../../shared/security.js";
 
 /**
@@ -199,6 +199,9 @@ describe("health and status", () => {
     // `/telemetry` used to report "stacked-ensemble-xgb-lgbm-rf", an
     // architecture that has no representation at inference time.
     expect(reply.body.model).toBe(MODEL_VERSION);
+    expect(reply.body.modelHash).toBe(MODEL_HASH);
+    expect(reply.body.modelHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(reply.body.attributionBaseline).toBe("training-mean customer, log-odds");
     expect(reply.body.modelKind).toBe("logistic-regression");
     expect(String(reply.body.model)).not.toContain("ensemble");
   });
@@ -482,6 +485,8 @@ describe("POST /predict", () => {
     expect([CHURN, NO_CHURN]).toContain(reply.body.label);
     expect(reply.body.confidence).toBeGreaterThanOrEqual(0);
     expect(reply.body.confidence).toBeLessThanOrEqual(1);
+    // Explicit field added alongside the legacy one; same value by contract.
+    expect(reply.body.churnProbability).toBe(reply.body.confidence);
     expect(Array.isArray(reply.body.explanation)).toBe(true);
     expect(String(reply.body.recommendation).length).toBeGreaterThan(0);
   });

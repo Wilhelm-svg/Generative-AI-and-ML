@@ -40,7 +40,9 @@ import { hasPermission, type Role } from "../../shared/security.js";
 import { authenticate, generateToken, tokenEndpointEnabled, type TokenPayload } from "./auth.js";
 import { HttpError, toErrorResponse } from "./errors.js";
 import {
+  ATTRIBUTION_BASELINE,
   CHURN,
+  MODEL_HASH,
   MODEL_VERSION,
   NO_CHURN,
   decisionThreshold,
@@ -455,12 +457,14 @@ async function handlePredict(
       model: MODEL_VERSION,
     },
     async () => {
-      const { label, confidence } = predict(record);
+      // `confidence` is P(churn) for both labels — the same value as
+      // `churnProbability`, kept for backward compatibility. See engine.ts.
+      const { label, churnProbability, confidence } = predict(record);
       const explanation = explain(record, label);
       const recommendation = recommend(label, explanation, record.fields);
       // The survival estimate was computed by code that no route called, while
       // the root README advertised "WHEN they churn" as a feature.
-      const timeToChurn = estimateTimeToChurn(record, confidence);
+      const timeToChurn = estimateTimeToChurn(record, churnProbability);
 
       const stored: StoredPrediction = {
         id: record.id,
@@ -490,6 +494,7 @@ async function handlePredict(
     {
       id: result.stored.id,
       label: result.stored.label,
+      churnProbability: result.stored.confidence,
       confidence: result.stored.confidence,
       explanation: result.stored.explanation,
       recommendation: result.stored.recommendation,
@@ -662,8 +667,12 @@ async function handleStatus(
     service: SERVICE,
     // The served architecture, not the training pipeline.
     model: MODEL_VERSION,
+    // SHA-256 of the served weights, scaler and threshold: the model's
+    // identity, where `model` is a readable label.
+    modelHash: MODEL_HASH,
     modelKind: "logistic-regression",
     decisionThreshold: decisionThreshold(),
+    attributionBaseline: ATTRIBUTION_BASELINE,
     labels: [CHURN, NO_CHURN],
     requiredFields: REQUIRED_INPUT_FIELDS.length,
     database: databaseReachable

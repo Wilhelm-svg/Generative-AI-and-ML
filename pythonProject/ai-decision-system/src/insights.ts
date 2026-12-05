@@ -17,7 +17,14 @@ const INSIGHTS_THRESHOLD = 10;
 export const INSIGHTS_WINDOW = 1000;
 
 /**
- * Confidence at or above which a churn prediction is called high-confidence.
+ * Churn probability at or above which a churn prediction is called high-risk.
+ *
+ * `StoredPrediction.confidence` is P(churn) for every row, including "No
+ * Churn" rows — it is not the probability of the stored label. The insights
+ * below therefore describe it as a churn probability. They used to call it
+ * "confidence", so an average over mostly-"No Churn" rows read as "the model
+ * is 25% confident" when it meant "the average customer has a 25% churn
+ * probability".
  *
  * Unchanged at 0.75, but it now means what it says, and that is worth recording
  * because the same constant used to mean something weaker.
@@ -66,15 +73,15 @@ export function generateInsights(predictions: StoredPrediction[]): Insight[] {
     });
   }
 
-  // --- Insight 2: Average confidence ---
-  const validConfidences = predictions.filter(
+  // --- Insight 2: Average churn probability ---
+  const validProbabilities = predictions.filter(
     (p) => typeof p.confidence === "number" && !isNaN(p.confidence),
   );
-  if (validConfidences.length > 0) {
-    const avgConfidence =
-      validConfidences.reduce((sum, p) => sum + p.confidence, 0) / validConfidences.length;
+  if (validProbabilities.length > 0) {
+    const avgChurnProbability =
+      validProbabilities.reduce((sum, p) => sum + p.confidence, 0) / validProbabilities.length;
     insights.push({
-      statement: `Average prediction confidence across all records is ${(avgConfidence * 100).toFixed(1)}%.`,
+      statement: `Average predicted churn probability across all records is ${(avgChurnProbability * 100).toFixed(1)}%.`,
     });
   }
 
@@ -92,7 +99,7 @@ export function generateInsights(predictions: StoredPrediction[]): Insight[] {
     });
   }
 
-  // --- Insight 4: High-confidence churn rate ---
+  // --- Insight 4: High churn-probability rate ---
   //
   // This filtered on the string "churn". The engine only ever emits "Churn",
   // so the comparison was false for every record ever produced and this insight
@@ -105,7 +112,7 @@ export function generateInsights(predictions: StoredPrediction[]): Insight[] {
   if (highConfidenceChurn.length > 0) {
     const pct = Math.round((highConfidenceChurn.length / total) * 100);
     insights.push({
-      statement: `${pct}% of records show high-confidence churn risk (confidence ≥ ${Math.round(
+      statement: `${pct}% of records show high churn risk (churn probability ≥ ${Math.round(
         HIGH_CONFIDENCE * 100,
       )}%).`,
     });

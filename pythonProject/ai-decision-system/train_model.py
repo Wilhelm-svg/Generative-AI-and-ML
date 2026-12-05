@@ -32,18 +32,29 @@ Validation:
                     src/engine.ts header for why the result sits near 0.5 by
                     construction and what it does and does not tell you.
 
-Reproducibility caveat: the training data is fetched over the network from
-DATA_URL, so a rerun is only as reproducible as that URL. The evaluation harness
-in scripts/evaluate.mjs uses a committed fixture for this reason.
+Reproducibility: the training data is fetched from DATA_URL, which is pinned to
+a commit rather than a branch, and its SHA-256 is checked against DATA_SHA256
+before a single row is parsed. Dependencies are locked with hashes in
+requirements.txt (compiled from requirements.in), every estimator, split,
+sampler and bootstrap is seeded, and every parallel component runs with
+N_JOBS threads. Two runs from scratch therefore write a byte-identical
+src/engine.ts; the README records the two SHA-256 values that showed it.
+Metrics of the benchmark ensemble and the tenure probe go to
+training-report.json rather than into engine.ts, so the served artefact depends
+only on the served model.
 
-pip install: scikit-learn pandas numpy scipy xgboost lightgbm optuna
+pip install --require-hashes -r requirements.txt
 """
 
 # ── Imports ────────────────────────────────────────────────────────────────
+import hashlib
+import io
 import json
 import math
 import os
+import struct
 import time
+import urllib.request
 import warnings
 from typing import Any
 
@@ -72,7 +83,9 @@ from sklearn.metrics import (
     precision_score, recall_score, roc_auc_score, roc_curve,
     average_precision_score, brier_score_loss,
 )
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import (
+    StratifiedKFold, TunedThresholdClassifierCV, train_test_split,
+)
 from sklearn.preprocessing import StandardScaler
 
 # NOTE: optuna, xgboost and lightgbm are imported inside the two functions that
@@ -89,13 +102,29 @@ from sklearn.preprocessing import StandardScaler
 # Deferred, the data pipeline is importable with pandas and scikit-learn alone.
 # Nothing else changes: both functions below import what they need on entry, and
 # a missing dependency still fails immediately and by name when training runs.
-warnings.filterwarnings("ignore")
+#
+# Warnings are NOT suppressed. This line used to be
+# `warnings.filterwarnings("ignore")`, and it hid a real defect: under pandas
+# 3.x Copy-on-Write, `df["TotalCharges"].fillna(..., inplace=True)` writes into
+# a temporary copy and leaves `df` untouched, so the 11 blank-TotalCharges rows
+# trained on NaN-derived zeros while the TypeScript engine imputes
+# `|| monthly`. pandas announces exactly that with ChainedAssignmentError
+# (https://pandas.pydata.org/docs/reference/api/pandas.errors.ChainedAssignmentError.html),
+# and the blanket filter swallowed it. It is now escalated to an error so the
+# same mistake cannot train a model again; FutureWarning and everything else
+# keep the default behaviour and are printed.
+warnings.simplefilter("error", pd.errors.ChainedAssignmentError)
 
 # ── Constants ──────────────────────────────────────────────────────────────
+#
+# Pinned to the commit that added the file (1fd6fd7, "Add data set.", the only
+# commit that touches it), not to `master`, and verified by SHA-256 before use.
+# A branch URL makes every number below contingent on nobody pushing to it.
 DATA_URL = (
     "https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/"
-    "master/data/Telco-Customer-Churn.csv"
+    "1fd6fd70906479be1712e64cfc0ea89f58466629/data/Telco-Customer-Churn.csv"
 )
+DATA_SHA256 = "16320c9c1ec72448db59aa0a26a0b95401046bef5d02fd3aeb906448e3055e91"
 REQUIRED_FIELDS = [
     "tenure", "MonthlyCharges", "TotalCharges", "SeniorCitizen",
     "Partner", "Dependents", "PhoneService", "MultipleLines",
@@ -104,7 +133,16 @@ REQUIRED_FIELDS = [
     "PaperlessBilling", "PaymentMethod",
 ]
 RANDOM_STATE = 42
+# Fixed rather than -1. With -1 the thread count is whatever the host has, and
+# LightGBM's histogram sums are only order-stable across thread counts with
+# `deterministic=True`; a fixed count removes the host from the result.
+N_JOBS = 1
+# The F1 threshold grid, unchanged from the previous hand-rolled search.
+THRESHOLD_GRID = np.linspace(0.1, 0.9, 161)
 ENGINE_TS_PATH = os.path.join(os.path.dirname(__file__), "src", "engine.ts")
+# Run metrics that do not belong in the served artefact: the benchmark
+# ensemble, the paired ensemble-vs-LR comparison and the tenure probe.
+REPORT_PATH = os.path.join(os.path.dirname(__file__), "training-report.json")
 
 # ── Search budget ──────────────────────────────────────────────────────────
 #
@@ -142,6 +180,10 @@ def _budget(name: str, default: int) -> int:
 
 TRIALS_BASE = _budget("OPTUNA_TRIALS_BASE", 30)
 TRIALS_META = _budget("OPTUNA_TRIALS_META", 20)
+
+# LightGBM is only order-stable across runs with these two set; see
+# https://lightgbm.readthedocs.io/en/v4.7.0/Parameters.html#deterministic
+_LGB_DETERMINISM = {"n_jobs": N_JOBS, "deterministic": True, "force_row_wise": True}
 
 _STARTED = time.time()
 
@@ -185,7 +227,16 @@ def load_data(url: str = DATA_URL) -> pd.DataFrame:
     print("SECTION 1 — DATA LOADING")
     print("=" * 70)
     print(f"  Fetching: {url}")
-    df = pd.read_csv(url)
+    with urllib.request.urlopen(url, timeout=60) as response:
+        payload = response.read()
+    digest = hashlib.sha256(payload).hexdigest()
+    if url == DATA_URL and digest != DATA_SHA256:
+        raise SystemExit(
+            f"Source CSV SHA-256 mismatch: expected {DATA_SHA256}, got {digest}. "
+            f"Refusing to train on bytes that are not the pinned dataset."
+        )
+    print(f"  SHA-256 {digest} (verified)")
+    df = pd.read_csv(io.BytesIO(payload))
     print(f"  Loaded {len(df):,} rows × {len(df.columns)} columns")
     return df
 
@@ -207,7 +258,11 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
     df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
     n_missing = df["TotalCharges"].isna().sum()
     print(f"  TotalCharges: {n_missing} missing → imputed with MonthlyCharges")
-    df["TotalCharges"].fillna(df["MonthlyCharges"], inplace=True)
+    # Plain assignment. The previous `df["TotalCharges"].fillna(..., inplace=True)`
+    # is chained assignment, which under pandas 3.x Copy-on-Write never updates
+    # `df` — so these rows reached engineer_features as NaN and were zeroed there.
+    df["TotalCharges"] = df["TotalCharges"].fillna(df["MonthlyCharges"])
+    assert df["TotalCharges"].notna().all(), "TotalCharges imputation failed"
     df["Churn"] = (df["Churn"].str.strip().str.lower() == "yes").astype(int)
     churn_rate = df["Churn"].mean()
     print(f"  Churn rate: {churn_rate:.2%}  (imbalance ratio ≈ {(1-churn_rate)/churn_rate:.1f}:1)")
@@ -435,17 +490,18 @@ def walk_forward_validation(X: pd.DataFrame, y: pd.Series, n_folds: int = 6) -> 
         # Simple stacked ensemble for walk-forward (no HPO to save time)
         base_estimators = [
             ('xgb', xgb.XGBClassifier(n_estimators=100, max_depth=3, learning_rate=0.1, 
-                                      random_state=RANDOM_STATE, eval_metric='logloss')),
+                                      random_state=RANDOM_STATE, eval_metric='logloss',
+                                      n_jobs=N_JOBS)),
             ('lgb', lgb.LGBMClassifier(n_estimators=100, max_depth=3, learning_rate=0.1,
-                                       random_state=RANDOM_STATE, verbose=-1)),
+                                       random_state=RANDOM_STATE, verbose=-1, **_LGB_DETERMINISM)),
             ('rf', RandomForestClassifier(n_estimators=100, max_depth=5, 
-                                          random_state=RANDOM_STATE, n_jobs=-1))
+                                          random_state=RANDOM_STATE, n_jobs=N_JOBS))
         ]
         meta_learner = LogisticRegression(C=0.1, class_weight="balanced", max_iter=1000,
                                           random_state=RANDOM_STATE, solver="lbfgs")
         
         clf = StackingClassifier(estimators=base_estimators, final_estimator=meta_learner,
-                                 cv=3, n_jobs=-1)
+                                 cv=3, n_jobs=N_JOBS)
         log(f"  Fold {fold+1}/{n_folds}: fitting on {train_end:,} rows...")
         clf.fit(X_tr_s, y_tr)
         proba = clf.predict_proba(X_te_s)[:, 1]
@@ -516,6 +572,7 @@ def train_model(
             'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
             'random_state': RANDOM_STATE,
             'eval_metric': 'logloss',
+            'n_jobs': N_JOBS,
             # `use_label_encoder` removed. It was retired in XGBoost 1.7 and
             # XGBoost itself says so on every fit:
             #   WARNING: Parameters: { "use_label_encoder" } are not used.
@@ -571,7 +628,8 @@ def train_model(
             'subsample': trial.suggest_float('subsample', 0.6, 1.0),
             'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
             'random_state': RANDOM_STATE,
-            'verbose': -1
+            'verbose': -1,
+            **_LGB_DETERMINISM,
         }
         clf = lgb.LGBMClassifier(**params)
         skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
@@ -604,7 +662,7 @@ def train_model(
             'min_samples_leaf': trial.suggest_int('min_samples_leaf', 1, 10),
             'max_features': trial.suggest_categorical('max_features', ['sqrt', 'log2']),
             'random_state': RANDOM_STATE,
-            'n_jobs': -1
+            'n_jobs': N_JOBS
         }
         clf = RandomForestClassifier(**params)
         skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
@@ -628,10 +686,14 @@ def train_model(
     print(f"    Best params: {best_rf_params}")
 
     # ── Optuna HPO for Meta-Learner (Logistic Regression) ────────────────────
-    print("\n  [Meta] Optimizing Logistic Regression meta-learner with Optuna...")
+    # Tuned for the configuration that ships: unweighted. This objective used to
+    # fit with class_weight='balanced' and the winning C was then reused for the
+    # unweighted export model, so the regularisation that shipped had been
+    # selected for a different model.
+    print("\n  [Meta] Optimizing Logistic Regression C (unweighted, as shipped) with Optuna...")
     def objective_lr(trial):
         C = trial.suggest_float('C', 0.001, 10.0, log=True)
-        clf = LogisticRegression(C=C, class_weight='balanced', max_iter=1000,
+        clf = LogisticRegression(C=C, max_iter=1000,
                                  random_state=RANDOM_STATE, solver='lbfgs')
         skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
         aucs = []
@@ -657,28 +719,31 @@ def train_model(
     print("\n  Building stacked ensemble with optimized hyperparameters...")
     base_estimators = [
         ('xgb', xgb.XGBClassifier(**best_xgb_params, random_state=RANDOM_STATE,
-                                  eval_metric='logloss')),
-        ('lgb', lgb.LGBMClassifier(**best_lgb_params, random_state=RANDOM_STATE, verbose=-1)),
-        ('rf', RandomForestClassifier(**best_rf_params, random_state=RANDOM_STATE, n_jobs=-1))
+                                  eval_metric='logloss', n_jobs=N_JOBS)),
+        ('lgb', lgb.LGBMClassifier(**best_lgb_params, random_state=RANDOM_STATE, verbose=-1,
+                                   **_LGB_DETERMINISM)),
+        ('rf', RandomForestClassifier(**best_rf_params, random_state=RANDOM_STATE, n_jobs=N_JOBS))
     ]
     
-    meta_learner = LogisticRegression(C=best_C, class_weight='balanced', max_iter=1000,
+    # Unweighted, like the served model. The meta-learner used
+    # class_weight='balanced' while the served LR did not, so the Brier
+    # comparison that justified shipping the LR compared a prior-shifted model
+    # against a calibrated one and could not say which architecture was better.
+    meta_learner = LogisticRegression(C=best_C, max_iter=1000,
                                       random_state=RANDOM_STATE, solver='lbfgs')
     
-    final_clf = StackingClassifier(
+    stack = StackingClassifier(
         estimators=base_estimators,
         final_estimator=meta_learner,
         cv=5,
-        n_jobs=-1
+        n_jobs=N_JOBS
     )
     
-    log("  Fitting the final stacked ensemble (3 base models x 5 CV folds + meta)...")
-    final_clf.fit(X_tr_s, y_train)
+    log("  Fitting the stacked ensemble with a cross-validated threshold "
+        "(5 threshold folds + refit, each 3 base models x 5 CV folds + meta)...")
+    final_clf, threshold = tune_threshold(stack, X_tr_s, y_train, "stack")
     log("  Stacked ensemble fitted")
 
-    # Extract meta-learner for export
-    meta_clf = final_clf.final_estimator_
-    
     print(f"\n  ✓ Stacked ensemble trained successfully")
     print(f"    Base models: XGBoost, LightGBM, Random Forest")
     print(f"    Meta-learner: Logistic Regression (C={best_C:.4f})")
@@ -716,32 +781,51 @@ def train_model(
     # probability and choosing an operating point are two different jobs, and
     # balanced weighting conflates them.
     print(f"\n  Training standalone Logistic Regression for TypeScript export...")
-    export_clf = LogisticRegression(C=best_C, max_iter=1000,
-                                     random_state=RANDOM_STATE, solver='lbfgs')
-    export_clf.fit(X_tr_s, y_train)
+    export_lr = LogisticRegression(C=best_C, max_iter=1000,
+                                   random_state=RANDOM_STATE, solver='lbfgs')
+    export_clf, export_threshold = tune_threshold(export_lr, X_tr_s, y_train, "export")
     print(f"  ✓ Export model trained, unweighted (for engine.ts)")
 
-    return final_clf, scaler, best_C, meta_clf, export_clf
+    return final_clf, threshold, scaler, best_C, export_clf, export_threshold
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # SECTION 7 — THRESHOLD OPTIMISATION
 # ══════════════════════════════════════════════════════════════════════════════
 
-def optimise_threshold(y_val: pd.Series, proba_val: np.ndarray) -> float:
+def tune_threshold(estimator, X: np.ndarray, y: pd.Series, label: str) -> tuple:
+    """Choose the F1-maximising threshold out of sample, then refit.
+
+    The threshold used to be chosen on X_val, which was carved out of X_train —
+    the rows both models had just been fitted on. In-sample probabilities are
+    sharper than out-of-sample ones, so that threshold was tuned to a
+    distribution the model never produces on new customers.
+
+    TunedThresholdClassifierCV (scikit-learn 1.9,
+    https://scikit-learn.org/1.9/modules/generated/sklearn.model_selection.TunedThresholdClassifierCV.html)
+    scores each candidate threshold on the held-out fold of every split, picks
+    `best_threshold_`, and with `refit=True` refits the estimator on all of `X`
+    as `estimator_`, so the threshold is never chosen on rows the scoring model
+    was fitted on. Same objective (F1 on the churn class) and the same 161-point
+    grid as the search it replaces.
+    """
     print("\n" + "=" * 70)
-    print("SECTION 7 — THRESHOLD OPTIMISATION (F1 on validation set)")
+    print(f"SECTION 7 — THRESHOLD OPTIMISATION [{label}] (F1, 5-fold out-of-fold)")
     print("=" * 70)
-
-    best_f1, best_thresh = -1.0, 0.5
-    for t in np.linspace(0.1, 0.9, 161):
-        preds = (proba_val >= t).astype(int)
-        f1 = f1_score(y_val, preds, zero_division=0)
-        if f1 > best_f1:
-            best_f1, best_thresh = f1, float(t)
-
-    print(f"  Optimal threshold: {best_thresh:.3f}  (F1={best_f1:.4f})")
-    return best_thresh
+    tuned = TunedThresholdClassifierCV(
+        estimator,
+        scoring="f1",
+        response_method="predict_proba",
+        thresholds=THRESHOLD_GRID,
+        cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE),
+        refit=True,
+        n_jobs=N_JOBS,
+    )
+    tuned.fit(X, y)
+    # Rounded to the 4dp engine.ts serves, so Python evaluates the same cut-off.
+    best = round(float(tuned.best_threshold_), 4)
+    print(f"  Optimal threshold: {best:.4f}  (cross-validated F1={tuned.best_score_:.4f})")
+    return tuned.estimator_, best
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -793,6 +877,83 @@ def full_evaluation(
     return train_m, test_m
 
 
+def paired_bootstrap(
+    y_true: pd.Series, proba_a: np.ndarray, proba_b: np.ndarray, iterations: int = 2000,
+) -> dict:
+    """Paired percentile bootstrap of (A − B) for ROC AUC and Brier.
+
+    Paired: each resample draws one set of row indices and scores BOTH models on
+    it, so the interval is for the difference on the same customers rather than
+    two independent intervals that overlap for reasons unrelated to the models.
+    Seeded so the interval reproduces.
+    """
+    y = np.asarray(y_true)
+    rng = np.random.default_rng(RANDOM_STATE)
+    n = len(y)
+    d_auc, d_brier = [], []
+    for _ in range(iterations):
+        idx = rng.integers(0, n, size=n)
+        if y[idx].min() == y[idx].max():
+            continue  # single-class resample: AUC undefined, skipped not zeroed
+        d_auc.append(roc_auc_score(y[idx], proba_a[idx]) - roc_auc_score(y[idx], proba_b[idx]))
+        d_brier.append(brier_score_loss(y[idx], proba_a[idx]) - brier_score_loss(y[idx], proba_b[idx]))
+
+    def summary(point: float, draws: list) -> dict:
+        low, high = np.percentile(draws, [2.5, 97.5])
+        return {"delta": round(float(point), 4), "ci95": [round(float(low), 4), round(float(high), 4)]}
+
+    return {
+        "method": "paired percentile bootstrap, delta = ensemble - logistic regression",
+        "iterations": len(d_auc),
+        "seed": RANDOM_STATE,
+        "rows": n,
+        "auc": summary(roc_auc_score(y, proba_a) - roc_auc_score(y, proba_b), d_auc),
+        "brier": summary(brier_score_loss(y, proba_a) - brier_score_loss(y, proba_b), d_brier),
+    }
+
+
+def served_parameters(
+    export_clf: LogisticRegression, scaler: StandardScaler, threshold: float,
+) -> dict:
+    """The parameters exactly as engine.ts will hold them.
+
+    Rounded here, once, so the hash below, the TypeScript literals and any
+    Python-side use all describe the same doubles.
+    """
+    return {
+        "weights": [float(w) for w in export_clf.coef_[0]],
+        "intercept": float(f"{float(export_clf.intercept_[0]):.6f}"),
+        "means": [round(float(m), 6) for m in scaler.mean_],
+        "stds": [round(float(s), 6) for s in scaler.scale_],
+        "threshold": float(f"{threshold:.4f}"),
+    }
+
+
+def model_hash(feature_names: list[str], params: dict) -> str:
+    """SHA-256 identity of the served model.
+
+    Canonical serialisation, reproduced byte for byte by scripts/evaluate.mjs:
+
+        UTF-8( JSON(feature_names, no whitespace, ASCII-escaped) ) || 0x0A
+        || float64-LE(weights[0..n)) || float64-LE(intercept)
+        || float64-LE(means[0..n))   || float64-LE(stds[0..n))
+        || float64-LE(threshold)
+
+    Raw IEEE-754 bytes rather than decimal text, because Python and JavaScript
+    format some doubles differently (1e-05 vs 0.00001) while agreeing on the
+    bits. Any change to a weight, the intercept, the scaler or the threshold
+    changes the hash; the old version string changed only with the threshold.
+    """
+    blob = bytearray(json.dumps(feature_names, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+    blob += b"\n"
+    values = (
+        params["weights"] + [params["intercept"]] + params["means"] + params["stds"]
+        + [params["threshold"]]
+    )
+    blob += struct.pack(f"<{len(values)}d", *values)
+    return hashlib.sha256(bytes(blob)).hexdigest()
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # SECTION 9 — EXPORT TO engine.ts
 # ══════════════════════════════════════════════════════════════════════════════
@@ -805,11 +966,9 @@ def export_engine_ts(
     survival_table: dict,
     train_metrics: dict,
     test_metrics: dict,
-    wf_result: dict,
     best_C: float,
     monthly_max: float,
-    stack_test_metrics: dict,
-) -> None:
+) -> str:
     """Write src/engine.ts.
 
     `monthly_max` is the divisor `engineer_features` uses for `value_score`. It
@@ -824,14 +983,19 @@ def export_engine_ts(
     print("SECTION 9 — EXPORT TO src/engine.ts")
     print("=" * 70)
 
-    weights    = export_clf.coef_[0].tolist()
-    intercept  = float(export_clf.intercept_[0])
-    means      = scaler.mean_.tolist()
-    stds       = scaler.scale_.tolist()
+    params     = served_parameters(export_clf, scaler, threshold)
+    weights    = params["weights"]
+    intercept  = params["intercept"]
+    means      = params["means"]
+    stds       = params["stds"]
 
     auc_gap = train_metrics["auc"] - test_metrics["auc"]
 
-    model_version = f"churn-logreg-{len(feature_names)}f-thr{threshold:.4f}"
+    digest = model_hash(feature_names, params)
+    # Keeps the `churn-logreg-` family prefix that shared/observability.ts prices
+    # on, and now ends in the weights' identity, so two different models can no
+    # longer share a version string just because they share a threshold.
+    model_version = f"churn-logreg-{len(feature_names)}f-thr{threshold:.4f}-{digest[:12]}"
 
     header = f'''/**
  * Prediction Engine — logistic regression over {len(feature_names)} standardised features
@@ -862,35 +1026,14 @@ def export_engine_ts(
  *
  * ── WHY THE SIMPLE MODEL IS THE ONE THAT SHIPS ──────────────────────────────
  *
- * Not because the ensemble was too awkward to serve — because it does not beat
- * this model. Both scored on the same held-out rows, through the same metric
- * code, each at its own F1-optimal threshold:
- *
- *                          ensemble    this model
- *   Threshold-independent (these decide it):
- *     ROC AUC              {stack_test_metrics['auc']:.4f}      {test_metrics['auc']:.4f}
- *     PR-AUC               {stack_test_metrics['avg_prec']:.4f}      {test_metrics['avg_prec']:.4f}
- *     Brier                {stack_test_metrics['brier']:.4f}      {test_metrics['brier']:.4f}
- *   At each model's own operating point:
- *     F1                   {stack_test_metrics['f1']:.4f}      {test_metrics['f1']:.4f}
- *     Precision            {stack_test_metrics['precision']:.4f}      {test_metrics['precision']:.4f}
- *     Recall               {stack_test_metrics['recall']:.4f}      {test_metrics['recall']:.4f}
- *     Accuracy             {stack_test_metrics['accuracy']:.4f}      {test_metrics['accuracy']:.4f}
- *
- * The split matters. Precision, recall, accuracy and F1 move when a threshold
- * moves, and these two models sit at different operating points by
- * construction, so they describe a choice as much as a capability. ROC AUC and
- * PR-AUC cannot be changed by thresholding, and the Brier score is a proper
- * scoring rule over the probabilities themselves — those are the comparison,
- * and this model is ahead on all three.
- *
- * So a stacked ensemble of XGBoost, LightGBM and a random forest, tuned over
- * 110 Optuna trials, does not out-rank a 55-weight dot product on this dataset.
- * The ensemble is therefore kept as a benchmark rather than a candidate: it is
- * what makes "we ship a logistic regression" a measured decision instead of a
- * preference. Where it leads on precision and accuracy, that is its higher
- * threshold — it predicts churn less often, so it is right more often when it
- * does and misses more churners.
+ * train_model.py scores both models on the same held-out rows and writes the
+ * comparison — ROC AUC and Brier differences with a paired bootstrap 95% CI —
+ * to training-report.json, not here. This file is the served artefact, and its
+ * bytes depend only on the served model; the benchmark's numbers belong to a
+ * different model and are kept out so a retrain of the ensemble cannot change
+ * them. Both models are fitted unweighted and both thresholds are chosen out of
+ * fold, so the comparison is between architectures rather than between a
+ * prior-shifted model and a calibrated one.
  *
  * Shipping this model also buys two things the ensemble cannot. The attribution
  * is exact — each feature's contribution is precisely wᵢ·(xᵢ−μᵢ)/σᵢ, not an
@@ -905,21 +1048,21 @@ def export_engine_ts(
  *      quoted for it belonged to something else. Both models are now scored
  *      above, and `scripts/evaluate.mjs` independently scores *this file*
  *      through its compiled public API against a committed holdout.
- *   2. Its threshold belonged to another model. The shipped value was
- *      F1-maximised on the *stack's* validation probabilities and then applied
- *      here. It is now chosen on this model's own validation predictions —
- *      {threshold:.4f} — from a split carved out of the training data, so the
- *      holdout stays out-of-sample.
+ *   2. Its threshold belonged to another model, and then to rows the model
+ *      had been fitted on. It was first F1-maximised on the *stack's*
+ *      probabilities, then on this model's own predictions for a validation
+ *      split that was a subset of its training rows. It is now chosen by
+ *      TunedThresholdClassifierCV: F1 is scored on the held-out fold of a
+ *      5-fold split of the training data, and the model is refitted on all
+ *      training rows with the threshold fixed at {threshold:.4f}.
  *
- * This model is also fitted WITHOUT `class_weight="balanced"`, unlike the
- * stack's meta-learner. Balanced weighting is equivalent to fitting on a 50/50
- * dataset, so it returns probabilities calibrated to a prior the data does not
- * have: expected calibration error measured 0.1506 with all ten deciles
- * over-predicting, and a single prior-shift constant accounted for 90.2% of it.
- * Unweighted maximum likelihood is calibrated on the training distribution by
- * construction, and the class imbalance is handled in the threshold instead,
- * which is where a decision belongs. Estimating a probability and choosing an
- * operating point are separate jobs. ECE after the change: 0.0163.
+ * This model is fitted WITHOUT `class_weight="balanced"`, and so is the
+ * benchmark stack's meta-learner. Balanced weighting is equivalent to fitting on
+ * a 50/50 dataset, so it returns probabilities calibrated to a prior the data
+ * does not have: expected calibration error once measured 0.1506 with all ten
+ * deciles over-predicting. Unweighted maximum likelihood is calibrated on the
+ * training distribution by construction, and the class imbalance is handled in
+ * the threshold instead. `scripts/evaluate.mjs` reports the current ECE.
  *
  * ── MEASURED PERFORMANCE OF THIS MODEL ──────────────────────────────────────
  *
@@ -933,14 +1076,16 @@ def export_engine_ts(
  *   PR-AUC (test)        : {test_metrics['avg_prec']:.4f}
  *   Precision / recall   : {test_metrics['precision']:.4f} / {test_metrics['recall']:.4f}  @ threshold {threshold:.4f}
  *   Train→test AUC gap   : {auc_gap:+.4f}
- *   Regularisation       : L2, C={best_C:.4f} (selected by Optuna on the training split)
+ *   Regularisation       : L2, C={best_C:.4f} (selected by Optuna on the training split, unweighted)
+ *   Model hash (SHA-256) : {digest}
  *
  * `scripts/evaluate.mjs` reproduces these independently against a committed
  * holdout, through the compiled artefact, and fails the build if they regress.
  *
  * ── THE TENURE-EXTRAPOLATION PROBE, AND WHY IT READS ≈0.5 ───────────────────
  *
- *   Tenure-band extrapolation: AUC={wf_result['mean_auc']:.4f} ± {wf_result['std_auc']:.4f} ({len(wf_result['folds'])} expanding folds)
+ * The probe's figure is in training-report.json (it is a stacked-ensemble
+ * measurement, not a property of this file).
  *
  * This number used to be labelled "WALK-FORWARD" and described as "simulates
  * production deployment: train on past, test on future", printed beside a tick
@@ -972,8 +1117,12 @@ def export_engine_ts(
  * name rather than deleted, because deleting an inconvenient measurement is
  * worse than mislabelling one.
  *
- * SHAP method: wᵢ·(xᵢ − μᵢ)/σᵢ — exact for a logistic regression, which is one
- *              genuine advantage of serving the meta-learner alone.
+ * Attribution: wᵢ·(xᵢ − μᵢ)/σᵢ, in log-odds, relative to the training-mean
+ *              customer (every standardised feature at 0, where z = INTERCEPT).
+ *              Exact for a logistic regression. It says how far this
+ *              customer's score moves from that baseline because of each
+ *              feature; it is a correlational statement about the model, not a
+ *              causal one about the customer.
  * Survival   : Kaplan-Meier median time-to-churn by contract × internet.
  *
  * Generated by train_model.py — do not edit manually, run python train_model.py
@@ -989,10 +1138,17 @@ import type {{ InputRecord, FeatureContribution, ValidationError }} from "./type
 // service whose whole product is explainable decisions, "which model said this"
 // is not an optional field.
 //
-// Derived from what the model *is* rather than from a date, so it changes when
-// the model changes and can be checked against this file. It names the served
-// architecture — not the training pipeline.
+// Derived from what the model *is* rather than from a date. It used to encode
+// only the feature count and threshold, so a retrain that moved every weight
+// and kept the threshold produced the same string. It now ends in the first 12
+// hex digits of MODEL_HASH.
 export const MODEL_VERSION = "{model_version}";
+
+// SHA-256 over the canonical serialisation of (feature names, weights,
+// intercept, means, stds, threshold) — see `model_hash` in train_model.py.
+// `scripts/evaluate.mjs` recomputes it from `modelParameters()` and fails on a
+// mismatch with this constant or with the holdout fixture's provenance.
+export const MODEL_HASH = "{digest}";
 
 // ── Labels ─────────────────────────────────────────────────────────────────
 //
@@ -1138,8 +1294,20 @@ export function validateRecord(record: unknown, requiredFields: string[]): Valid
   return missing.length > 0 ? {{ error: "MISSING_FIELDS", missing }} : null;
 }}
 
-// ── Predict (WHO + confidence) ────────────────────────────────────────────
-export function predict(record: InputRecord): {{ label: ChurnLabel; confidence: number }} {{
+// ── Predict (WHO + probability) ───────────────────────────────────────────
+//
+// `churnProbability` is P(churn | x), whichever label is returned.
+//
+// `confidence` is the same number, kept under its old name for backward
+// compatibility: it is persisted in `predictions.confidence`, returned by every
+// existing API response and averaged by `/status`, so redefining it would
+// silently change the meaning of every stored row. It is NOT the probability of
+// the predicted label — a "No Churn" answer with confidence 0.10 means a 10%
+// chance of churn, i.e. 90% for the label. New callers should read
+// `churnProbability`.
+export function predict(
+  record: InputRecord,
+): {{ label: ChurnLabel; churnProbability: number; confidence: number }} {{
   const err = validateRecord(record, REQUIRED_FIELDS);
   if (err) throw new Error(`Validation error: missing fields [${{err.missing.join(", ")}}]`);
 
@@ -1155,7 +1323,33 @@ export function predict(record: InputRecord): {{ label: ChurnLabel; confidence: 
 
   const churnProba = 1 / (1 + Math.exp(-z));
   const label: ChurnLabel = churnProba >= THRESHOLD ? CHURN : NO_CHURN;
-  return {{ label, confidence: Math.round(churnProba * 10000) / 10000 }};
+  const rounded = Math.round(churnProba * 10000) / 10000;
+  return {{ label, churnProbability: rounded, confidence: rounded }};
+}}
+
+/**
+ * The served parameters, exactly as held in this file.
+ *
+ * Exposed so `scripts/evaluate.mjs` can recompute MODEL_HASH from what actually
+ * runs, rather than trusting the constant. Copies, so a caller cannot mutate
+ * the model.
+ */
+export function modelParameters(): {{
+  featureNames: string[];
+  weights: number[];
+  intercept: number;
+  means: number[];
+  stds: number[];
+  threshold: number;
+}} {{
+  return {{
+    featureNames: [...FEATURE_NAMES],
+    weights: [...WEIGHTS],
+    intercept: INTERCEPT,
+    means: [...MEANS],
+    stds: [...STDS],
+    threshold: THRESHOLD,
+  }};
 }}
 
 /** The decision threshold the shipped model uses. Exported so the evaluation
@@ -1240,7 +1434,16 @@ export function allContributions(record: InputRecord): FeatureContribution[] {{
   return contributions;
 }}
 
-// ── Explain (WHY — true SHAP for logistic regression) ─────────────────────
+// ── Explain (WHY — exact attribution for logistic regression) ─────────────
+//
+// Each magnitude is |wᵢ·(xᵢ − μᵢ)/σᵢ| in log-odds, measured against the
+// training-mean customer (all standardised features at 0, z = INTERCEPT).
+// "positive" means the feature moves this customer's score towards churn
+// relative to that baseline. It describes what the model associates with
+// churn in the training data; it does not show that changing the feature would
+// change the customer's behaviour.
+export const ATTRIBUTION_BASELINE = "training-mean customer, log-odds";
+
 export function explain(record: InputRecord, _label: string): FeatureContribution[] {{
   const features = engineerFeatures(record.fields);
   const contributions: FeatureContribution[] = [];
@@ -1331,29 +1534,34 @@ function toNumber(v: number | string | undefined): number {{
   return isNaN(n) ? 0 : n;
 }}
 
+// The wording below is deliberately associational. The attributions come from a
+// model fitted to observational data, so "month-to-month customers churned more
+// often" is supported and "a contract will reduce this customer's risk" is not:
+// nobody has measured what an offer does. Suggestions are phrased as options to
+// test, not as predicted effects.
 function churnAdvice(f: string, tenure: number, monthly: number, contract: string, internet: string): string {{
   if (f.includes("contract_risk") || f.includes("Contract")) {{
-    if (contract === "Month-to-month") return "Offer a discounted annual or two-year contract to significantly reduce churn risk.";
+    if (contract === "Month-to-month") return "Month-to-month contracts are associated with higher churn in the training data — consider offering a discounted annual or two-year contract.";
     return "";
   }}
   if (f.includes("log_tenure") || f.includes("loyalty") || f.includes("is_new")) {{
-    if (tenure <= 3)  return "New customer at high risk — assign a dedicated success manager and prioritise onboarding.";
-    if (tenure <= 12) return "Early-stage customer churning — offer a loyalty discount or service upgrade.";
-    return "Unexpected churn for a long-tenure customer — escalate to retention team immediately.";
+    if (tenure <= 3)  return "New customer with an elevated churn score — consider a dedicated success manager and prioritised onboarding.";
+    if (tenure <= 12) return "Early-stage customer with an elevated churn score — consider a loyalty discount or service upgrade.";
+    return "Elevated churn score for a long-tenure customer, which is unusual — consider a review by the retention team.";
   }}
   if (f.includes("monthly") || f.includes("charges") || f.includes("value_score")) {{
-    if (monthly >= 80) return "High monthly charges are a churn driver — offer a price-lock or bundle discount.";
-    return "Review pricing plan and offer a tailored discount to improve perceived value.";
+    if (monthly >= 80) return "High monthly charges are associated with higher churn in the training data — consider a price-lock or bundle discount.";
+    return "Consider reviewing the pricing plan and testing a tailored discount.";
   }}
   if (f.includes("internet_risk") || f.includes("InternetService")) {{
-    if (internet === "Fiber optic") return "Fibre optic customers churn more — offer a speed upgrade, price lock, or premium SLA.";
+    if (internet === "Fiber optic") return "Fibre optic customers churned more often in the training data — consider a speed upgrade, price lock, or premium SLA.";
     return "";
   }}
   if (f.includes("payment_risk") || f.includes("PaymentMethod") || f.includes("paperless_echeck")) {{
-    return "Encourage automatic payment setup to reduce friction and missed payments.";
+    return "Electronic-check payment is associated with higher churn in the training data — consider encouraging automatic payment.";
   }}
   if (f.includes("no_support") || f.includes("TechSupport") || f.includes("OnlineSecurity")) {{
-    return "Enrol customer in proactive tech support and security bundle to increase stickiness.";
+    return "Customers without tech support or online security churned more often in the training data — consider offering a support and security bundle.";
   }}
   return "";
 }}
@@ -1385,6 +1593,9 @@ function retentionAdvice(f: string, tenure: number, contract: string): string {{
     print(f"  Written: {ENGINE_TS_PATH}  ({size_kb:.1f} KB)")
     print(f"  Features: {len(feature_names)}")
     print(f"  Threshold: {threshold:.4f}")
+    print(f"  Model hash: {digest}")
+    print(f"  engine.ts SHA-256: {hashlib.sha256(full_source.encode('utf-8')).hexdigest()}")
+    return digest
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1429,11 +1640,11 @@ def main() -> None:
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.30, random_state=RANDOM_STATE, stratify=y
     )
-    # Validation split from training for threshold optimisation
-    X_tr, X_val, y_tr, y_val = train_test_split(
-        X_train, y_train, test_size=0.15, random_state=RANDOM_STATE, stratify=y_train
-    )
-    print(f"  Train: {len(X_train):,} | Val: {len(X_val):,} | Test: {len(X_test):,}")
+    # No separate validation split. It used to be carved out of X_train, which
+    # both models were then fitted on, so the thresholds tuned on it were
+    # in-sample. Thresholds are now chosen out of fold inside X_train — see
+    # tune_threshold().
+    print(f"  Train: {len(X_train):,} | Test: {len(X_test):,}")
 
     # ── Survival analysis (WHEN), fitted on the training rows only ───────────
     #
@@ -1449,34 +1660,16 @@ def main() -> None:
     # `X_train.index` carries the original row labels through `train_test_split`,
     # so the cleaned frame can be subset to exactly the training customers.
     survival_table = fit_survival_model(df_clean.loc[X_train.index])
-    clf, scaler, best_C, meta_clf, export_clf = train_model(X_train, y_train, X_test, y_test)
-
-    # ── Threshold optimisation, once per model ────────────────────────────────
+    # ── Training, with one threshold per model ────────────────────────────────
     #
     # Two thresholds, because there are two models and an operating point does
-    # not transfer between them.
-    #
-    # Previously there was one: F1-maximised over the *stack's* validation
-    # probabilities, used both to report the stack's metrics and — exported to
-    # engine.ts — to make every live decision for the standalone logistic
-    # regression. Two classifiers that rank similarly can still distribute their
-    # probability mass differently, so a threshold carried across is an
-    # assumption about the second model made from measurements of the first.
-    # `scripts/evaluate.mjs` quantified the cost on the holdout: the inherited
-    # 0.5400 gave F1 0.6354 where the export model's own best was 0.6366 at
-    # 0.550 — small, but it was never checked, and nothing made it stay small.
-    #
-    # Each model now gets a threshold chosen on its own validation predictions.
-    # `X_val` is carved out of the training split, so neither touches the test
-    # set; the holdout stays genuinely held out and the harness's figures stay
-    # out-of-sample.
-    print("\n  [stack] threshold for the ensemble's own reported metrics")
-    stack_val_proba = clf.predict_proba(scaler.transform(X_val))[:, 1]
-    threshold = optimise_threshold(y_val, stack_val_proba)
-
-    print("\n  [export] threshold for the model that actually ships")
-    export_val_proba = export_clf.predict_proba(scaler.transform(X_val))[:, 1]
-    export_threshold = optimise_threshold(y_val, export_val_proba)
+    # not transfer between them. Each is chosen out of fold by
+    # TunedThresholdClassifierCV inside train_model(), and each model is then
+    # refitted on all of X_train with its threshold fixed. Neither touches the
+    # test set, so the holdout stays held out.
+    clf, threshold, scaler, best_C, export_clf, export_threshold = train_model(
+        X_train, y_train, X_test, y_test
+    )
 
     # ── Head to head, on the same test set, through the same function ────────
     #
@@ -1536,13 +1729,9 @@ def main() -> None:
     print(f"  {'Metric':<22} {'Ensemble':>12} {'Logistic reg':>14}   Better")
     print("  " + "-" * 64)
     print("  THRESHOLD-INDEPENDENT — these decide the comparison")
-    export_ranking_wins = 0
     for label, key, better in ranking:
-        w = winner_of(key, better)
-        if w != "ensemble":
-            export_ranking_wins += 1
         print(f"  {label:<22} {stack_test_m[key]:>12.4f} "
-              f"{export_test_m[key]:>14.4f}   {w}")
+              f"{export_test_m[key]:>14.4f}   {winner_of(key, better)}")
     print("")
     print("  OPERATING POINT — reported, but each model is at its own threshold")
     for label, key, better in operating:
@@ -1555,50 +1744,79 @@ def main() -> None:
           "  (smaller is better)")
     print("")
 
-    if export_ranking_wins == len(ranking):
-        print("  VERDICT: the ensemble's complexity does not pay for itself here.")
-        print("  The logistic regression ranks at least as well on every")
-        print("  threshold-independent measure and is markedly better calibrated.")
-        print("  Serving it is therefore a measured decision, not a compromise")
-        print("  forced by the TypeScript serving path — and it additionally gives")
-        print("  exact per-feature attribution and costs nothing per request.")
-        print("  The ensemble is kept as the benchmark that establishes this.")
-        print("")
-        print("  Where the ensemble leads on precision and accuracy, that reflects")
-        print("  its higher threshold rather than better discrimination: it predicts")
-        print("  churn less often, so it is right more often when it does and misses")
-        print("  more churners. Recall differs in the opposite direction for the same")
-        print("  reason. Which trade is correct is a business decision, which is why")
-        print("  the threshold is exported and reported rather than assumed.")
-    elif export_ranking_wins > 0:
-        print("  VERDICT: mixed on the threshold-independent metrics. The models are")
-        print("  close enough that the choice rests on the other properties —")
-        print("  exact attribution, zero serving cost — and that trade should be")
-        print("  stated explicitly in the README rather than implied.")
-    else:
-        print("  VERDICT: the ensemble ranks better on every threshold-independent")
-        print("  metric. Serving the logistic regression now has a measurable cost in")
-        print("  accuracy, and the README must say so plainly instead of presenting")
-        print("  the simpler model as a free choice.")
+    # ── Paired comparison on the same test rows ──────────────────────────────
+    #
+    # The point-estimate table above cannot say whether a gap is real. This
+    # resamples the test rows once per iteration and scores both models on the
+    # same resample, so the interval is for the difference itself.
+    stack_test_proba = clf.predict_proba(scaler.transform(X_test))[:, 1]
+    export_test_proba = export_clf.predict_proba(scaler.transform(X_test))[:, 1]
+    paired = paired_bootstrap(y_test, stack_test_proba, export_test_proba)
+    print(f"  Paired bootstrap ({paired['iterations']} resamples of {paired['rows']} test rows), "
+          "ensemble minus logistic regression:")
+    for key, label, better in (("auc", "ROC AUC", "higher"), ("brier", "Brier", "lower")):
+        d = paired[key]
+        low, high = d["ci95"]
+        if low <= 0 <= high:
+            verdict = "no detectable difference (CI includes 0)"
+        elif (low > 0) == (better == "higher"):
+            verdict = "ensemble better"
+        else:
+            verdict = "logistic regression better"
+        d["verdict"] = verdict
+        print(f"    Δ{label:<8} {d['delta']:+.4f}  95% CI [{low:+.4f}, {high:+.4f}]  {verdict}")
+    print("")
+    print("  Both models are unweighted and both thresholds are chosen out of fold,")
+    print("  so this compares architectures. Where the intervals include 0 the")
+    print("  choice rests on exact attribution and zero serving cost, not accuracy.")
 
     # What the engine header reports: the SERVED model's own numbers.
     train_m, test_m = export_train_m, export_test_m
 
     # Export engine.ts (using export_clf for TypeScript compatibility)
-    export_engine_ts(
+    digest = export_engine_ts(
         export_clf=export_clf, scaler=scaler, feature_names=feature_cols,
         threshold=export_threshold, survival_table=survival_table,
         train_metrics=train_m, test_metrics=test_m,
-        wf_result=wf_result, best_C=best_C,
+        best_C=best_C,
         # The divisor `engineer_features` used for value_score. Computed on the
         # full cleaned frame, which is where it is computed above — see the
         # leakage note in the service README. Passed through so engine.ts cannot
         # hold a different constant from the one the weights were fitted with.
         monthly_max=float(df_clean["MonthlyCharges"].max()),
-        # The benchmark's numbers, so the header can show the comparison that
-        # justifies shipping this model rather than the ensemble.
-        stack_test_metrics=stack_test_m,
     )
+
+    # ── training-report.json: the run metrics that are not the served model ──
+    #
+    # No timestamps or durations, so it is as reproducible as engine.ts.
+    import sys
+
+    import lightgbm, optuna, scipy, sklearn, xgboost  # noqa: E401 — versions only
+    report = {
+        "generatedBy": "train_model.py",
+        "modelHash": digest,
+        "data": {"url": DATA_URL, "sha256": DATA_SHA256, "rows": int(len(df_clean))},
+        "split": {"testSize": 0.30, "randomState": RANDOM_STATE, "stratify": "Churn",
+                  "trainRows": int(len(X_train)), "testRows": int(len(X_test))},
+        "thresholdSelection": "TunedThresholdClassifierCV(scoring='f1', 5-fold stratified, "
+                              "161-point grid 0.10-0.90, refit=True) on the training split",
+        "searchBudget": {"trialsBase": TRIALS_BASE, "trialsMeta": TRIALS_META},
+        "servedLogisticRegression": {"C": round(best_C, 6), "threshold": export_threshold,
+                                     "train": export_train_m, "test": export_test_m},
+        "benchmarkEnsemble": {"threshold": threshold, "train": stack_train_m, "test": stack_test_m},
+        "pairedEnsembleMinusLogReg": paired,
+        "tenureBandProbe": wf_result,
+        "libraries": {
+            "python": ".".join(map(str, sys.version_info[:3])),
+            "numpy": np.__version__, "pandas": pd.__version__, "scikit-learn": sklearn.__version__,
+            "scipy": scipy.__version__, "xgboost": xgboost.__version__,
+            "lightgbm": lightgbm.__version__, "optuna": optuna.__version__,
+        },
+    }
+    with open(REPORT_PATH, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=1)
+        fh.write("\n")
+    print(f"  Written: {REPORT_PATH}")
 
     print("\n" + "█" * 70)
     print("  PIPELINE COMPLETE")

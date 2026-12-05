@@ -17,7 +17,10 @@
 
   There is no local Python on this machine, hence the container; xgboost and
   lightgbm also need the system libgomp. Needs network access once, to fetch the
-  source CSV.
+  source CSV (pinned to a commit and checked against its SHA-256).
+
+  Writes src/engine.ts (the served model) and training-report.json (the
+  benchmark ensemble, the paired comparison and the tenure probe).
 #>
 $ErrorActionPreference = "Continue"
 $here = $PSScriptRoot
@@ -38,9 +41,20 @@ Start-Transcript -Path $log -Force | Out-Null
 # is unset, which docker treats as "set to empty string" rather than "not set" —
 # so the script saw a present-but-blank value. train_model.py now treats blank as
 # absent too, but not sending it at all is the cleaner half of the fix.
+# The image is pinned by digest and the Python dependencies by hash
+# (requirements.txt, compiled from requirements.in), so a rerun installs the
+# same bytes. PYTHONHASHSEED is fixed for the same reason every estimator seed
+# is. Together with N_JOBS in train_model.py, two runs write a byte-identical
+# src/engine.ts.
+$image = "python:3.11-slim@sha256:e41613d42d4891e4930f79523f93f81bbc7632584ec65e36ab055f41a800b41e"
 $dockerArgs = @(
   "run", "--rm",
   "-e", "PYTHONUNBUFFERED=1",
+  "-e", "PYTHONHASHSEED=0",
+  # BLAS/OpenMP thread pools sized by the host would reintroduce the host into
+  # floating-point reduction order; pinned to N_JOBS in train_model.py.
+  "-e", "OMP_NUM_THREADS=1",
+  "-e", "OPENBLAS_NUM_THREADS=1",
   "-v", "${here}:/src",
   "-w", "/src"
 )
@@ -52,9 +66,9 @@ foreach ($name in @("OPTUNA_TRIALS_BASE", "OPTUNA_TRIALS_META")) {
   }
 }
 $dockerArgs += @(
-  "python:3.11-slim",
+  $image,
   "sh", "-c",
-  "apt-get update -qq && apt-get install -y -qq libgomp1 >/dev/null 2>&1 && pip install -q -r requirements.txt && python -u train_model.py"
+  "apt-get update -qq && apt-get install -y -qq libgomp1 >/dev/null 2>&1 && pip install -q --require-hashes -r requirements.txt && python -u train_model.py"
 )
 
 & docker @dockerArgs

@@ -61,11 +61,21 @@ const REPORT_PATH =
  *   PR-AUC > base rate        — better than predicting the positive class always
  *   Brier < p(1-p) ≈ 0.1950   — better than predicting the base rate constantly
  *
- * The *regression* gates below are calibrated against the measured run of the
+ * The *regression* gates below were calibrated against the measured run of the
  * served model on this fixture:
  *
  *   ROC AUC  0.8493      PR-AUC  0.6689      Brier  0.1337      ECE 0.0163
  *   F1 0.6355  precision 0.557  recall 0.740  @ threshold 0.3300
+ *
+ * That threshold was tuned on a validation split inside the training rows, so
+ * the recall and F1 floors were set from an in-sample operating point. The
+ * retrain of 2026-12-05 (threshold chosen out of fold by
+ * TunedThresholdClassifierCV, model hash 96a61d4d…) measures:
+ *
+ *   ROC AUC  0.8497      PR-AUC  0.6696      Brier  0.1335      ECE 0.0162
+ *   F1 0.6333  precision 0.558  recall 0.733  @ threshold 0.3350
+ *
+ * Every floor still holds with margin, so none was moved.
  *
  * The margins are deliberately tight — a few points — and that is defensible
  * here in a way it would not be for the other four harnesses on this platform.
@@ -167,17 +177,44 @@ function loadCompiled(moduleName) {
 
 const engine = loadCompiled("engine");
 const validation = loadCompiled("validation");
+const { computeModelHash } = loadCompiled("modelHash");
 
 const {
   MODEL_VERSION,
+  MODEL_HASH,
   CHURN,
   NO_CHURN,
   churnProbability,
   predict,
   decisionThreshold,
   missingFeatures,
+  modelParameters,
 } = engine;
 const { findInputProblems } = validation;
+
+/**
+ * The model's identity, recomputed from the parameters the engine serves.
+ *
+ * MODEL_VERSION used to be the only identity and it encoded nothing but the
+ * feature count and threshold, so a retrain that moved every weight kept the
+ * same string and a stale fixture passed the version check. The hash covers
+ * the weights, intercept, scaler and threshold; it is recomputed here rather
+ * than read, so an engine edited by hand fails even if its constant was not.
+ */
+const recomputedHash = computeModelHash(modelParameters());
+
+/**
+ * training-report.json, written by train_model.py in the same run as engine.ts.
+ * Read for the paired ensemble-vs-LR comparison, which needs the ensemble's
+ * probabilities and so cannot be computed from dist/.
+ */
+const trainingReportPath = path.join(serviceRoot, "training-report.json");
+let trainingReport = null;
+try {
+  trainingReport = JSON.parse(readFileSync(trainingReportPath, "utf-8"));
+} catch {
+  trainingReport = null;
+}
 
 const fixturePath = path.join(serviceRoot, "tests", "fixtures", "holdout.json");
 let fixture;
@@ -602,14 +639,23 @@ for (const testCase of cases) {
 
   // predict() is what the API returns; churnProbability() is what is scored
   // above. They must agree, or the metrics describe something callers never see.
+  // Three things are checked: the label, the explicit `churnProbability` field
+  // (rounded to 4dp for the response), and the documented contract that the
+  // legacy `confidence` field is the same P(churn) — not the probability of the
+  // returned label.
   const predicted = predict({ fields: testCase.fields });
   const expectedLabel = probability >= threshold ? CHURN : NO_CHURN;
-  if (predicted.label !== expectedLabel) {
+  const expectedRounded = Math.round(probability * 10000) / 10000;
+  if (
+    predicted.label !== expectedLabel ||
+    predicted.churnProbability !== expectedRounded ||
+    predicted.confidence !== predicted.churnProbability
+  ) {
     labelDisagreements.push({
       id: testCase.id,
       probability,
-      predicted: predicted.label,
-      expected: expectedLabel,
+      predicted: `${predicted.label} p=${predicted.churnProbability} confidence=${predicted.confidence}`,
+      expected: `${expectedLabel} p=${expectedRounded}`,
     });
   }
 }
@@ -669,6 +715,11 @@ emit(`# Decision-model evaluation — ${new Date().toISOString()}`);
 emit("");
 emit(`Served model: \`${MODEL_VERSION}\`   Threshold: \`${fixed(threshold, 4)}\``);
 emit(
+  `Model hash (recomputed from dist/): \`${recomputedHash}\` — engine constant ` +
+    `${recomputedHash === MODEL_HASH ? "matches" : "**DIFFERS**"}, fixture provenance ` +
+    `${provenance.modelHash === recomputedHash ? "matches" : "**DIFFERS**"}`,
+);
+emit(
   `Holdout: ${scores.length} rows, churn base rate ${pct(baseRate)} ` +
     `(${provenance.holdoutRows ?? "?"} exported from a ` +
     `${provenance.split?.testSize ?? "?"} stratified split, random_state ` +
@@ -716,7 +767,8 @@ emit(`| F1 @ ${fixed(threshold, 2)} | ${fixed(shipped.f1)} | — | ≥ ${fixed(M
 emit(`| Trained features not computed | ${absent.length} | — | 0 | — |`);
 emit(`| Holdout rows rejected by validation | ${rejected.length} | — | 0 | — |`);
 emit(
-  `| predict() vs churnProbability() disagreements | ${labelDisagreements.length} | — | 0 | — |`,
+  `| predict() vs churnProbability() disagreements (label, churnProbability, confidence alias) | ` +
+    `${labelDisagreements.length} | — | 0 | — |`,
 );
 emit("");
 emit(
@@ -961,10 +1013,11 @@ emit("## Threshold diagnostic");
 emit("");
 emit(
   `The shipped threshold is ${fixed(threshold, 4)}, chosen in train_model.py by ` +
-    `maximising F1 over *this model's* own validation predictions — a split carved out ` +
-    `of the training data, so this holdout stayed out of sample. It used to be the ` +
-    `*ensemble's* threshold, transferred across, which is an assumption about one model ` +
-    `drawn from measurements of another.`,
+    `TunedThresholdClassifierCV: F1 on the held-out fold of a 5-fold split of the ` +
+    `training data, then a refit on all training rows with the threshold fixed. It was ` +
+    `previously tuned on a validation split that was a subset of the rows the model had ` +
+    `been fitted on, and before that it was the *ensemble's* threshold. This holdout ` +
+    `played no part in either choice.`,
 );
 emit("");
 emit(
@@ -981,10 +1034,43 @@ emit(
         `on this holdout would make it a validation set and these figures would stop ` +
         `being out-of-sample.`
     : `The gap is within what differing samples of a few hundred rows produce, so the ` +
-        `validation-chosen threshold transfers to the holdout. This is reported and not ` +
+        `cross-validated threshold transfers to the holdout. This is reported and not ` +
         `applied: tuning on the holdout would make it a validation set and every figure ` +
         `above would stop being an out-of-sample measurement.`,
 );
+
+// ── Ensemble vs served model, paired ───────────────────────────────────────
+
+const paired = trainingReport?.pairedEnsembleMinusLogReg;
+emit("");
+emit("## Benchmark ensemble vs served logistic regression (paired)");
+emit("");
+if (paired && trainingReport.modelHash === recomputedHash) {
+  const ens = trainingReport.benchmarkEnsemble.test;
+  const lr = trainingReport.servedLogisticRegression.test;
+  emit(
+    `From training-report.json, written in the same run as this engine (its modelHash ` +
+      `matches). Both models unweighted, both thresholds chosen out of fold, scored on the ` +
+      `same ${paired.rows} test rows; each of ${paired.iterations} seeded resamples scores ` +
+      `both models on the same rows, so the interval is for the difference itself.`,
+  );
+  emit("");
+  emit("| Metric | Ensemble | Logistic regression | Δ (ensemble − LR) | 95% CI | Reading |");
+  emit("|---|---|---|---|---|---|");
+  emit(
+    `| ROC AUC | ${fixed(ens.auc)} | ${fixed(lr.auc)} | ${fixed(paired.auc.delta)} | ` +
+      `${fixed(paired.auc.ci95[0])} to ${fixed(paired.auc.ci95[1])} | ${paired.auc.verdict} |`,
+  );
+  emit(
+    `| Brier | ${fixed(ens.brier)} | ${fixed(lr.brier)} | ${fixed(paired.brier.delta)} | ` +
+      `${fixed(paired.brier.ci95[0])} to ${fixed(paired.brier.ci95[1])} | ${paired.brier.verdict} |`,
+  );
+} else {
+  emit(
+    "training-report.json is missing, or was written for a different model hash, so the " +
+      "paired comparison cannot be attributed to this engine.",
+  );
+}
 
 if (absent.length > 0) {
   emit("");
@@ -1102,6 +1188,28 @@ if (scoredCases.length !== scores.length) {
   failures.push(
     `segment analysis covers ${scoredCases.length} rows but ${scores.length} were scored, ` +
       `so the two are misaligned and the per-segment figures cannot be trusted`,
+  );
+}
+
+// Model identity. Mandatory, unlike the version check below: a fixture with no
+// recorded hash cannot be shown to belong to this model.
+if (recomputedHash !== MODEL_HASH) {
+  failures.push(
+    `engine parameters hash to ${recomputedHash} but MODEL_HASH says ${MODEL_HASH}: ` +
+      `src/engine.ts was edited after generation. Re-run train.ps1`,
+  );
+}
+if (provenance.modelHash !== recomputedHash) {
+  failures.push(
+    `fixture was exported for model hash "${provenance.modelHash ?? "(none)"}" but the engine ` +
+      `hashes to "${recomputedHash}". Re-run make-fixture.ps1`,
+  );
+}
+if (!trainingReport || trainingReport.modelHash !== recomputedHash) {
+  failures.push(
+    `training-report.json is missing or records model hash ` +
+      `"${trainingReport?.modelHash ?? "(none)"}", not "${recomputedHash}". It is written by ` +
+      `train_model.py in the same run as engine.ts; re-run train.ps1`,
   );
 }
 

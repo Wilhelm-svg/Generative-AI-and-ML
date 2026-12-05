@@ -40,7 +40,13 @@ export interface TimeToChurnEstimate {
 export interface PredictionResponse {
   id: string;
   label: ChurnLabel;
-  confidence: number; // 0–1
+  /** P(churn), 0–1, whichever label was returned. */
+  churnProbability: number;
+  /**
+   * The same value as `churnProbability`, kept for backward compatibility. It
+   * is NOT the probability of `label`: for "No Churn" that is 1 − confidence.
+   */
+  confidence: number;
   explanation: FeatureContribution[]; // up to 3
   recommendation: string;
   timeToChurn: TimeToChurnEstimate;
@@ -60,6 +66,7 @@ export interface StoredPrediction {
   timestamp: string;
   input: Record<string, unknown>;
   label: ChurnLabel;
+  /** P(churn) at prediction time, for both labels (`predictions.confidence`). */
   confidence: number;
   explanation: FeatureContribution[];
   recommendation: string;

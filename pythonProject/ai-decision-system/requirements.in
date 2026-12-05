@@ -1,0 +1,32 @@
+# AI Decision System - top-level Python dependencies for train_model.py and
+# scripts/export_holdout.py.
+#
+# This file is the human-edited input. requirements.txt is the lock compiled
+# from it, with exact versions and hashes for the platform train.ps1 runs on
+# (python:3.11-slim, linux x86_64). Regenerate it inside that image:
+#
+#   docker run --rm -v "${PWD}:/src" -w /src python:3.11-slim sh -c \
+#     "pip install -q uv==0.13.13 && uv pip compile requirements.in \
+#      --generate-hashes --python-version 3.11 \
+#      --python-platform x86_64-unknown-linux-gnu -o requirements.txt"
+#
+# train.ps1 and make-fixture.ps1 install with `pip install --require-hashes`,
+# so an unpinned or unhashed package fails the install instead of drifting.
+
+# Core ML libraries
+scikit-learn
+xgboost
+lightgbm
+
+# Data processing
+pandas
+numpy
+
+# Hyperparameter optimization
+optuna
+
+# Metrics
+scipy
+
+# Database connectivity (optional, for direct DB access)
+psycopg2-binary

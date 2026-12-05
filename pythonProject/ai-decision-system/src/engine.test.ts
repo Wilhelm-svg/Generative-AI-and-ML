@@ -26,6 +26,8 @@ import { describe, it, expect } from "vitest";
 import * as fc from "fast-check";
 import {
   CHURN,
+  MODEL_HASH,
+  MODEL_VERSION,
   NO_CHURN,
   REQUIRED_FIELDS,
   allContributions,
@@ -34,10 +36,12 @@ import {
   explain,
   missingFeatures,
   modelIntercept,
+  modelParameters,
   predict,
   recommend,
   validateRecord,
 } from "./engine";
+import { computeModelHash } from "./modelHash";
 import type { InputRecord } from "./types";
 
 function makeRecord(overrides: Record<string, number | string> = {}): InputRecord {
@@ -238,6 +242,51 @@ describe("predict", () => {
   it("is deterministic", () => {
     const record = makeRecord();
     expect(predict(record)).toEqual(predict(record));
+  });
+
+  it("returns churnProbability, and keeps confidence as the same P(churn) for both labels", () => {
+    // The documented contract: `confidence` is a backward-compatible alias of
+    // `churnProbability`, not the probability of the returned label.
+    const churner = predict(
+      makeRecord({
+        tenure: 1,
+        MonthlyCharges: 100,
+        TotalCharges: 100,
+        InternetService: "Fiber optic",
+      }),
+    );
+    const stayer = predict(
+      makeRecord({ tenure: 72, Contract: "Two year", PaymentMethod: "Credit card (automatic)" }),
+    );
+    expect(churner.label).toBe(CHURN);
+    expect(stayer.label).toBe(NO_CHURN);
+    for (const result of [churner, stayer]) {
+      expect(result.confidence).toBe(result.churnProbability);
+    }
+    // A "No Churn" answer carries a LOW value, because it is P(churn).
+    expect(stayer.churnProbability).toBeLessThan(decisionThreshold());
+  });
+});
+
+describe("model identity", () => {
+  it("MODEL_HASH is the hash of the parameters this file actually serves", () => {
+    expect(computeModelHash(modelParameters())).toBe(MODEL_HASH);
+  });
+
+  it("MODEL_VERSION ends in the hash prefix and keeps the priced family name", () => {
+    expect(MODEL_VERSION.startsWith("churn-logreg-")).toBe(true);
+    expect(MODEL_VERSION.endsWith(`-${MODEL_HASH.slice(0, 12)}`)).toBe(true);
+  });
+
+  it("changes when any single weight changes", () => {
+    const params = modelParameters();
+    params.weights[0] += 1e-12;
+    expect(computeModelHash(params)).not.toBe(MODEL_HASH);
+  });
+
+  it("returns copies, so a caller cannot mutate the served model", () => {
+    modelParameters().weights[0] = 999;
+    expect(computeModelHash(modelParameters())).toBe(MODEL_HASH);
   });
 
   it("throws rather than scoring an incomplete record", () => {
