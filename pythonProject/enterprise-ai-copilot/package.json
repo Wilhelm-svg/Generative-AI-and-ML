@@ -24,7 +24,7 @@
   "dependencies": {
     "pdfjs-dist": "5.4.394",
     "pg": "^8.20.0",
-    "redis": "^5.11.0"
+    "redis": "^6.4.0"
   },
   "//optionalDependencies": [
     "The native binaries pdfjs-dist needs in the Alpine image, declared here so",
