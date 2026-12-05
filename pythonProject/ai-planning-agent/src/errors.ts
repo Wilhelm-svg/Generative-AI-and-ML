@@ -30,6 +30,21 @@ export class ToolInputError extends Error {
   }
 }
 
+/**
+ * The caller-chosen destination of an `http-api` call could not be reached:
+ * connection refused or reset, a timeout, a DNS failure. That says something
+ * about the host the model was pointed at, not about this service's own
+ * dependencies, so the executor still retries it but does not count it toward
+ * the tool's breaker. The breaker is process-global and shared by every tenant:
+ * five tasks that GET a closed port would otherwise open it for everyone.
+ */
+export class DestinationError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "DestinationError";
+  }
+}
+
 export function isHttpError(error: unknown): error is HttpError {
   return error instanceof HttpError;
 }

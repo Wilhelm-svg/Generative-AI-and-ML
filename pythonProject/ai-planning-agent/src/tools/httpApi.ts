@@ -2,7 +2,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP, type LookupFunction } from "node:net";
-import { ToolInputError } from "../errors.js";
+import { DestinationError, ToolInputError } from "../errors.js";
 import type { Tool } from "../types.js";
 
 /**
@@ -61,6 +61,107 @@ const MAX_RESPONSE_BYTES = 1024 * 1024;
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
 
 const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
+
+/** Request body ceiling, so a model-built payload cannot be arbitrarily large. */
+export const MAX_REQUEST_BODY_BYTES = 64 * 1024;
+
+export const MAX_HEADER_COUNT = 20;
+const MAX_HEADER_NAME_LENGTH = 64;
+const MAX_HEADER_VALUE_LENGTH = 1024;
+
+/**
+ * Headers the model may not set.
+ *
+ * These are the ones that describe the connection or the message framing rather
+ * than the request: letting a model choose them enables request smuggling
+ * (Content-Length, Transfer-Encoding, TE, Trailer), a Host that disagrees with
+ * the pinned address, or a protocol switch (Connection, Upgrade, Keep-Alive).
+ * Node also rejects some of them with a synchronous error, which is how an
+ * unvalidated value used to be retried three times and counted as a failure.
+ */
+const FORBIDDEN_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+  "te",
+  "trailer",
+  "expect",
+  "proxy-authorization",
+  "proxy-connection",
+]);
+
+/** RFC 9110 token characters: the only ones a header name may contain. */
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+/** The characters Node itself refuses in a header value (control characters). */
+const INVALID_HEADER_VALUE = /[^\t\x20-\x7e\x80-\xff]/;
+
+/**
+ * Check model-supplied headers before they reach `http.request`.
+ *
+ * Node throws a synchronous TypeError for a non-string value or an illegal
+ * character, which is an input problem and must not look like an outage.
+ */
+export function validateHeaders(raw: unknown): Record<string, string> {
+  if (raw === undefined) return {};
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ToolInputError("Parameter 'headers' must be an object of string values");
+  }
+
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_HEADER_COUNT) {
+    throw new ToolInputError(
+      `Parameter 'headers' has ${entries.length} entries; the limit is ${MAX_HEADER_COUNT}`,
+    );
+  }
+
+  const headers: Record<string, string> = {};
+  for (const [name, value] of entries) {
+    if (name.length === 0 || name.length > MAX_HEADER_NAME_LENGTH || !HEADER_NAME.test(name)) {
+      throw new ToolInputError(`Header name '${name.slice(0, 40)}' is not valid`);
+    }
+    if (FORBIDDEN_HEADERS.has(name.toLowerCase())) {
+      throw new ToolInputError(`Header '${name}' may not be set`);
+    }
+    if (typeof value !== "string") {
+      throw new ToolInputError(`Header '${name}' must be a string`);
+    }
+    if (value.length > MAX_HEADER_VALUE_LENGTH) {
+      throw new ToolInputError(
+        `Header '${name}' exceeds ${MAX_HEADER_VALUE_LENGTH} characters (received ${value.length})`,
+      );
+    }
+    if (INVALID_HEADER_VALUE.test(value)) {
+      throw new ToolInputError(`Header '${name}' contains an illegal character`);
+    }
+    headers[name] = value;
+  }
+  return headers;
+}
+
+/** Serialise and bound the request body. Strings are sent as given, objects as JSON. */
+export function validateBody(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || (typeof raw !== "string" && typeof raw !== "object")) {
+    throw new ToolInputError("Parameter 'body' must be a string, object or array");
+  }
+  let body: string;
+  try {
+    body = typeof raw === "string" ? raw : JSON.stringify(raw);
+  } catch {
+    throw new ToolInputError("Parameter 'body' could not be serialised to JSON");
+  }
+  const bytes = Buffer.byteLength(body);
+  if (bytes > MAX_REQUEST_BODY_BYTES) {
+    throw new ToolInputError(
+      `Parameter 'body' is ${bytes} bytes; the limit is ${MAX_REQUEST_BODY_BYTES}`,
+    );
+  }
+  return body;
+}
 
 /** Hosts the tool may reach, when an explicit egress policy is configured. */
 function allowedHosts(): string[] {
@@ -427,30 +528,36 @@ export function createHttpApiTool(options: HttpApiToolOptions = {}): Tool {
         throw new ToolInputError(`Blocked method '${method}'`);
       }
 
-      const url = await assertUrlIsFetchable(rawUrl, resolve);
-
+      // Validated before any network work, so malformed model output fails as an
+      // input error instead of as a synchronous throw from `http.request`.
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
-        ...((params["headers"] as Record<string, string> | undefined) ?? {}),
+        ...validateHeaders(params["headers"]),
       };
+      const validatedBody = validateBody(params["body"]);
+      const body = method === "GET" || method === "HEAD" ? undefined : validatedBody;
 
-      const rawBody = params["body"];
-      const body =
-        rawBody === undefined || method === "GET" || method === "HEAD"
-          ? undefined
-          : typeof rawBody === "string"
-            ? rawBody
-            : JSON.stringify(rawBody);
-
-      const response = await transport({
-        url,
-        method,
-        headers,
-        body,
-        timeoutMs,
-        maxResponseBytes,
-        lookup: createPinningLookup(resolve),
-      });
+      let response: HttpResponse;
+      try {
+        const url = await assertUrlIsFetchable(rawUrl, resolve);
+        response = await transport({
+          url,
+          method,
+          headers,
+          body,
+          timeoutMs,
+          maxResponseBytes,
+          lookup: createPinningLookup(resolve),
+        });
+      } catch (error) {
+        // Policy refusals are input errors already. Everything else here is
+        // the destination (or the resolver on the way to it) failing, which is
+        // not evidence about this service's own health; see DestinationError.
+        if (error instanceof ToolInputError) throw error;
+        throw new DestinationError(error instanceof Error ? error.message : String(error), {
+          cause: error,
+        });
+      }
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers["location"];

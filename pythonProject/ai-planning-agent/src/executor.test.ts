@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as fc from "fast-check";
-import { PREVIOUS_RESULT_TOKEN, resolveParams, ToolExecutor } from "./executor.js";
+import {
+  boundForLog,
+  MAX_LOGGED_OUTPUT_BYTES,
+  MAX_SUBSTITUTION_CHARS,
+  PREVIOUS_RESULT_TOKEN,
+  resolveParams,
+  ToolExecutor,
+} from "./executor.js";
 import { InMemoryLogger } from "./logger.js";
 import { InMemoryToolRegistry } from "./toolRegistry.js";
 import { circuitState, resetCircuit } from "../../shared/llmops.js";
@@ -432,5 +439,227 @@ describe("resolveParams leaves non-string values alone", () => {
     expect(resolveParams({ q: PREVIOUS_RESULT_TOKEN }, { previousResult: null } as never)).toEqual({
       q: "",
     });
+  });
+});
+
+describe("shared breaker and caller-chosen destinations", () => {
+  const httpParams = { url: "https://203.0.113.9:81/" };
+  const publicResolver = async (): Promise<string[]> => ["203.0.113.9"];
+
+  it("does not open tool:http-api when the destination refuses, times out or cannot be resolved", async () => {
+    // Five tasks aimed at a closed port or a blackhole used to open the breaker
+    // for every tenant.
+    const failures = [
+      Object.assign(new Error("connect ECONNREFUSED 203.0.113.9:81"), { code: "ECONNREFUSED" }),
+      new Error("Request to 203.0.113.9:81 timed out after 10000ms"),
+      new Error("Could not resolve host 'nx.example'"),
+    ];
+    for (const failure of failures) {
+      resetCircuit();
+      const { executor } = harness(
+        createHttpApiTool({
+          resolve: publicResolver,
+          transport: () => Promise.reject(failure),
+        }),
+      );
+
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const result = await executor.execute(step("http-api", httpParams), {});
+        expect(result.success).toBe(false);
+        expect(result.error).toBe(failure.message);
+      }
+      expect(circuitState("tool:http-api")).toBe("closed");
+    }
+  });
+
+  it("still retries a destination failure, since a reset can be transient", async () => {
+    let calls = 0;
+    const { executor } = harness(
+      createHttpApiTool({
+        resolve: publicResolver,
+        transport: () => {
+          calls++;
+          return Promise.reject(new Error("socket hang up"));
+        },
+      }),
+    );
+
+    await executor.execute(step("http-api", httpParams), {});
+
+    expect(calls).toBe(3);
+  });
+
+  it("a destination failure never trips a breaker for the next tenant", async () => {
+    const { executor } = harness(
+      createHttpApiTool({
+        resolve: publicResolver,
+        transport: (options) =>
+          options.url.hostname === "good.example"
+            ? Promise.resolve({ status: 200, headers: {}, body: "{}" })
+            : Promise.reject(new Error("connect ECONNREFUSED")),
+      }),
+    );
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await executor.execute(step("http-api", { url: `https://bad${attempt}.example/` }), {});
+    }
+
+    const result = await executor.execute(step("http-api", { url: "https://good.example/" }), {});
+    expect(result.success).toBe(true);
+  });
+
+  it("does not retry or count malformed headers or body, and never reaches the network", async () => {
+    const transport = vi.fn();
+    const { executor } = harness(createHttpApiTool({ resolve: publicResolver, transport }));
+    const malformed: Record<string, unknown>[] = [
+      { ...httpParams, headers: ["not", "an", "object"] },
+      { ...httpParams, headers: { "X-N": 5 } },
+      { ...httpParams, headers: { Host: "evil.example" } },
+      { ...httpParams, method: "POST", body: 12345 },
+    ];
+
+    for (let round = 0; round < 3; round++) {
+      for (const params of malformed) {
+        const result = await executor.execute(step("http-api", params), {});
+        expect(result.success).toBe(false);
+        expect(result.error).not.toMatch(/[Cc]ircuit/);
+      }
+    }
+
+    expect(transport).not.toHaveBeenCalled();
+    expect(circuitState("tool:http-api")).toBe("closed");
+  });
+
+  it("keeps the breaker meaningful for the search provider", async () => {
+    // The provider is this service's own dependency, so its failures count.
+    const { executor } = harness({
+      name: "search",
+      invoke: () => Promise.reject(new Error("Tavily search failed with status 500")),
+    });
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await executor.execute(step("search", { query: "q" }), {});
+    }
+
+    expect(circuitState("tool:search")).toBe("open");
+  });
+});
+
+describe("previous-result substitution limits", () => {
+  const withPrevious = (value: string): Record<string, unknown> => ({ x: value });
+
+  it("refuses substitution into http-api url, method and headers", () => {
+    const context = { previousResult: "http://169.254.169.254/" };
+
+    expect(() => resolveParams({ url: PREVIOUS_RESULT_TOKEN }, context, "http-api")).toThrow(
+      /not allowed in http-api 'url'/,
+    );
+    expect(() =>
+      resolveParams({ url: `https://a.example/${PREVIOUS_RESULT_TOKEN}` }, context, "http-api"),
+    ).toThrow(ToolInputError);
+    expect(() =>
+      resolveParams(
+        { url: "https://a.example/", method: PREVIOUS_RESULT_TOKEN },
+        context,
+        "http-api",
+      ),
+    ).toThrow(/'method'/);
+    expect(() =>
+      resolveParams(
+        { url: "https://a.example/", headers: { Authorization: PREVIOUS_RESULT_TOKEN } },
+        context,
+        "http-api",
+      ),
+    ).toThrow(/'headers'/);
+  });
+
+  it("still allows substitution into an http-api body and into other tools", () => {
+    const context = { previousResult: "payload" };
+
+    expect(
+      resolveParams(
+        { url: "https://a.example/", method: "POST", body: { q: PREVIOUS_RESULT_TOKEN } },
+        context,
+        "http-api",
+      ),
+    ).toEqual({ url: "https://a.example/", method: "POST", body: { q: "payload" } });
+    expect(resolveParams({ query: PREVIOUS_RESULT_TOKEN }, context, "search")).toEqual({
+      query: "payload",
+    });
+    // No tool name: the existing two-argument behaviour is unchanged.
+    expect(resolveParams({ url: PREVIOUS_RESULT_TOKEN }, context)).toEqual({ url: "payload" });
+  });
+
+  it("caps the substituted length", () => {
+    const resolved = resolveParams(
+      withPrevious(`<${PREVIOUS_RESULT_TOKEN}>`),
+      { previousResult: "A".repeat(50_000) },
+      "search",
+    );
+
+    expect(resolved.x).toBe(`<${"A".repeat(MAX_SUBSTITUTION_CHARS)}>`);
+  });
+
+  it("caps a structured previous result as well", () => {
+    const resolved = resolveParams(
+      withPrevious(PREVIOUS_RESULT_TOKEN),
+      { previousResult: { body: "B".repeat(50_000) } },
+      "search",
+    );
+    expect((resolved.x as string).length).toBe(MAX_SUBSTITUTION_CHARS);
+  });
+
+  it("fails the step, without invoking the tool, when substitution is refused", async () => {
+    const transport = vi.fn();
+    const { executor, logger } = harness(
+      createHttpApiTool({ resolve: async () => ["203.0.113.9"], transport }),
+    );
+
+    const result = await executor.execute(step("http-api", { url: PREVIOUS_RESULT_TOKEN }), {
+      previousResult: "http://169.254.169.254/latest/meta-data/",
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not allowed in http-api 'url'/);
+    expect(transport).not.toHaveBeenCalled();
+    expect(logger.getEntries().map((entry) => entry.event)).toEqual(["step_error"]);
+  });
+});
+
+describe("audit output bound", () => {
+  it("logs a small output unchanged", () => {
+    const small = { status: 200, body: "ok" };
+    expect(boundForLog(small)).toBe(small);
+  });
+
+  it("logs a large output as a marker with the original byte length and a bounded preview", async () => {
+    const name = uniqueName();
+    const huge = { body: "é".repeat(500_000) };
+    const originalBytes = Buffer.byteLength(JSON.stringify(huge));
+    const { executor, logger } = harness({ name, invoke: async () => huge });
+
+    const result = await executor.execute(step(name), {});
+
+    // The next step still receives the real output; only the record is bounded.
+    expect(result).toEqual({ success: true, output: huge });
+    const logged = logger.getEntries().find((entry) => entry.event === "step_end")!.output as {
+      truncated: boolean;
+      originalBytes: number;
+      preview: string;
+    };
+    expect(logged).toMatchObject({ truncated: true, originalBytes });
+    expect(Buffer.byteLength(logged.preview)).toBeLessThanOrEqual(MAX_LOGGED_OUTPUT_BYTES + 3);
+    expect(JSON.stringify(logger.getEntries()).length).toBeLessThan(40_000);
+  });
+
+  it("leaves a value JSON cannot represent alone rather than throwing", () => {
+    const fn = (): number => 1;
+    expect(boundForLog(fn)).toBe(fn);
+  });
+
+  it("treats an output exactly at the limit as in bounds", () => {
+    const filler = "x".repeat(MAX_LOGGED_OUTPUT_BYTES - JSON.stringify("").length);
+    expect(boundForLog(filler)).toBe(filler);
+    expect(boundForLog(`${filler}x`)).toMatchObject({ truncated: true });
   });
 });

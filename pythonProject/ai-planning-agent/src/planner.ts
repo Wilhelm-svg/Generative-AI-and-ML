@@ -11,14 +11,83 @@ import { groqChatWithUsage, type ChatOptions } from "./groq.js";
 import { HttpError } from "./errors.js";
 import type { Plan, Planner, Step } from "./types.js";
 
-/** Tools the planner is allowed to reference, and the parameter each requires. */
-export const TOOL_CONTRACTS: Record<string, { required: string[] }> = {
-  search: { required: ["query"] },
-  calculator: { required: ["expression"] },
-  "http-api": { required: ["url"] },
+/**
+ * Shape of one parameter. `string` carries a length cap (and optionally an
+ * enum); `headers` and `body` are the structured http-api parameters, whose
+ * contents the tool validates again at call time.
+ */
+type ParamSpec =
+  | { kind: "string"; maxLength: number; oneOf?: readonly string[] }
+  | { kind: "headers" }
+  | { kind: "body" };
+
+interface ToolContract {
+  required: string[];
+  /** Every parameter the tool accepts. Anything else rejects the plan. */
+  params: Record<string, ParamSpec>;
+}
+
+const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] as const;
+
+/** Caps are generous for real use and tight enough to bound what a plan can carry. */
+const MAX_URL_LENGTH = 2_048;
+const MAX_PLAN_HEADERS = 20;
+const MAX_PLAN_BODY_CHARS = 8 * 1024;
+
+/**
+ * Tools the planner is allowed to reference, and the parameters each accepts.
+ *
+ * A closed schema (no additional parameters): a parameter the tool does not
+ * define is either a model mistake or an attempt to smuggle one in, and
+ * silently dropping it hides which.
+ */
+export const TOOL_CONTRACTS: Record<string, ToolContract> = {
+  search: { required: ["query"], params: { query: { kind: "string", maxLength: 500 } } },
+  calculator: {
+    required: ["expression"],
+    // Matches the calculator's own 200-character ceiling.
+    params: { expression: { kind: "string", maxLength: 200 } },
+  },
+  "http-api": {
+    required: ["url"],
+    params: {
+      url: { kind: "string", maxLength: MAX_URL_LENGTH },
+      method: { kind: "string", maxLength: 16, oneOf: HTTP_METHODS },
+      headers: { kind: "headers" },
+      body: { kind: "body" },
+    },
+  },
 };
 
 export const MAX_STEPS = 4;
+
+/** Type and size check for one parameter; returns a description of the fault, or null. */
+function paramFault(spec: ParamSpec, value: unknown): string | null {
+  if (spec.kind === "string") {
+    if (typeof value !== "string") return "must be a string";
+    if (value.length > spec.maxLength) return `exceeds ${spec.maxLength} characters`;
+    // Case-insensitive because the tool upper-cases the method itself.
+    if (spec.oneOf && !spec.oneOf.includes(value.toUpperCase())) {
+      return `must be one of: ${spec.oneOf.join(", ")}`;
+    }
+    return null;
+  }
+  if (spec.kind === "headers") {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      return "must be an object of string values";
+    }
+    const entries = Object.entries(value);
+    if (entries.length > MAX_PLAN_HEADERS) return `has more than ${MAX_PLAN_HEADERS} entries`;
+    if (entries.some(([, header]) => typeof header !== "string")) return "must have string values";
+    return null;
+  }
+  // body
+  if (value === null || (typeof value !== "string" && typeof value !== "object")) {
+    return "must be a string, object or array";
+  }
+  const size = typeof value === "string" ? value.length : JSON.stringify(value).length;
+  return size > MAX_PLAN_BODY_CHARS ? `exceeds ${MAX_PLAN_BODY_CHARS} characters` : null;
+}
 
 /**
  * The prompt is deliberately blunt about arithmetic.
@@ -37,9 +106,11 @@ Respond with a single JSON object of this shape:
 Available tools and their required parameters:
 - "calculator" — params: {"expression": string}. Arithmetic only: + - * / ( ) % ^
 - "search" — params: {"query": string}. Web lookup for facts or current information.
-- "http-api" — params: {"url": string, "method": string, "body"?: object}. Fetch a URL.
+- "http-api" — params: {"url": string, "method": string, "body"?: object}. Fetch a URL. "method" is one of GET, POST, PUT, PATCH, DELETE, HEAD.
 
 Rules:
+- Use only the parameters listed for the tool; any other parameter makes the plan invalid.
+- {{previous}} may not be used in "url" or "method" of an http-api step.
 - Use between 1 and ${MAX_STEPS} steps. Prefer the fewest that answer the task.
 - "index" starts at 0 and increases by 1.
 - "toolName" must be exactly one of: calculator, search, http-api.
@@ -117,13 +188,37 @@ export function validatePlan(candidate: unknown): Step[] {
     // Catching a missing parameter here turns an opaque tool error into a
     // precise statement about which step the model got wrong.
     const params: Record<string, unknown> = step.params;
-    for (const required of TOOL_CONTRACTS[step.toolName].required) {
+    const contract = TOOL_CONTRACTS[step.toolName];
+    for (const required of contract.required) {
       const value = params[required];
       if (typeof value !== "string" || value.trim().length === 0) {
         throw new HttpError(
           502,
           "invalid_plan",
           `Step ${position} (${step.toolName}) is missing required param '${required}'`,
+        );
+      }
+    }
+
+    // Closed schema: reject what the tool does not define, then type- and
+    // size-check what it does. Previously an array `method` was accepted and
+    // silently became GET.
+    for (const [name, value] of Object.entries(params)) {
+      const spec = Object.hasOwn(contract.params, name) ? contract.params[name] : undefined;
+      if (!spec) {
+        throw new HttpError(
+          502,
+          "invalid_plan",
+          `Step ${position} (${step.toolName}) has unexpected param '${name.slice(0, 40)}'; ` +
+            `allowed: ${Object.keys(contract.params).join(", ")}`,
+        );
+      }
+      const fault = paramFault(spec, value);
+      if (fault) {
+        throw new HttpError(
+          502,
+          "invalid_plan",
+          `Step ${position} (${step.toolName}) param '${name}' ${fault}`,
         );
       }
     }

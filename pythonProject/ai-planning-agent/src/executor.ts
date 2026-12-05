@@ -7,7 +7,7 @@
  */
 
 import { circuitBreaker, withRetry } from "../../shared/llmops.js";
-import { ToolInputError } from "./errors.js";
+import { DestinationError, ToolInputError } from "./errors.js";
 import type {
   ExecutionContext,
   Executor,
@@ -63,6 +63,56 @@ function isReplayable(toolName: string, params: Record<string, unknown>): boolea
 /** Whether an error reflects the tool's dependencies rather than the caller's input. */
 const isInfrastructureFailure = (error: unknown): boolean => !(error instanceof ToolInputError);
 
+/**
+ * Whether an error is evidence the tool itself is unhealthy.
+ *
+ * Narrower than "worth retrying". An unreachable destination chosen by the
+ * caller (`DestinationError`) is still retried, since a reset can be transient,
+ * but it is not counted: the breaker is keyed by tool name and shared by every
+ * tenant, so counting it would let five tasks aimed at a closed port or a
+ * blackhole open `tool:http-api` for everyone. It is deliberately not keyed by
+ * destination host instead, because the process-global breaker map would then
+ * grow without bound with model-chosen names. The search provider is this
+ * service's own dependency, so its failures keep counting.
+ */
+const countsTowardBreaker = (error: unknown): boolean =>
+  isInfrastructureFailure(error) && !(error instanceof DestinationError);
+
+/**
+ * Largest slice of a previous output pasted into one parameter.
+ *
+ * Search or HTTP content is attacker-influenced. Bounding what can be pasted
+ * keeps a hostile page from becoming an arbitrarily large query or body.
+ */
+export const MAX_SUBSTITUTION_CHARS = 1_000;
+
+/**
+ * Largest step output kept in the audit trail, in bytes of JSON.
+ *
+ * An http-api response can be 1 MiB, and the trail is returned in every
+ * response and stored in `agent_runs.steps`. The step's real output still flows
+ * to the next step; only the record of it is bounded.
+ */
+export const MAX_LOGGED_OUTPUT_BYTES = 8 * 1024;
+
+/**
+ * Bound an output for the audit trail, saying so when it was cut.
+ *
+ * The marker carries the original byte length so a reader can tell a small
+ * truncation from a huge one.
+ */
+export function boundForLog(output: unknown): unknown {
+  const rendered = JSON.stringify(output);
+  if (rendered === undefined) return output;
+  const bytes = Buffer.byteLength(rendered);
+  if (bytes <= MAX_LOGGED_OUTPUT_BYTES) return output;
+  return {
+    truncated: true,
+    originalBytes: bytes,
+    preview: Buffer.from(rendered).subarray(0, MAX_LOGGED_OUTPUT_BYTES).toString("utf-8"),
+  };
+}
+
 function validateStep(step: Step): string | null {
   if (typeof step.toolName !== "string" || step.toolName.length === 0) {
     return "Step missing toolName";
@@ -85,14 +135,35 @@ function renderPrevious(previous: unknown): string {
   return JSON.stringify(previous);
 }
 
+/**
+ * Parameters of `http-api` that decide where a request goes and how it is
+ * framed. The previous step's output is content from a search result or a
+ * remote server, so it may fill a body but never these.
+ */
+const NON_SUBSTITUTABLE: Record<string, readonly string[]> = {
+  "http-api": ["url", "method", "headers"],
+};
+
 /** Substitute the previous-result token into any string parameter. */
 export function resolveParams(
   params: Record<string, unknown>,
   context: ExecutionContext,
+  toolName?: string,
 ): Record<string, unknown> {
   if (!JSON.stringify(params).includes(PREVIOUS_RESULT_TOKEN)) return params;
 
-  const replacement = renderPrevious(context.previousResult);
+  for (const name of (toolName && NON_SUBSTITUTABLE[toolName]) || []) {
+    if (JSON.stringify(params[name] ?? null).includes(PREVIOUS_RESULT_TOKEN)) {
+      throw new ToolInputError(
+        `${PREVIOUS_RESULT_TOKEN} is not allowed in ${toolName} '${name}': the previous ` +
+          `step's output is untrusted content and may not choose where a request goes`,
+      );
+    }
+  }
+
+  const rendered = renderPrevious(context.previousResult);
+  const replacement =
+    rendered.length > MAX_SUBSTITUTION_CHARS ? rendered.slice(0, MAX_SUBSTITUTION_CHARS) : rendered;
   const substitute = (value: unknown): unknown => {
     if (typeof value === "string") return value.split(PREVIOUS_RESULT_TOKEN).join(replacement);
     if (Array.isArray(value)) return value.map(substitute);
@@ -146,7 +217,19 @@ export class ToolExecutor implements Executor {
       return { success: false, error };
     }
 
-    const params = resolveParams(step.params, context);
+    let params: Record<string, unknown>;
+    try {
+      params = resolveParams(step.params, context, step.toolName);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.log({
+        event: "step_error",
+        stepIndex: step.index,
+        toolName: step.toolName,
+        message,
+      });
+      return { success: false, error: message };
+    }
     this.logger.log({
       event: "step_start",
       stepIndex: step.index,
@@ -173,8 +256,9 @@ export class ToolExecutor implements Executor {
           failureThreshold: this.budget.failureThreshold,
           resetTimeoutMs: this.budget.resetTimeoutMs,
           // The breaker is shared by every caller of the tool, so one caller's
-          // bad input must not be able to open it for the rest.
-          isFailure: isInfrastructureFailure,
+          // bad input, or a destination they pointed the tool at, must not be
+          // able to open it for the rest.
+          isFailure: countsTowardBreaker,
         },
       );
 
@@ -196,7 +280,7 @@ export class ToolExecutor implements Executor {
         event: "step_end",
         stepIndex: step.index,
         toolName: step.toolName,
-        output,
+        output: boundForLog(output),
         durationMs: Date.now() - startedAt,
       });
       return { success: true, output };

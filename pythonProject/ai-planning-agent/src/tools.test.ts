@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fc from "fast-check";
-import { createServer, type Server } from "node:http";
+import { createServer, OutgoingMessage, type Server } from "node:http";
 import type { AddressInfo, LookupFunction } from "node:net";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { ToolInputError } from "./errors.js";
+import { DestinationError, ToolInputError } from "./errors.js";
 import { calculatorTool } from "./tools/calculator.js";
 import {
   assertUrlIsFetchable,
+  MAX_HEADER_COUNT,
+  MAX_REQUEST_BODY_BYTES,
+  validateBody,
+  validateHeaders,
   createHttpApiTool,
   createPinningLookup,
   httpApiTool,
@@ -75,11 +79,28 @@ describe("calculator", () => {
     }
   });
 
-  it("caps chained exponentiation, which would otherwise block the event loop", async () => {
-    // `9^9^9^9` is eleven characters and occupies the CPU indefinitely, stalling
-    // every other request in the process.
+  it("caps chained exponentiation", async () => {
+    // A defence-in-depth limit, not a hang preventer: without it `9^9^9^9` would
+    // evaluate to Infinity at once and be refused as non-finite instead.
     await expect(calc("9^9^9^9")).rejects.toThrow(/exponent operators/);
     await expect(calc("2^2^2")).resolves.toMatchObject({ result: 16 });
+  });
+
+  it("counts ** toward the exponent cap, since * is in the allowlist", async () => {
+    await expect(calc("2**2**2**2")).rejects.toThrow(/exponent operators/);
+    // Mixed spellings share one budget.
+    await expect(calc("2^2**2^2")).rejects.toThrow(/exponent operators/);
+    await expect(calc("2**2**2")).resolves.toMatchObject({ result: 16 });
+    // Plain multiplication is not exponentiation.
+    await expect(calc("2*3*4*5")).resolves.toMatchObject({ result: 120 });
+  });
+
+  it("evaluates 9**9**9**9 to Infinity without hanging, which is why the cap is not a hang guard", () => {
+    // The README used to claim `9^9^9^9` stalls the event loop "indefinitely".
+    // Measured: JavaScript doubles make it instant.
+    const started = Date.now();
+    expect(9 ** (9 ** (9 ** 9))).toBe(Infinity);
+    expect(Date.now() - started).toBeLessThan(100);
   });
 
   it("caps expression length", async () => {
@@ -366,6 +387,211 @@ describe("http-api SSRF guard", () => {
 
     await tool.invoke({ url: "https://example.com", method: "GET", body: { a: 1 } });
     expect(calls[1].body).toBeUndefined();
+  });
+
+  it("passes validated headers through next to the default content type", async () => {
+    const calls: HttpRequestOptions[] = [];
+    const transport: HttpTransport = (options) => {
+      calls.push(options);
+      return Promise.resolve({ status: 200, headers: {}, body: "{}" });
+    };
+    const tool = createHttpApiTool({ transport, resolve: publicResolver });
+
+    await tool.invoke({ url: "https://example.com", headers: { "X-Probe": "yes" } });
+
+    expect(calls[0].headers).toEqual({ "Content-Type": "application/json", "X-Probe": "yes" });
+  });
+});
+
+describe("http-api input validation", () => {
+  const rejectsWithoutNetwork = async (
+    params: Record<string, unknown>,
+    message: RegExp,
+  ): Promise<void> => {
+    const transport = vi.fn();
+    const tool = createHttpApiTool({ transport, resolve: async () => ["93.184.216.34"] });
+    const error = await tool.invoke({ url: "https://example.com", ...params }).catch((e) => e);
+    // A ToolInputError is neither retried nor counted toward the shared breaker.
+    expect(error).toBeInstanceOf(ToolInputError);
+    expect((error as Error).message).toMatch(message);
+    expect(transport).not.toHaveBeenCalled();
+  };
+
+  it("rejects headers that are not an object of strings", async () => {
+    await rejectsWithoutNetwork({ headers: "X: y" }, /must be an object/);
+    await rejectsWithoutNetwork({ headers: ["a", "b"] }, /must be an object/);
+    await rejectsWithoutNetwork({ headers: null }, /must be an object/);
+    // Node throws a synchronous TypeError for each of these values.
+    await rejectsWithoutNetwork({ headers: { "X-Num": 5 } }, /must be a string/);
+    await rejectsWithoutNetwork({ headers: { "X-List": ["a"] } }, /must be a string/);
+    await rejectsWithoutNetwork({ headers: { "X-Nil": null } }, /must be a string/);
+  });
+
+  it("rejects the headers that control framing or the connection, in any case", async () => {
+    for (const name of [
+      "Host",
+      "host",
+      "Content-Length",
+      "Transfer-Encoding",
+      "Connection",
+      "KEEP-ALIVE",
+      "Upgrade",
+      "TE",
+    ]) {
+      await rejectsWithoutNetwork({ headers: { [name]: "x" } }, /may not be set/);
+    }
+  });
+
+  it("rejects illegal header names and values", async () => {
+    await rejectsWithoutNetwork({ headers: { "bad name": "x" } }, /not valid/);
+    await rejectsWithoutNetwork({ headers: { "": "x" } }, /not valid/);
+    await rejectsWithoutNetwork(
+      { headers: { "X-A": "line1\r\nX-B: injected" } },
+      /illegal character/,
+    );
+    await rejectsWithoutNetwork({ headers: { "X-A": "nul\u0000" } }, /illegal character/);
+  });
+
+  it("bounds the number and size of headers", async () => {
+    const many = Object.fromEntries(
+      Array.from({ length: MAX_HEADER_COUNT + 1 }, (_, i) => [`X-H${i}`, "v"]),
+    );
+    await rejectsWithoutNetwork({ headers: many }, /limit is 20/);
+    await rejectsWithoutNetwork({ headers: { "X-Big": "v".repeat(1025) } }, /exceeds 1024/);
+    await rejectsWithoutNetwork({ headers: { ["X".repeat(65)]: "v" } }, /not valid/);
+  });
+
+  it("accepts what Node itself accepts", () => {
+    // Pins the validator to Node's own rule, so it cannot drift to reject
+    // something legitimate or admit what `setHeader` throws on.
+    expect(
+      validateHeaders({ Authorization: "Bearer abc.def", "X-Tab": "a\tb", Accept: "é" }),
+    ).toEqual({
+      Authorization: "Bearer abc.def",
+      "X-Tab": "a\tb",
+      Accept: "é",
+    });
+    expect(validateHeaders(undefined)).toEqual({});
+  });
+
+  it("agrees with Node's own header checks on characters", () => {
+    const sink = new OutgoingMessage();
+    for (const code of [0, 9, 10, 13, 31, 32, 126, 127, 128, 255, 256]) {
+      const value = `a${String.fromCharCode(code)}b`;
+      let nodeAccepts = true;
+      try {
+        sink.setHeader("X-Probe", value);
+      } catch {
+        nodeAccepts = false;
+      }
+      let ours = true;
+      try {
+        validateHeaders({ "X-Probe": value });
+      } catch {
+        ours = false;
+      }
+      expect(ours, `char code ${code}`).toBe(nodeAccepts);
+    }
+  });
+
+  it("validates the body type and size", async () => {
+    await rejectsWithoutNetwork({ method: "POST", body: 42 }, /string, object or array/);
+    await rejectsWithoutNetwork({ method: "POST", body: true }, /string, object or array/);
+    await rejectsWithoutNetwork({ method: "POST", body: null }, /string, object or array/);
+    await rejectsWithoutNetwork(
+      { method: "POST", body: "x".repeat(MAX_REQUEST_BODY_BYTES + 1) },
+      /the limit is 65536/,
+    );
+    await rejectsWithoutNetwork(
+      { method: "POST", body: { blob: "x".repeat(MAX_REQUEST_BODY_BYTES) } },
+      /the limit is 65536/,
+    );
+    // Measured in bytes, not characters.
+    expect(() => validateBody("é".repeat(MAX_REQUEST_BODY_BYTES / 2 + 1))).toThrow(/bytes/);
+    expect(validateBody({ a: 1 })).toBe('{"a":1}');
+    expect(validateBody("raw")).toBe("raw");
+    expect(validateBody(undefined)).toBeUndefined();
+  });
+
+  it("rejects a body that cannot be serialised", () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() => validateBody(circular)).toThrow(/could not be serialised/);
+  });
+
+  it("validates the body even for a method that will not send it", async () => {
+    await rejectsWithoutNetwork({ method: "GET", body: 42 }, /string, object or array/);
+  });
+});
+
+describe("http-api failures at the destination", () => {
+  const params = { url: "https://example.com" };
+  const resolve: Resolver = async () => ["93.184.216.34"];
+
+  it("classifies connection, timeout and transport failures as DestinationError", async () => {
+    for (const message of [
+      "connect ECONNREFUSED 93.184.216.34:81",
+      "Request to example.com timed out after 10000ms",
+      "socket hang up",
+    ]) {
+      const tool = createHttpApiTool({
+        transport: () => Promise.reject(new Error(message)),
+        resolve,
+      });
+      const error = await tool.invoke(params).catch((e) => e);
+      expect(error).toBeInstanceOf(DestinationError);
+      expect((error as Error).message).toBe(message);
+    }
+  });
+
+  it("classifies a resolver outage as DestinationError", async () => {
+    const tool = createHttpApiTool({
+      transport: vi.fn(),
+      resolve: () => Promise.reject(new Error("Could not resolve host 'example.com'")),
+    });
+    expect(await tool.invoke(params).catch((e) => e)).toBeInstanceOf(DestinationError);
+  });
+
+  it("keeps policy refusals as ToolInputError, not DestinationError", async () => {
+    const tool = createHttpApiTool({ transport: vi.fn(), resolve });
+    const error = await tool.invoke({ url: "http://127.0.0.1/" }).catch((e) => e);
+    expect(error).toBeInstanceOf(ToolInputError);
+    expect(error).not.toBeInstanceOf(DestinationError);
+
+    const tooBig = createHttpApiTool({
+      transport: () => Promise.reject(new ToolInputError("Response exceeds the 10 byte limit")),
+      resolve,
+    });
+    expect(await tooBig.invoke(params).catch((e) => e)).toBeInstanceOf(ToolInputError);
+  });
+
+  it("surfaces a real refused connection as DestinationError", async () => {
+    // A closed local port, reached through the real transport with the address
+    // policy relaxed for the loopback fixture.
+    const probe = createServer();
+    await new Promise<void>((resolveListen) => probe.listen(0, "127.0.0.1", resolveListen));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise<void>((resolveClose) => probe.close(() => resolveClose()));
+
+    const error = await nodeTransport({
+      url: new URL(`http://127.0.0.1:${port}/`),
+      method: "GET",
+      headers: {},
+      timeoutMs: 2_000,
+      maxResponseBytes: 1_000,
+      lookup: ((_host, _options, callback) => {
+        callback(null, "127.0.0.1", 4);
+      }) as LookupFunction,
+      isPeerBlocked: () => false,
+    }).catch((e) => e);
+    expect((error as NodeJS.ErrnoException).code).toBe("ECONNREFUSED");
+
+    // The same failure through the tool is wrapped.
+    const tool = createHttpApiTool({
+      transport: () => Promise.reject(error),
+      resolve,
+    });
+    expect(await tool.invoke(params).catch((e) => e)).toBeInstanceOf(DestinationError);
   });
 });
 

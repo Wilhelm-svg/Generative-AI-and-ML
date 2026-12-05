@@ -62,15 +62,15 @@ export default defineConfig({
        *
        * What is left uncovered is deliberate, not a backlog:
        *
-       * - `server.ts:152` — the `request.on("error")` handler. It exists so an
+       * - `server.ts:157` — the `request.on("error")` handler. It exists so an
        *   aborted upload rejects the read promise rather than leaving it pending
        *   forever. Modern Node emits "aborted" rather than "error" for a client
        *   disconnect, so reaching it means injecting a fault into the stream.
-       * - `calculator.ts:83` — the non-number result guard, unreachable while the
+       * - `calculator.ts:88` — the non-number result guard, unreachable while the
        *   expression alphabet excludes letters. Rather than contrive an input,
        *   tools.test.ts fuzzes the permitted alphabet and asserts no input can
        *   ever return a non-number, so the branch is *verified* unreachable.
-       * - `httpApi.ts:332` — the already-connected socket path, which only occurs
+       * - `httpApi.ts:483` — the already-connected socket path, which only occurs
        *   on a pooled keep-alive connection.
        *
        * Tests that reach those would assert against mocks of Node internals,

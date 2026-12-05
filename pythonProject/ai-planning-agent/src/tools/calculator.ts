@@ -17,12 +17,15 @@ const MAX_EXPRESSION_LENGTH = 200;
 const SAFE_EXPRESSION = /^[\d\s+\-*/().%^]+$/;
 
 /**
- * Exponentiation is capped.
+ * Exponentiation is capped, whether written `^` or `**`.
  *
- * `**` is the one operator here that turns a short input into unbounded work:
- * `9^9^9^9` is eleven characters and will occupy the event loop indefinitely,
- * which stalls every other request in the process. Two chained exponents are
- * enough for any legitimate arithmetic a planner produces.
+ * This is a defence-in-depth limit, not a hang preventer. Every operand here is
+ * an IEEE-754 double, so `9^9^9^9` (`9**9**9**9`) evaluates to Infinity at once
+ * and the non-finite check below rejects it. Nothing in the alphabet can make a
+ * single evaluation slow. The cap still bounds how contrived an expression may
+ * be, and two chained exponents are enough for any legitimate arithmetic a
+ * planner produces. `*` is in the character allowlist, so `**` is reachable
+ * directly and has to be counted alongside `^`.
  */
 const MAX_EXPONENT_OPERATORS = 2;
 
@@ -46,18 +49,19 @@ export const calculatorTool: Tool = {
       throw new ToolInputError(`Unsafe expression: ${expression}`);
     }
 
-    const exponentCount = (expression.match(/\^/g) ?? []).length;
+    // `^` is bitwise XOR in JavaScript; planners write it meaning exponentiation.
+    const jsExpression = expression.replace(/\^/g, "**");
+
+    const exponentCount = (jsExpression.match(/\*\*/g) ?? []).length;
     if (exponentCount > MAX_EXPONENT_OPERATORS) {
       throw new ToolInputError(
         `Expression uses ${exponentCount} exponent operators; at most ${MAX_EXPONENT_OPERATORS} ` +
-          `are allowed because chained exponentiation can block the event loop`,
+          `are allowed (^ and ** both count)`,
       );
     }
 
     let result: unknown;
     try {
-      // `^` is bitwise XOR in JavaScript; planners write it meaning exponentiation.
-      const jsExpression = expression.replace(/\^/g, "**");
       // Dynamic evaluation, deliberately. It is defensible only because of the
       // checks above: the input cannot contain a letter, so no identifier â€”
       // `require`, `process`, `globalThis` â€” is reachable, and both length and

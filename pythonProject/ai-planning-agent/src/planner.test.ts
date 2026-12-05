@@ -298,3 +298,135 @@ describe("validatePlan rejects a steps array of non-objects", () => {
     );
   });
 });
+
+describe("validatePlan parameter schema", () => {
+  const plan = (toolName: string, params: unknown): unknown => ({
+    steps: [{ index: 0, toolName, params, description: "" }],
+  });
+  const rejects = (toolName: string, params: unknown, message: RegExp): void => {
+    let error: unknown;
+    try {
+      validatePlan(plan(toolName, params));
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(HttpError);
+    expect(error).toMatchObject({ status: 502, code: "invalid_plan" });
+    expect((error as Error).message).toMatch(message);
+  };
+
+  it("rejects a parameter the tool does not define, for every tool", () => {
+    rejects("calculator", { expression: "1+1", mode: "fast" }, /unexpected param 'mode'/);
+    rejects("search", { query: "x", limit: 10 }, /unexpected param 'limit'/);
+    rejects(
+      "http-api",
+      { url: "https://a.example", proxy: "http://p" },
+      /unexpected param 'proxy'/,
+    );
+    // Names the allowed set, so the model's mistake is visible in the audit row.
+    rejects("search", { query: "x", extra: 1 }, /allowed: query/);
+  });
+
+  it("does not treat inherited names as defined parameters", () => {
+    rejects("search", { query: "x", constructor: "y" }, /unexpected param 'constructor'/);
+    rejects("search", JSON.parse('{"query":"x","__proto__":"y"}'), /unexpected param '__proto__'/);
+  });
+
+  it("rejects a wrongly typed parameter instead of coercing it", () => {
+    // An array `method` used to be accepted and silently became GET.
+    rejects(
+      "http-api",
+      { url: "https://a.example", method: ["POST"] },
+      /param 'method' must be a string/,
+    );
+    rejects("http-api", { url: "https://a.example", method: 5 }, /param 'method' must be a string/);
+    rejects("search", { query: ["a", "b"] }, /missing required param 'query'/);
+    rejects(
+      "http-api",
+      { url: "https://a.example", headers: "X: y" },
+      /param 'headers' must be an object/,
+    );
+    rejects(
+      "http-api",
+      { url: "https://a.example", headers: [1] },
+      /param 'headers' must be an object/,
+    );
+    rejects(
+      "http-api",
+      { url: "https://a.example", headers: { A: 1 } },
+      /param 'headers' must have string values/,
+    );
+    rejects(
+      "http-api",
+      { url: "https://a.example", body: 7 },
+      /param 'body' must be a string, object or array/,
+    );
+    rejects("http-api", { url: "https://a.example", body: null }, /param 'body' must be/);
+  });
+
+  it("enforces the method enum, case-insensitively", () => {
+    rejects("http-api", { url: "https://a.example", method: "TRACE" }, /must be one of: GET, POST/);
+    rejects("http-api", { url: "https://a.example", method: "CONNECT" }, /must be one of/);
+    rejects("http-api", { url: "https://a.example", method: "" }, /must be one of/);
+    for (const method of ["GET", "post", "Put", "PATCH", "DELETE", "HEAD"]) {
+      const [step] = validatePlan(plan("http-api", { url: "https://a.example", method }));
+      // The value is passed through as the model wrote it; the tool upper-cases.
+      expect(step.params.method).toBe(method);
+    }
+  });
+
+  it("caps parameter lengths", () => {
+    rejects("calculator", { expression: "1".repeat(201) }, /param 'expression' exceeds 200/);
+    rejects("search", { query: "q".repeat(501) }, /param 'query' exceeds 500/);
+    rejects(
+      "http-api",
+      { url: `https://a.example/${"p".repeat(2_048)}` },
+      /param 'url' exceeds 2048/,
+    );
+    rejects(
+      "http-api",
+      { url: "https://a.example", body: "b".repeat(8 * 1024 + 1) },
+      /param 'body' exceeds/,
+    );
+    rejects(
+      "http-api",
+      { url: "https://a.example", body: { text: "b".repeat(8 * 1024) } },
+      /param 'body' exceeds/,
+    );
+    const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`H${i}`, "v"]));
+    rejects("http-api", { url: "https://a.example", headers: many }, /more than 20 entries/);
+
+    expect(() => validatePlan(plan("calculator", { expression: "1".repeat(200) }))).not.toThrow();
+    expect(() => validatePlan(plan("search", { query: "q".repeat(500) }))).not.toThrow();
+  });
+
+  it("accepts every optional http-api parameter in its valid form", () => {
+    const params = {
+      url: "https://a.example/x",
+      method: "POST",
+      headers: { Authorization: "Bearer t" },
+      body: { a: [1, 2] },
+    };
+    expect(validatePlan(plan("http-api", params))[0].params).toEqual(params);
+    expect(validatePlan(plan("http-api", { url: "https://a.example", body: "raw" }))).toHaveLength(
+      1,
+    );
+  });
+
+  it("still accepts the {{previous}} token in a body or query", () => {
+    expect(() => validatePlan(plan("search", { query: "{{previous}}" }))).not.toThrow();
+  });
+
+  it("describes the schema to the model", async () => {
+    groqChatWithUsage.mockResolvedValue({
+      content: JSON.stringify(plan("calculator", { expression: "1+1" })),
+      tokensIn: 1,
+      tokensOut: 1,
+      model: "m",
+    });
+    await new LLMPlanner("key").plan("x");
+    const systemPrompt = groqChatWithUsage.mock.calls[0][0] as string;
+    expect(systemPrompt).toContain("GET, POST, PUT, PATCH, DELETE, HEAD");
+    expect(systemPrompt).toMatch(/only the parameters listed/);
+  });
+});

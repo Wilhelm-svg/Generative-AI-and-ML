@@ -106,12 +106,17 @@ function sendJSON(
   response.end(payload);
 }
 
-function sendError(response: ServerResponse, context: RequestContext, error: unknown): void {
+function sendError(
+  response: ServerResponse,
+  context: RequestContext,
+  error: unknown,
+  extra: Record<string, unknown> = {},
+): void {
   const { status, body } = toErrorResponse(error);
   if (status >= 500) {
     console.error(`[server] ${context.requestId} ${body.code}: ${body.error}`);
   }
-  sendJSON(response, context, status, { ...body, requestId: context.requestId });
+  sendJSON(response, context, status, { ...body, ...extra, requestId: context.requestId });
 }
 
 /**
@@ -272,11 +277,15 @@ async function handleRun(
   response: ServerResponse,
   context: RequestContext,
   deps: AgentServerDeps,
+  tracker: RunTracker,
 ): Promise<void> {
   // `execute`, not `chat`: a run invokes external tools and can issue HTTP
   // writes to third-party systems, which is not something a read-only role
   // should be able to trigger.
   const token = authorize(request, "execute");
+  if (tracker.isDraining) {
+    throw new HttpError(503, "shutting_down", "The service is shutting down; retry shortly");
+  }
   const body = await readJsonBody(request);
 
   const task = body.task;
@@ -308,34 +317,42 @@ async function handleRun(
   }
 
   const model = selectModel(complexity);
-  const startedAt = Date.now();
+  // The run_id is minted here, never taken from the caller: it is UNIQUE, so a
+  // reused or pre-claimed X-Request-Id would otherwise make the audit insert fail.
+  const runId = randomUUID();
 
-  const result = await withObservability(
-    { project: PROJECT, endpoint: "/run", userId: token.userId, requestId: context.requestId },
-    async (observability) => {
-      const agentResult = await deps.runAgent(task, model);
-      // Reported through the span so request_logs carries the planner's real
-      // token usage. Previously the planner logged its own row with a hardcoded
-      // latency of 0, and the /run row recorded no tokens at all — so every
-      // cost figure for this service was zero.
-      if (agentResult.usage) {
-        observability.setUsage({
-          tokensIn: agentResult.usage.tokensIn,
-          tokensOut: agentResult.usage.tokensOut,
-          model: agentResult.usage.model,
-        });
-      }
-      return agentResult;
-    },
+  // Registered before its first await, so a drain that starts while the audit
+  // row is being created still waits for this run.
+  const outcome = await tracker.track(
+    runId,
+    performRun(runId, context.requestId, token.userId, task, model, deps),
   );
 
-  const latencyMs = Date.now() - startedAt;
-  // Detached: a failure to record the run must not fail the run itself.
-  // The run_id is minted here, never taken from the caller: it is UNIQUE, so a
-  // reused or pre-claimed X-Request-Id would otherwise silently drop the audit row.
-  const runId = randomUUID();
-  void persistRun(runId, context.requestId, token.userId, task, result, latencyMs, model);
+  if (outcome.refused) {
+    throw new HttpError(
+      503,
+      "audit_unavailable",
+      "The run was refused because its audit record could not be created; nothing was executed",
+    );
+  }
 
+  // A false `auditRecorded` is stated rather than hidden: the run happened, but
+  // its row may still read 'running' or be missing, and the caller should know.
+  const audit = outcome.auditRecorded
+    ? { auditRecorded: true }
+    : {
+        auditRecorded: false,
+        auditWarning:
+          "The run's final audit record could not be written; its row may be missing or " +
+          "still show 'running'",
+      };
+
+  if (outcome.failure !== undefined) {
+    sendError(response, context, outcome.failure, { runId, ...audit });
+    return;
+  }
+
+  const result = outcome.result!;
   sendJSON(response, context, 200, {
     runId,
     success: result.success,
@@ -345,44 +362,193 @@ async function handleRun(
     plannedSteps: result.plannedSteps,
     logs: result.logs,
     model,
-    latencyMs,
+    latencyMs: outcome.latencyMs,
+    ...audit,
   });
 }
 
-async function persistRun(
+// ── Run lifecycle ─────────────────────────────────────────────────────────
+
+export interface RunOutcome {
+  /** True when the 'running' row could not be created, so nothing was executed. */
+  refused: boolean;
+  result?: AgentResult;
+  /** What runAgent threw, if it did. */
+  failure?: unknown;
+  latencyMs: number;
+  /** Whether the final row update landed. */
+  auditRecorded: boolean;
+}
+
+/**
+ * Tracks runs between audit-row creation and the final update.
+ *
+ * Shutdown drains it before closing the pool: a detached write racing
+ * `closeDb()` was how the last runs before a deploy lost their audit rows.
+ */
+export class RunTracker {
+  private readonly runs = new Map<string, Promise<RunOutcome>>();
+  private draining = false;
+
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
+  get inFlight(): number {
+    return this.runs.size;
+  }
+
+  /** Register a run and return it, forgetting it once it settles. */
+  track(runId: string, run: Promise<RunOutcome>): Promise<RunOutcome> {
+    this.runs.set(runId, run);
+    return run.finally(() => this.runs.delete(runId));
+  }
+
+  /**
+   * Refuse new runs, then wait up to `timeoutMs` for the running ones.
+   *
+   * A run still going at the deadline is marked failed ("interrupted") rather
+   * than left as 'running' forever. That is the one case where a run's side
+   * effects outlive its record, so it is reported by the count returned.
+   */
+  async drain(timeoutMs: number): Promise<{ abandoned: number }> {
+    this.draining = true;
+    const pending = [...this.runs.entries()];
+    if (pending.length === 0) return { abandoned: 0 };
+
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    });
+    const finished = Promise.allSettled(pending.map(([, run]) => run)).then(() => "done" as const);
+    const winner = await Promise.race([finished, deadline]);
+    clearTimeout(timer);
+    if (winner === "done") return { abandoned: 0 };
+
+    const abandoned = pending.filter(([runId]) => this.runs.has(runId));
+    for (const [runId] of abandoned) {
+      try {
+        const db = await getDbAsync();
+        await db.query(
+          `UPDATE agent_runs
+           SET status = 'failed', success = FALSE, error_msg = $2, completed_at = NOW()
+           WHERE run_id = $1 AND status = 'running'`,
+          [runId, "Interrupted: the service shut down before the run finished"],
+        );
+      } catch (error) {
+        console.error(`[agent] could not mark run ${runId} interrupted:`, (error as Error).message);
+      }
+    }
+    return { abandoned: abandoned.length };
+  }
+}
+
+/**
+ * Create the audit row, run the agent, finalise the row. Never rejects.
+ *
+ * The 'running' row is written before the first step executes, so a step with
+ * side effects cannot happen without a record that it was attempted. If that
+ * insert fails the run is refused and nothing executes. The final update runs on
+ * every path, including when runAgent throws.
+ */
+async function performRun(
   runId: string,
   requestId: string,
   userId: string,
   task: string,
-  result: AgentResult,
-  latencyMs: number,
   model: string,
-): Promise<void> {
+  deps: AgentServerDeps,
+): Promise<RunOutcome> {
   try {
     const db = await getDbAsync();
     await db.query(
-      `INSERT INTO agent_runs
-         (run_id, request_id, user_id, task, status, success, steps, summary, error_msg,
-          latency_ms, model_used, completed_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())`,
+      `INSERT INTO agent_runs (run_id, request_id, user_id, task, status, model_used)
+       VALUES ($1,$2,$3,$4,'running',$5)`,
+      // The caller's correlation id goes in request_id only, so the row is
+      // still findable from it.
+      [runId, requestId, userId, task, model],
+    );
+  } catch (error) {
+    console.error(
+      `[agent] ${requestId} could not create audit row for run ${runId}:`,
+      (error as Error).message,
+    );
+    return { refused: true, latencyMs: 0, auditRecorded: false };
+  }
+
+  const startedAt = Date.now();
+  let result: AgentResult | undefined;
+  let failure: unknown;
+  try {
+    result = await withObservability(
+      { project: PROJECT, endpoint: "/run", userId, requestId },
+      async (observability) => {
+        const agentResult = await deps.runAgent(task, model);
+        // Reported through the span so request_logs carries the planner's real
+        // token usage. Previously the planner logged its own row with a hardcoded
+        // latency of 0, and the /run row recorded no tokens at all — so every
+        // cost figure for this service was zero.
+        if (agentResult.usage) {
+          observability.setUsage({
+            tokensIn: agentResult.usage.tokensIn,
+            tokensOut: agentResult.usage.tokensOut,
+            model: agentResult.usage.model,
+          });
+        }
+        return agentResult;
+      },
+    );
+  } catch (error) {
+    failure = error;
+  }
+
+  const latencyMs = Date.now() - startedAt;
+  const auditRecorded = await finaliseRun(runId, requestId, result, failure, latencyMs, model);
+  return { refused: false, result, failure, latencyMs, auditRecorded };
+}
+
+/** Write the run's final status and steps. Returns whether the row was updated. */
+async function finaliseRun(
+  runId: string,
+  requestId: string,
+  result: AgentResult | undefined,
+  failure: unknown,
+  latencyMs: number,
+  model: string,
+): Promise<boolean> {
+  const success = result?.success === true;
+  const error =
+    result === undefined
+      ? failure instanceof Error
+        ? failure.message
+        : String(failure)
+      : (result.error ?? null);
+  try {
+    const db = await getDbAsync();
+    const updated = await db.query(
+      `UPDATE agent_runs
+       SET status = $2, success = $3, steps = $4, summary = $5, error_msg = $6,
+           latency_ms = $7, model_used = $8, completed_at = NOW()
+       WHERE run_id = $1`,
       [
-        // run_id is UNIQUE NOT NULL and server-generated; the caller's correlation
-        // id goes in request_id only, so the row is still findable from it.
         runId,
-        requestId,
-        userId,
-        task,
-        result.success ? "completed" : "failed",
-        result.success,
-        JSON.stringify(result.logs),
-        result.summary ?? null,
-        result.error ?? null,
+        success ? "completed" : "failed",
+        success,
+        JSON.stringify(result?.logs ?? []),
+        result?.summary ?? null,
+        error,
         latencyMs,
         model,
       ],
     );
-  } catch (error) {
-    console.error(`[agent] ${requestId} failed to persist run ${runId}:`, (error as Error).message);
+    // No row means the audit trail for this run does not exist.
+    return (updated.rowCount ?? 1) > 0;
+  } catch (cause) {
+    console.error(
+      `[agent] ${requestId} failed to finalise run ${runId}:`,
+      (cause as Error).message,
+    );
+    return false;
   }
 }
 
@@ -519,9 +685,16 @@ const ROUTE_TABLE: { method: string; path: string; label: string }[] = [
 
 const ROUTES = ROUTE_TABLE.map((route) => route.label);
 
-export function createAgentServer(deps: AgentServerDeps): Server {
+/**
+ * @param tracker Supplied by the entry point so shutdown can drain it; a server
+ *   built without one (tests) gets its own.
+ */
+export function createAgentServer(
+  deps: AgentServerDeps,
+  tracker: RunTracker = new RunTracker(),
+): Server {
   return createServer((request: IncomingMessage, response: ServerResponse) => {
-    void handle(request, response, deps);
+    void handle(request, response, deps, tracker);
   });
 }
 
@@ -529,6 +702,7 @@ async function handle(
   request: IncomingMessage,
   response: ServerResponse,
   deps: AgentServerDeps,
+  tracker: RunTracker,
 ): Promise<void> {
   // Honour a caller-supplied id so a trace can span services, but bound its
   // length: it is echoed in a response header.
@@ -555,7 +729,7 @@ async function handle(
       return await handleToken(request, response, context);
     }
     if (method === "POST" && path === "/run") {
-      return await handleRun(request, response, context, deps);
+      return await handleRun(request, response, context, deps, tracker);
     }
     if (method === "GET" && path === "/runs") {
       return await handleRuns(request, response, context, url);

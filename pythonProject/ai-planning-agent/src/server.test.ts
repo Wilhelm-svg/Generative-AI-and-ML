@@ -29,9 +29,10 @@ vi.mock("../../shared/observability.js", () => ({
 const setUsage = vi.fn();
 
 import type { AgentServerDeps } from "./server.js";
+import { HttpError } from "./errors.js";
 
 const { generateToken } = await import("./auth.js");
-const { createAgentServer } = await import("./server.js");
+const { createAgentServer, RunTracker } = await import("./server.js");
 const { setRateLimitBackend } = await import("../../shared/security.js");
 
 const runAgent = vi.fn();
@@ -95,6 +96,10 @@ const request = (
 
 const post = (path: string, body: unknown, token?: string): Promise<Response> =>
   request("POST", path, { body: JSON.stringify(body), token });
+
+/** The run's final-state UPDATE, as `[sql, values]`. */
+const updateCall = (): unknown[] | undefined =>
+  dbQuery.mock.calls.find(([sql]) => String(sql).includes("UPDATE agent_runs"));
 
 describe("authentication", () => {
   it("rejects an unauthenticated /run, /runs and /telemetry", async () => {
@@ -270,14 +275,15 @@ describe("POST /run", () => {
     });
   });
 
-  it("persists the run against the authenticated user and correlation id", async () => {
+  it("records the run against the authenticated user and correlation id", async () => {
     runAgent.mockResolvedValue(okResult);
 
     const response = await post("/run", { task: "remember me" }, tokenFor("user", "bob"));
     const requestId = response.headers.get("x-request-id");
-
-    // Persistence is detached, so give the microtask queue a turn.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const { runId, auditRecorded } = (await response.json()) as {
+      runId: string;
+      auditRecorded: boolean;
+    };
 
     const insert = dbQuery.mock.calls.find(([sql]) =>
       String(sql).includes("INSERT INTO agent_runs"),
@@ -286,11 +292,143 @@ describe("POST /run", () => {
     const values = insert![1] as unknown[];
     // run_id is UNIQUE NOT NULL and server-generated; the row stays findable
     // from the X-Request-Id the caller was given through request_id.
+    expect(values[0]).toBe(runId);
     expect(values[0]).not.toBe(requestId);
     expect(values[0]).toMatch(/^[0-9a-f-]{36}$/);
     expect(values[1]).toBe(requestId);
     expect(values[2]).toBe("bob");
-    expect(values[4]).toBe("completed");
+    expect(String(insert![0])).toContain("'running'");
+
+    const update = updateCall();
+    expect(update).toBeDefined();
+    const [, finalValues] = update as [string, unknown[]];
+    expect(finalValues[0]).toBe(runId);
+    expect(finalValues[1]).toBe("completed");
+    expect(finalValues[2]).toBe(true);
+    expect(auditRecorded).toBe(true);
+  });
+
+  it("writes the 'running' row before the first step can execute", async () => {
+    // A step with side effects must never run without a record that it was
+    // attempted, so the insert has to land before runAgent is even called.
+    const order: string[] = [];
+    dbQuery.mockImplementation((sql: string) => {
+      if (sql.includes("INSERT INTO agent_runs")) order.push("insert");
+      if (sql.includes("UPDATE agent_runs")) order.push("update");
+      return Promise.resolve({ rows: [] });
+    });
+    runAgent.mockImplementation(() => {
+      order.push("agent");
+      return Promise.resolve(okResult);
+    });
+
+    await post("/run", { task: "order matters" }, tokenFor("user"));
+
+    expect(order).toEqual(["insert", "agent", "update"]);
+  });
+
+  it("refuses the run with 503 and executes nothing when the audit row cannot be created", async () => {
+    dbQuery.mockRejectedValue(new Error("connection terminated"));
+    runAgent.mockResolvedValue(okResult);
+
+    const response = await post("/run", { task: "unaudited" }, tokenFor("user"));
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      code: "audit_unavailable",
+      requestId: response.headers.get("x-request-id"),
+    });
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("records a failed run as 'failed' with its steps and error", async () => {
+    const logs = [{ timestamp: new Date().toISOString(), event: "step_error" as const }];
+    runAgent.mockResolvedValue({
+      success: false,
+      error: "Tool 'search' returned no output",
+      failedStep: 0,
+      plannedSteps: 1,
+      logs,
+    });
+
+    const response = await post("/run", { task: "x" }, tokenFor("user"));
+    expect(response.status).toBe(200);
+
+    const [, values] = updateCall() as [string, unknown[]];
+    expect(values[1]).toBe("failed");
+    expect(values[2]).toBe(false);
+    expect(JSON.parse(values[3] as string)).toEqual(logs);
+    expect(values[5]).toBe("Tool 'search' returned no output");
+  });
+
+  it("finalises the row as failed when the agent throws, and still answers with the runId", async () => {
+    runAgent.mockRejectedValue(new Error("unexpected"));
+
+    const response = await post("/run", { task: "x" }, tokenFor("user"));
+    const body = (await response.json()) as Record<string, unknown>;
+
+    expect(response.status).toBe(500);
+    expect(body).toMatchObject({ code: "internal_error", auditRecorded: true });
+    const [, values] = updateCall() as [string, unknown[]];
+    expect(values[0]).toBe(body.runId);
+    expect(values[1]).toBe("failed");
+    expect(values[5]).toBe("unexpected");
+  });
+
+  it("answers, but says so, when the final audit write fails", async () => {
+    // The run happened and the user paid for it, so the answer is still
+    // returned. What it must not do is claim the audit trail is complete.
+    runAgent.mockResolvedValue(okResult);
+    dbQuery.mockImplementation((sql: string) =>
+      sql.includes("UPDATE agent_runs")
+        ? Promise.reject(new Error("deadlock detected"))
+        : Promise.resolve({ rows: [] }),
+    );
+
+    const response = await post("/run", { task: "x" }, tokenFor("user"));
+    const body = (await response.json()) as Record<string, unknown>;
+
+    expect(response.status).toBe(200);
+    expect(body.auditRecorded).toBe(false);
+    expect(String(body.auditWarning)).toMatch(/audit record could not be written/);
+  });
+
+  it("reports an audit row that the final update did not find", async () => {
+    runAgent.mockResolvedValue(okResult);
+    dbQuery.mockImplementation((sql: string) =>
+      Promise.resolve(sql.includes("UPDATE agent_runs") ? { rows: [], rowCount: 0 } : { rows: [] }),
+    );
+
+    const body = (await (await post("/run", { task: "x" }, tokenFor("user"))).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(body.auditRecorded).toBe(false);
+  });
+
+  it("answers planner failures with the documented status and code, not 200", async () => {
+    const cases: [HttpError, number, string][] = [
+      [
+        new HttpError(502, "invalid_plan", "Planner returned a plan with no steps"),
+        502,
+        "invalid_plan",
+      ],
+      [new HttpError(503, "llm_circuit_open", "open"), 503, "llm_circuit_open"],
+      [new HttpError(429, "llm_rate_limited", "slow down"), 429, "llm_rate_limited"],
+      [new HttpError(503, "llm_unavailable", "down"), 503, "llm_unavailable"],
+    ];
+
+    for (const [error, status, code] of cases) {
+      dbQuery.mockClear();
+      runAgent.mockRejectedValue(error);
+      const response = await post("/run", { task: "x" }, tokenFor("user"));
+      const body = (await response.json()) as Record<string, unknown>;
+
+      expect(response.status, code).toBe(status);
+      expect(body, code).toMatchObject({ code, auditRecorded: true });
+      // The failed plan is still on the audit trail.
+      expect((updateCall() as [string, unknown[]])[1][1], code).toBe("failed");
+    }
   });
 
   it("persists both runs when two requests reuse the same X-Request-Id", async () => {
@@ -322,15 +460,6 @@ describe("POST /run", () => {
     // is kept only as the correlation id.
     expect(values.map((v) => v[0])).toEqual([first.runId, second.runId]);
     expect(values.map((v) => v[1])).toEqual(["claimed-id", "claimed-id"]);
-  });
-
-  it("still answers when persistence fails", async () => {
-    // A recording failure must not fail the run the user paid for.
-    runAgent.mockResolvedValue(okResult);
-    dbQuery.mockRejectedValue(new Error("relation does not exist"));
-
-    const response = await post("/run", { task: "x" }, tokenFor("user"));
-    expect(response.status).toBe(200);
   });
 
   it("surfaces an agent crash as a 500 with a correlation id", async () => {
@@ -674,5 +803,113 @@ describe("/telemetry", () => {
     const body = (await response.json()) as { observability: unknown; runs: unknown[] };
     expect(body.observability).toBeNull();
     expect(body.runs).toHaveLength(1);
+  });
+});
+
+describe("shutdown drain", () => {
+  /** A server with its own tracker, so draining it cannot affect the shared one. */
+  async function drainable(): Promise<{
+    tracker: InstanceType<typeof RunTracker>;
+    url: string;
+    close: () => Promise<void>;
+  }> {
+    const tracker = new RunTracker();
+    const own = createAgentServer(deps, tracker);
+    await new Promise<void>((resolve) => own.listen(0, resolve));
+    return {
+      tracker,
+      url: `http://127.0.0.1:${(own.address() as AddressInfo).port}`,
+      close: () =>
+        new Promise<void>((resolve) => {
+          own.close(() => resolve());
+          // A run left hanging on purpose would otherwise hold the socket open.
+          own.closeAllConnections();
+        }),
+    };
+  }
+
+  const startRun = (url: string): Promise<Response> =>
+    fetch(`${url}/run`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenFor("user")}`,
+      },
+      body: JSON.stringify({ task: "slow task" }),
+    });
+
+  it("waits for an in-flight run to write its final audit record before resolving", async () => {
+    const { tracker, url, close } = await drainable();
+    let finish!: () => void;
+    runAgent.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve(okResult);
+        }),
+    );
+
+    const response = startRun(url);
+    await vi.waitFor(() => expect(tracker.inFlight).toBe(1));
+
+    let drained = false;
+    const drain = tracker.drain(5_000).then((result) => {
+      drained = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // The run is still going, so the pool must not be closed yet.
+    expect(drained).toBe(false);
+    expect(updateCall()).toBeUndefined();
+
+    finish();
+    expect(await drain).toEqual({ abandoned: 0 });
+    // By the time drain resolves, the final write has been issued.
+    expect(updateCall()).toBeDefined();
+    expect((await response).status).toBe(200);
+    await close();
+  });
+
+  it("still reports the abandoned run when marking it interrupted fails", async () => {
+    const { tracker, url, close } = await drainable();
+    runAgent.mockImplementation(() => new Promise(() => undefined));
+    dbQuery.mockImplementation((sql: string) =>
+      sql.includes("UPDATE agent_runs")
+        ? Promise.reject(new Error("pool closed"))
+        : Promise.resolve({ rows: [] }),
+    );
+
+    void startRun(url).catch(() => undefined);
+    await vi.waitFor(() => expect(tracker.inFlight).toBe(1));
+
+    expect(await tracker.drain(20)).toEqual({ abandoned: 1 });
+    await close();
+  });
+
+  it("refuses new runs with 503 once draining has begun", async () => {
+    const { tracker, url, close } = await drainable();
+    await tracker.drain(10);
+
+    const response = await startRun(url);
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: "shutting_down" });
+    expect(runAgent).not.toHaveBeenCalled();
+    await close();
+  });
+
+  it("marks a run still going at the deadline as failed instead of leaving it 'running'", async () => {
+    const { tracker, url, close } = await drainable();
+    runAgent.mockImplementation(() => new Promise(() => undefined));
+
+    void startRun(url).catch(() => undefined);
+    await vi.waitFor(() => expect(tracker.inFlight).toBe(1));
+
+    expect(await tracker.drain(20)).toEqual({ abandoned: 1 });
+
+    const update = updateCall() as [string, unknown[]];
+    expect(update[0]).toMatch(/status = 'failed'/);
+    expect(update[0]).toMatch(/status = 'running'/);
+    expect(String(update[1][1])).toMatch(/Interrupted/);
+    await close();
   });
 });

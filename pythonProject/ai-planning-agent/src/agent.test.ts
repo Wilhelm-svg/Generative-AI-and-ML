@@ -5,7 +5,9 @@ import { ToolExecutor } from "./executor.js";
 import { InMemoryLogger } from "./logger.js";
 import { StubPlanner } from "./planner.js";
 import { InMemoryToolRegistry } from "./toolRegistry.js";
-import { resetCircuit } from "../../shared/llmops.js";
+import { CircuitOpenError, resetCircuit } from "../../shared/llmops.js";
+import { HttpError } from "./errors.js";
+import { GroqApiError } from "./groq.js";
 import type { Plan, Planner, Step, Tool } from "./types.js";
 
 const okTool = (name: string, output: unknown = "ok"): Tool => ({
@@ -43,36 +45,63 @@ beforeEach(() => {
 });
 
 describe("planning failure", () => {
-  it("returns the planner's error without executing anything", async () => {
+  /** Run with a planner that rejects, returning what the agent threw and its logger. */
+  async function runFailing(
+    rejection: unknown,
+  ): Promise<{ thrown: unknown; logger: InMemoryLogger; invoke: ReturnType<typeof vi.fn> }> {
     const invoke = vi.fn();
     const logger = new InMemoryLogger();
     const registry = new InMemoryToolRegistry();
     registry.register({ name: "any", invoke });
-    const planner: Planner = { plan: () => Promise.reject(new Error("no plan for you")) };
+    const planner: Planner = { plan: () => Promise.reject(rejection) };
 
-    const result = await new PlanningAgent(
+    const thrown = await new PlanningAgent(
       planner,
       new ToolExecutor(registry, logger, FAST),
       logger,
-    ).run("task");
+    )
+      .run("task")
+      .catch((error: unknown) => error);
+    return { thrown, logger, invoke };
+  }
 
-    expect(result).toMatchObject({ success: false, error: "no plan for you", plannedSteps: 0 });
+  it("throws instead of returning a success:false result, and executes nothing", async () => {
+    const { thrown, logger, invoke } = await runFailing(new Error("no plan for you"));
+
+    expect(thrown).toBeInstanceOf(HttpError);
+    expect(thrown).toMatchObject({ status: 503, code: "llm_unavailable" });
     expect(invoke).not.toHaveBeenCalled();
-    // The failure has to appear in the audit trail, not only in the return value.
-    expect(result.logs.at(-1)).toMatchObject({ event: "summary" });
-    expect(result.logs.at(-1)?.message).toMatch(/Planning failed/);
+    // The failure has to appear in the audit trail, not only in the exception.
+    expect(logger.getEntries().at(-1)?.message).toMatch(/Planning failed: no plan for you/);
+  });
+
+  it("keeps an invalid_plan rejection as 502", async () => {
+    const { thrown } = await runFailing(new HttpError(502, "invalid_plan", "no steps"));
+    expect(thrown).toMatchObject({ status: 502, code: "invalid_plan", message: "no steps" });
+  });
+
+  it("maps an open planner circuit to 503 llm_circuit_open", async () => {
+    const { thrown } = await runFailing(new CircuitOpenError("groq-planner", 12));
+    expect(thrown).toMatchObject({ status: 503, code: "llm_circuit_open" });
+    expect((thrown as HttpError).message).toContain("12s");
+  });
+
+  it("maps a Groq 429 to 429 llm_rate_limited", async () => {
+    const { thrown } = await runFailing(new GroqApiError(429, "Groq API error 429: slow down"));
+    expect(thrown).toMatchObject({ status: 429, code: "llm_rate_limited" });
+  });
+
+  it("maps other provider failures, including a 401 or 5xx, to 503 llm_unavailable", async () => {
+    for (const status of [401, 404, 500, 502]) {
+      const { thrown } = await runFailing(new GroqApiError(status, `Groq API error ${status}`));
+      expect(thrown, String(status)).toMatchObject({ status: 503, code: "llm_unavailable" });
+    }
   });
 
   it("stringifies a non-Error rejection", async () => {
-    const logger = new InMemoryLogger();
-    const planner: Planner = { plan: () => Promise.reject("plain string") };
-    const result = await new PlanningAgent(
-      planner,
-      new ToolExecutor(new InMemoryToolRegistry(), logger),
-      logger,
-    ).run("task");
-
-    expect(result.error).toBe("plain string");
+    const { thrown } = await runFailing("plain string");
+    expect(thrown).toMatchObject({ status: 503, code: "llm_unavailable" });
+    expect((thrown as HttpError).message).toContain("plain string");
   });
 });
 

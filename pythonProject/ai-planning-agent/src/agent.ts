@@ -9,6 +9,9 @@
  * failure it cannot fix.
  */
 
+import { CircuitOpenError } from "../../shared/llmops.js";
+import { HttpError } from "./errors.js";
+import { GroqApiError } from "./groq.js";
 import type { Agent, AgentResult, Executor, Logger, Planner, PlanUsage } from "./types.js";
 
 function usageOf(plan: unknown): PlanUsage | undefined {
@@ -19,6 +22,30 @@ function usageOf(plan: unknown): PlanUsage | undefined {
     typeof candidate.tokensOut === "number"
     ? { tokensIn: candidate.tokensIn, tokensOut: candidate.tokensOut, model: candidate.model }
     : undefined;
+}
+
+/**
+ * Map a planner failure onto the documented status and code.
+ *
+ * Every one of these means no plan was produced, which is the service or its
+ * model provider failing, not an outcome of the user's task. They used to be
+ * returned as `success: false` and answered 200, so a client could not tell a
+ * provider outage from a task that failed on its own merits.
+ */
+export function toPlannerHttpError(error: unknown): HttpError {
+  if (error instanceof HttpError) return error; // invalid_plan: 502
+  if (error instanceof CircuitOpenError) {
+    return new HttpError(
+      503,
+      "llm_circuit_open",
+      `The planner circuit is open; retry in ${error.retryInSeconds}s`,
+    );
+  }
+  if (error instanceof GroqApiError && error.status === 429) {
+    return new HttpError(429, "llm_rate_limited", error.message);
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return new HttpError(503, "llm_unavailable", `Planning failed: ${message}`);
 }
 
 export class PlanningAgent implements Agent {
@@ -35,12 +62,7 @@ export class PlanningAgent implements Agent {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.logger.log({ event: "summary", message: `Planning failed: ${message}` });
-      return {
-        success: false,
-        error: message,
-        plannedSteps: 0,
-        logs: this.logger.getEntries(),
-      };
+      throw toPlannerHttpError(error);
     }
 
     const usage = usageOf(plan);
