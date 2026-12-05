@@ -1,27 +1,60 @@
 name: Publish images
 
-# Builds and pushes one image per service to GitHub Container Registry.
+# Builds and pushes one image per service to GitHub Container Registry, but only
+# for a commit on main that the CI workflow has already passed. Each image is
+# tagged with the commit SHA and `latest`, ships with an SBOM and BuildKit
+# provenance, and carries a GitHub artifact attestation for its digest.
+#
 # Deployment itself is intentionally not performed here: running
 # `docker compose up` on an ephemeral CI runner starts containers that are
 # discarded when the job ends, which looks like a deploy without being one.
+#
+# Trigger notes (https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run):
+#   - `workflow_run` only fires if this file exists on the default branch, and
+#     GITHUB_SHA is then the last commit on the default branch, not the commit
+#     CI tested. The checkout below therefore pins `head_sha` explicitly.
+#   - The `branches` filter matches the head branch of the triggering run. A pull
+#     request from a fork can also have a head branch called `main`, so the job
+#     additionally requires `event == 'push'` and a head repository equal to this
+#     one. Without that, fork code could reach a job holding `packages: write`.
+#   - A manual `workflow_dispatch` and `v*` tag pushes were removed: CI does not
+#     run on tags, and a manual run would publish a commit nobody had tested.
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
-    tags: ["v*"]
-  workflow_dispatch:
 
-defaults:
-  run:
-    working-directory: pythonProject
+permissions:
+  contents: read
+
+# One publish at a time so that `latest` cannot be moved backwards by two runs
+# finishing out of order. A queued run is not cancelled once it has started.
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
 
 jobs:
   publish:
     name: Publish ${{ matrix.project }}
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
+    # Least privilege for this job only:
+    #   packages: write      push to ghcr.io
+    #   id-token: write      OIDC token for the Sigstore signing certificate
+    #   attestations: write  persist the attestation
+    #   contents: read       check out the repository
+    # See https://github.com/actions/attest#usage
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -31,27 +64,58 @@ jobs:
           - ai-automation-system
           - enterprise-ai-copilot
           - multimodal-intelligence-app
+    env:
+      # The exact commit CI tested, not whatever main points at now.
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the commit CI tested
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
-        run: |
-          IMAGE="ghcr.io/${REPOSITORY,,}/${{ matrix.project }}"
-          # Build context is pythonProject/ because each Dockerfile copies the
-          # sibling shared/ library.
-          docker build -f "${{ matrix.project }}/Dockerfile" \
-            -t "$IMAGE:${{ github.sha }}" \
-            -t "$IMAGE:latest" .
-          docker push "$IMAGE:${{ github.sha }}"
-          docker push "$IMAGE:latest"
+      # Registry paths must be lower case; repository owners may not be.
+      - name: Compute image name
+        id: image
+        run: echo "name=ghcr.io/${REPOSITORY,,}/${PROJECT}" >> "$GITHUB_OUTPUT"
         env:
           REPOSITORY: ${{ github.repository }}
+          PROJECT: ${{ matrix.project }}
+
+      # Build context is pythonProject/ because each Dockerfile copies the
+      # sibling shared/ library. `sbom: true` and `provenance: mode=max` make
+      # BuildKit attach an SPDX SBOM and a SLSA provenance attestation to the
+      # image index (https://docs.docker.com/build/metadata/attestations/).
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: pythonProject
+          file: pythonProject/${{ matrix.project }}/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ env.SOURCE_SHA }}
+            ${{ steps.image.outputs.name }}:latest
+          sbom: true
+          provenance: mode=max
+
+      # Signs a GitHub artifact attestation for the pushed digest. The subject is
+      # the digest reported by the build, so the attestation refers to exactly
+      # what was pushed rather than to a tag that can move. Storage records need
+      # an organisation-owned repository, so they are switched off.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false

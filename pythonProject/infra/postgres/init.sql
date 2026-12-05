@@ -20,7 +20,10 @@ CREATE EXTENSION IF NOT EXISTS vector;
 -- traceable: the same value appears here, in the service's stdout logs, and in
 -- eval_results.query_id for the response that was scored.
 CREATE TABLE IF NOT EXISTS request_logs (
-  id SERIAL PRIMARY KEY,
+  -- BIGSERIAL, not SERIAL: this table takes one row per request and a 32-bit id
+  -- overflows at 2,147,483,647. Databases created with SERIAL are widened by the
+  -- idempotent migration below.
+  id BIGSERIAL PRIMARY KEY,
   request_id TEXT,
   project TEXT NOT NULL,
   endpoint TEXT NOT NULL,
@@ -78,6 +81,27 @@ CREATE TABLE IF NOT EXISTS request_logs (
 -- column is nullable precisely so that this is a non-breaking change: older
 -- rows simply have no correlation id.
 ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_id TEXT;
+
+-- Widen request_logs.id from INTEGER to BIGINT on databases created while it was
+-- SERIAL. Guarded so that it is a no-op once the column is BIGINT (new databases,
+-- and every re-run), rather than relying on ALTER ... TYPE being free when the
+-- type does not change. The ALTER rewrites the table once, under an exclusive
+-- lock, so run it in a quiet window on a large existing table. The owned
+-- sequence is widened as well, otherwise nextval() still stops at 2^31-1.
+DO $$
+DECLARE
+  seq regclass;
+BEGIN
+  IF (SELECT atttypid FROM pg_attribute
+       WHERE attrelid = 'request_logs'::regclass AND attname = 'id') = 'int4'::regtype THEN
+    ALTER TABLE request_logs ALTER COLUMN id TYPE BIGINT;
+  END IF;
+
+  seq := pg_get_serial_sequence('request_logs', 'id');
+  IF seq IS NOT NULL THEN
+    EXECUTE format('ALTER SEQUENCE %s AS BIGINT', seq);
+  END IF;
+END $$;
 
 -- Migration for databases created while cost_usd was NOT NULL DEFAULT 0.
 --
@@ -404,6 +428,103 @@ CREATE INDEX IF NOT EXISTS idx_predictions_keyset
   ON predictions(created_at DESC, prediction_id COLLATE "C" DESC);
 CREATE INDEX IF NOT EXISTS idx_predictions_user_keyset
   ON predictions(user_id, created_at DESC, prediction_id COLLATE "C" DESC);
+
+-- ══════════════════════════════════════════════════════════════════════════
+-- RETENTION
+-- ══════════════════════════════════════════════════════════════════════════
+--
+-- request_logs, security_events, eval_results, agent_runs, jobs and predictions
+-- are append-only and grow without bound. prune_old_rows() deletes rows older
+-- than a number of days. Nothing calls it automatically: run it on a schedule,
+-- see infra/postgres/RETENTION.md.
+--
+--   SELECT * FROM prune_old_rows();        -- default: 90 days
+--   SELECT * FROM prune_old_rows(30);      -- 30 days
+--
+-- Safe to run repeatedly (a second run finds nothing left to delete) and
+-- concurrently with the services. Rows are removed in batches of `batch_size`,
+-- each batch a short statement that skips rows locked by another transaction.
+-- The function is one transaction, so locks on deleted rows are held until it
+-- returns; `max_batches` bounds how much one call may delete (default 1000
+-- batches, i.e. 5,000,000 rows per table). Call it again if a table reports a
+-- count equal to batch_size * max_batches.
+--
+-- Only finished rows are removed from agent_runs and jobs ('completed' and
+-- 'failed'), so a long-running or stuck run is never deleted under its worker.
+-- retention_days must be at least 1: 0 or a negative number would delete
+-- everything, which is never what a scheduled job means.
+
+-- Supports the age predicate, which the existing (project, created_at) and
+-- (status, created_at) indexes cannot serve on their own.
+CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_security_events_created_at ON security_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_eval_results_created_at ON eval_results(created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_created_at ON agent_runs(created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
+
+CREATE OR REPLACE FUNCTION prune_old_rows(
+  retention_days INTEGER DEFAULT 90,
+  batch_size INTEGER DEFAULT 5000,
+  max_batches INTEGER DEFAULT 1000
+)
+RETURNS TABLE (table_name TEXT, rows_deleted BIGINT)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  cutoff TIMESTAMPTZ;
+  target RECORD;
+  batch_count BIGINT;
+  batches INTEGER;
+BEGIN
+  IF retention_days IS NULL OR retention_days < 1 THEN
+    RAISE EXCEPTION 'retention_days must be at least 1, got %', retention_days;
+  END IF;
+  IF batch_size IS NULL OR batch_size < 1 OR max_batches IS NULL OR max_batches < 1 THEN
+    RAISE EXCEPTION 'batch_size and max_batches must be at least 1';
+  END IF;
+
+  cutoff := now() - make_interval(days => retention_days);
+
+  -- The table names and extra predicates are literals from this list, never
+  -- caller input, so building the statement with format() is safe.
+  FOR target IN
+    SELECT * FROM (VALUES
+      ('request_logs',   'TRUE'),
+      ('security_events','TRUE'),
+      ('eval_results',   'TRUE'),
+      ('agent_runs',     $p$status IN ('completed', 'failed')$p$),
+      ('jobs',           $p$status IN ('completed', 'failed')$p$),
+      ('predictions',    'TRUE')
+    ) AS t(tbl, extra)
+  LOOP
+    table_name := target.tbl;
+    rows_deleted := 0;
+    batches := 0;
+    LOOP
+      EXECUTE format(
+        -- ANY(ARRAY(...)) rather than IN (SELECT ...): the array subquery runs
+        -- once. With IN, the planner may re-run a LIMIT ... SKIP LOCKED subquery
+        -- per outer row and delete more than batch_size rows.
+        'DELETE FROM %1$I WHERE id = ANY (ARRAY(
+           SELECT id FROM %1$I
+            WHERE created_at < $1 AND %2$s
+            ORDER BY created_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED))',
+        target.tbl, target.extra)
+      USING cutoff, batch_size;
+      GET DIAGNOSTICS batch_count = ROW_COUNT;
+      rows_deleted := rows_deleted + batch_count;
+      batches := batches + 1;
+      EXIT WHEN batch_count < batch_size OR batches >= max_batches;
+    END LOOP;
+    RETURN NEXT;
+  END LOOP;
+END;
+$$;
+
+COMMENT ON FUNCTION prune_old_rows(INTEGER, INTEGER, INTEGER) IS
+  'Deletes rows older than retention_days from the append-only log tables, in batches. See infra/postgres/RETENTION.md.';
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- SEED DATA

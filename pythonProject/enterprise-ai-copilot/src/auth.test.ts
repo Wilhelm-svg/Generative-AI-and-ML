@@ -57,8 +57,15 @@ describe("JWT issuing and verification", () => {
   });
 
   it("rejects an expired token", () => {
-    const expired = generateToken({ userId: "carol", role: "user" }, -1);
+    // Well past the skew: shared/auth.ts tolerates CLOCK_SKEW_SECONDS (30), so a token
+    // expired by one second is deliberately still accepted.
+    const expired = generateToken({ userId: "carol", role: "user" }, -120);
     expect(verifyToken(expired)).toBeNull();
+  });
+
+  it("accepts a token that expired within the clock-skew tolerance", () => {
+    const justExpired = generateToken({ userId: "carol", role: "user" }, -5);
+    expect(verifyToken(justExpired)?.userId).toBe("carol");
   });
 
   it("derives tool permissions from the role", () => {
@@ -235,7 +242,7 @@ describe("claim validation", () => {
   });
 
   it("rejects a token that has expired", () => {
-    const expired = generateToken({ userId: "alice", role: "admin" }, -10);
+    const expired = generateToken({ userId: "alice", role: "admin" }, -120);
     expect(verifyToken(expired)).toBeNull();
   });
 

@@ -7,7 +7,9 @@
  * infra/postgres/init.sql rather than redefining tables inline.
  */
 
+import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createJwtAuth } from "./auth.js";
 import { computeCost } from "./observability.js";
 import {
   DEFAULT_RATE_LIMIT_PER_MINUTE,
@@ -589,6 +591,230 @@ describe("circuit breaker half-open admission", () => {
     expect(rejection).toBeInstanceOf(CircuitOpenError);
     expect((rejection as CircuitOpenError).retryInSeconds).toBeGreaterThan(0);
     expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe("circuit breaker stale successes", () => {
+  /** A call that parks inside the upstream until released. */
+  function parked(name: string, options: { failureThreshold?: number; resetTimeoutMs?: number }) {
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const promise = circuitBreaker(
+      name,
+      async () => {
+        await gate;
+        return "ok";
+      },
+      options,
+    );
+    return { promise, release };
+  }
+
+  it("does not let a success from before the circuit opened close an open breaker", async () => {
+    const options = { failureThreshold: 1, resetTimeoutMs: 60_000 };
+    const slow = parked("stale-open", options); // started while closed
+    await Promise.resolve();
+
+    await expect(
+      circuitBreaker("stale-open", () => Promise.reject(new Error("down")), options),
+    ).rejects.toThrow("down");
+    expect(circuitState("stale-open")).toBe("open");
+
+    slow.release();
+    await expect(slow.promise).resolves.toBe("ok");
+
+    // The stale success was returned to its caller but did not close the breaker.
+    expect(circuitState("stale-open")).toBe("open");
+    await expect(circuitBreaker("stale-open", () => Promise.resolve("x"), options)).rejects.toThrow(
+      CircuitOpenError,
+    );
+  });
+
+  it("does not let a stale success close a half-open breaker; only the trial does", async () => {
+    const options = { failureThreshold: 1, resetTimeoutMs: 0 };
+    const slow = parked("stale-half-open", options);
+    await Promise.resolve();
+
+    await expect(
+      circuitBreaker("stale-half-open", () => Promise.reject(new Error("down")), options),
+    ).rejects.toThrow("down");
+    expect(circuitState("stale-half-open")).toBe("open");
+
+    const trial = parked("stale-half-open", options); // admitted as the half-open trial
+    await Promise.resolve();
+    expect(circuitState("stale-half-open")).toBe("half-open");
+
+    slow.release();
+    await slow.promise;
+    expect(circuitState("stale-half-open")).toBe("half-open");
+
+    trial.release();
+    await expect(trial.promise).resolves.toBe("ok");
+    expect(circuitState("stale-half-open")).toBe("closed");
+  });
+
+  it("still resets the failure count on a success while closed", async () => {
+    const options = { failureThreshold: 2 };
+    await expect(
+      circuitBreaker("closed-reset", () => Promise.reject(new Error("x")), options),
+    ).rejects.toThrow();
+    await circuitBreaker("closed-reset", () => Promise.resolve("ok"), options);
+    await expect(
+      circuitBreaker("closed-reset", () => Promise.reject(new Error("x")), options),
+    ).rejects.toThrow();
+    expect(circuitState("closed-reset")).toBe("closed");
+  });
+});
+
+describe("withRetry backoff cap", () => {
+  it("never sleeps longer than maxDelayMs and keeps equal-jitter lower bound", async () => {
+    const delays: number[] = [];
+    const operation = vi.fn().mockRejectedValue(new Error("down"));
+    await expect(
+      withRetry(operation, {
+        maxAttempts: 12,
+        baseDelayMs: 1000,
+        maxDelayMs: 4000,
+        sleep: (ms) => {
+          delays.push(ms);
+          return Promise.resolve();
+        },
+      }),
+    ).rejects.toThrow("down");
+
+    expect(delays).toHaveLength(11);
+    for (const delay of delays) {
+      expect(delay).toBeLessThanOrEqual(4000);
+      expect(delay).toBeGreaterThanOrEqual(500);
+    }
+    // Late attempts sit at the cap (jittered into [2000, 4000]), not 1000 * 2^n.
+    expect(delays[10]).toBeGreaterThanOrEqual(2000);
+  });
+
+  it("applies a 30 second default cap", async () => {
+    const delays: number[] = [];
+    const operation = vi.fn().mockRejectedValue(new Error("down"));
+    await expect(
+      withRetry(operation, {
+        maxAttempts: 20,
+        baseDelayMs: 1000,
+        sleep: (ms) => {
+          delays.push(ms);
+          return Promise.resolve();
+        },
+      }),
+    ).rejects.toThrow();
+    expect(Math.max(...delays)).toBeLessThanOrEqual(30_000);
+  });
+});
+
+describe("JWT verification", () => {
+  const SECRET = "x".repeat(40);
+  const nowSeconds = (): number => Math.floor(Date.now() / 1000);
+
+  /** Sign arbitrary claims the way createJwtAuth does, so edge-case claims can be forged. */
+  function sign(claims: Record<string, unknown>, secret = SECRET): string {
+    const encode = (value: object): string =>
+      Buffer.from(JSON.stringify(value), "utf-8").toString("base64url");
+    const input = `${encode({ alg: "HS256", typ: "JWT" })}.${encode(claims)}`;
+    return `${input}.${createHmac("sha256", secret).update(input).digest("base64url")}`;
+  }
+
+  const base = (): Record<string, unknown> => ({
+    iss: "test-issuer",
+    sub: "alice",
+    role: "user",
+    iat: nowSeconds(),
+    exp: nowSeconds() + 3600,
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("refuses a secret shorter than 32 bytes in production, at construction", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("JWT_SECRET", "short-secret");
+    expect(() => createJwtAuth("test-issuer")).toThrow(/at least 32 bytes/);
+  });
+
+  it("counts bytes, not characters, and accepts exactly 32", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("JWT_SECRET", "a".repeat(32));
+    expect(() => createJwtAuth("test-issuer")).not.toThrow();
+    vi.stubEnv("JWT_SECRET", "é".repeat(16)); // 16 characters, 32 bytes
+    expect(() => createJwtAuth("test-issuer")).not.toThrow();
+    vi.stubEnv("JWT_SECRET", "a".repeat(31));
+    expect(() => createJwtAuth("test-issuer")).toThrow();
+  });
+
+  it("refuses a short secret at call time when it was set after construction", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("JWT_SECRET", "");
+    const auth = createJwtAuth("test-issuer");
+    vi.stubEnv("JWT_SECRET", "short");
+    expect(() => auth.generateToken({ userId: "u", role: "user" })).toThrow(/32 bytes/);
+  });
+
+  it("allows a short secret outside production", () => {
+    vi.stubEnv("NODE_ENV", "test");
+    vi.stubEnv("JWT_SECRET", "short");
+    const auth = createJwtAuth("test-issuer");
+    expect(auth.verifyToken(auth.generateToken({ userId: "u", role: "user" }))?.userId).toBe("u");
+  });
+
+  describe("claims", () => {
+    const auth = (): ReturnType<typeof createJwtAuth> => {
+      vi.stubEnv("JWT_SECRET", SECRET);
+      return createJwtAuth("test-issuer");
+    };
+
+    it("accepts a token that expired within the clock-skew window, rejects one beyond it", () => {
+      const a = auth();
+      expect(a.verifyToken(sign({ ...base(), exp: nowSeconds() - 10 }))).not.toBeNull();
+      expect(a.verifyToken(sign({ ...base(), exp: nowSeconds() - 60 }))).toBeNull();
+    });
+
+    it("rejects a token that is not yet valid beyond the skew, accepts within it", () => {
+      const a = auth();
+      expect(a.verifyToken(sign({ ...base(), nbf: nowSeconds() + 10 }))).not.toBeNull();
+      expect(a.verifyToken(sign({ ...base(), nbf: nowSeconds() + 120 }))).toBeNull();
+      expect(a.verifyToken(sign({ ...base(), nbf: nowSeconds() - 5 }))).not.toBeNull();
+    });
+
+    it("rejects an iat in the future beyond the skew, accepts within it", () => {
+      const a = auth();
+      expect(a.verifyToken(sign({ ...base(), iat: nowSeconds() + 10 }))).not.toBeNull();
+      expect(a.verifyToken(sign({ ...base(), iat: nowSeconds() + 120 }))).toBeNull();
+    });
+
+    it("rejects non-numeric nbf, iat and exp", () => {
+      const a = auth();
+      expect(a.verifyToken(sign({ ...base(), nbf: "0" }))).toBeNull();
+      expect(a.verifyToken(sign({ ...base(), iat: "0" }))).toBeNull();
+      expect(a.verifyToken(sign({ ...base(), exp: "9999999999" }))).toBeNull();
+    });
+
+    it("still requires exp, the issuer and a matching signature", () => {
+      const a = auth();
+      const { exp: _exp, ...noExp } = base();
+      expect(a.verifyToken(sign(noExp))).toBeNull();
+      expect(a.verifyToken(sign({ ...base(), iss: "someone-else" }))).toBeNull();
+      expect(a.verifyToken(sign(base(), "y".repeat(40)))).toBeNull();
+    });
+
+    it("still rejects alg:none and unsigned tokens", () => {
+      const a = auth();
+      const encode = (value: object): string =>
+        Buffer.from(JSON.stringify(value), "utf-8").toString("base64url");
+      const unsigned = `${encode({ alg: "none", typ: "JWT" })}.${encode(base())}.`;
+      expect(a.verifyToken(unsigned)).toBeNull();
+    });
+
+    it("round-trips a freshly issued token", () => {
+      const a = auth();
+      expect(a.verifyToken(a.generateToken({ userId: "bob", role: "admin" }))?.userId).toBe("bob");
+    });
   });
 });
 

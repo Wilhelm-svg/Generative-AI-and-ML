@@ -13,7 +13,10 @@
  *   - the `alg` header must be exactly HS256, which rejects the classic
  *     `{"alg":"none"}` forgery and algorithm-confusion attacks;
  *   - the signature is compared in constant time;
- *   - `exp` is mandatory and enforced;
+ *   - `exp` is mandatory and enforced, with 30 seconds of clock-skew tolerance;
+ *     `nbf` and `iat`, when present, must not lie in the future beyond that
+ *     tolerance;
+ *   - under NODE_ENV=production a configured JWT_SECRET must be >= 32 bytes;
  *   - the issuer must match the service that created the verifier, so a token
  *     minted for one service is not accepted by its siblings.
  *
@@ -25,6 +28,12 @@ import { ROLES, toolsForRole, type Role } from "./security.js";
 
 const ALGORITHM = "HS256";
 const DEFAULT_TTL_SECONDS = 3600;
+
+/** Minimum JWT_SECRET length, in bytes, when NODE_ENV=production (RFC 7518 §3.2: HS256 key >= 256 bits). */
+export const MIN_PRODUCTION_SECRET_BYTES = 32;
+
+/** Tolerance for clock drift between the issuing and verifying hosts. */
+export const CLOCK_SKEW_SECONDS = 30;
 
 export interface TokenPayload {
   userId: string;
@@ -44,6 +53,7 @@ interface JwtClaims {
   tools?: string[];
   iat: number;
   exp: number;
+  nbf?: number;
 }
 
 export interface JwtAuth {
@@ -76,6 +86,24 @@ function isRole(value: unknown): value is Role {
   return typeof value === "string" && (ROLES as readonly string[]).includes(value);
 }
 
+/** Refuse a short secret when NODE_ENV=production. Other environments are unrestricted. */
+function assertSecretStrength(secret: string): void {
+  if (
+    process.env.NODE_ENV === "production" &&
+    Buffer.byteLength(secret, "utf-8") < MIN_PRODUCTION_SECRET_BYTES
+  ) {
+    throw new Error(
+      `JWT_SECRET must be at least ${MIN_PRODUCTION_SECRET_BYTES} bytes when NODE_ENV=production. ` +
+        "Generate one with: node -e \"console.log(require('crypto').randomBytes(32).toString('hex'))\"",
+    );
+  }
+}
+
+/** A registered time claim, if present, must be a finite number. */
+function isOptionalTimestamp(value: unknown): boolean {
+  return value === undefined || (typeof value === "number" && Number.isFinite(value));
+}
+
 /**
  * Build a verifier bound to one issuer.
  *
@@ -83,6 +111,9 @@ function isRole(value: unknown): value is Role {
  */
 export function createJwtAuth(issuer: string): JwtAuth {
   let ephemeralSecret: string | null = null;
+
+  // Fail at startup, not on the first request, when a configured secret is weak.
+  if (process.env.JWT_SECRET) assertSecretStrength(process.env.JWT_SECRET);
 
   /**
    * Read the signing secret at call time rather than module load time, so that
@@ -95,7 +126,10 @@ export function createJwtAuth(issuer: string): JwtAuth {
    */
   function signingSecret(): string {
     const configured = process.env.JWT_SECRET;
-    if (configured) return configured;
+    if (configured) {
+      assertSecretStrength(configured);
+      return configured;
+    }
 
     if (ephemeralSecret === null) {
       ephemeralSecret = randomBytes(32).toString("hex");
@@ -165,9 +199,14 @@ export function createJwtAuth(issuer: string): JwtAuth {
       if (claims.iss !== issuer) return null;
       if (typeof claims.sub !== "string" || claims.sub.length === 0) return null;
       if (!isRole(claims.role)) return null;
-      if (typeof claims.exp !== "number" || Math.floor(Date.now() / 1000) >= claims.exp) {
-        return null;
-      }
+      const now = Math.floor(Date.now() / 1000);
+      if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) return null;
+      if (now >= claims.exp + CLOCK_SKEW_SECONDS) return null;
+      // nbf and iat are optional, but when present they must be sane: a token
+      // that is not yet valid, or claims to be issued in the future, is refused.
+      if (!isOptionalTimestamp(claims.nbf) || !isOptionalTimestamp(claims.iat)) return null;
+      if (claims.nbf !== undefined && now + CLOCK_SKEW_SECONDS < claims.nbf) return null;
+      if (claims.iat !== undefined && now + CLOCK_SKEW_SECONDS < claims.iat) return null;
 
       const tools = Array.isArray(claims.tools)
         ? claims.tools.filter((tool): tool is string => typeof tool === "string")

@@ -1,14 +1,23 @@
+# Local demo stack. Every published port is bound to 127.0.0.1: Postgres, Redis
+# (no password) and the demo token endpoint, which mints admin tokens on request,
+# must not be reachable from other machines on your network. To expose a service
+# deliberately, change its port mapping yourself and put authentication in front.
+#
+# Images are pinned as tag@sha256:digest (the multi-arch index digest).
+# Dependabot's docker-compose ecosystem keeps them current.
 services:
   # PostgreSQL with pgvector extension
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     container_name: ai-platform-postgres
+
+    mem_limit: 512m
     environment:
       POSTGRES_USER: ai
-      POSTGRES_PASSWORD: ai_secret
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_secret}
       POSTGRES_DB: ai_platform
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -20,10 +29,12 @@ services:
 
   # Redis for queues and rate limiting
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: ai-platform-redis
+
+    mem_limit: 256m
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes
@@ -39,18 +50,22 @@ services:
       context: .
       dockerfile: ./enterprise-ai-copilot/Dockerfile
     container_name: enterprise-ai-copilot
+
+    mem_limit: 512m
     ports:
-      - "4002:4002"
+      - "127.0.0.1:4002:4002"
     environment:
-      - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
+      - DATABASE_URL=postgresql://ai:${POSTGRES_PASSWORD:-ai_secret}@postgres:5432/ai_platform
       - REDIS_URL=redis://redis:6379
       - GROQ_API_KEY=${GROQ_API_KEY}
       - RESEND_API_KEY=${RESEND_API_KEY}
-      - JWT_SECRET=${JWT_SECRET}
+      - "JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required - set it in pythonProject/.env (at least 32 bytes); see .env.example}"
       - EMAIL_FROM=${EMAIL_FROM:-}
       - EMBEDDINGS_BASE_URL=${EMBEDDINGS_BASE_URL:-}
       - EMBEDDINGS_MODEL=${EMBEDDINGS_MODEL:-}
       - EMBEDDINGS_API_KEY=${EMBEDDINGS_API_KEY:-}
+      - EMBEDDINGS_TASK_PREFIXES=${EMBEDDINGS_TASK_PREFIXES:-}
+      - EMAIL_ALLOWED_DOMAINS=${EMAIL_ALLOWED_DOMAINS:-}
       - GROQ_MODEL=${GROQ_MODEL:-}
       - EVAL_MODEL=${EVAL_MODEL:-}
       # Second injection layer (Llama Prompt Guard 2). On by default because
@@ -78,17 +93,19 @@ services:
       context: .
       dockerfile: ./ai-planning-agent/Dockerfile
     container_name: ai-planning-agent
+
+    mem_limit: 512m
     ports:
-      - "4003:4003"
+      - "127.0.0.1:4003:4003"
     environment:
-      - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
+      - DATABASE_URL=postgresql://ai:${POSTGRES_PASSWORD:-ai_secret}@postgres:5432/ai_platform
       - REDIS_URL=redis://redis:6379
       - GROQ_API_KEY=${GROQ_API_KEY}
       - TAVILY_API_KEY=${TAVILY_API_KEY:-}
       # Without this the agent generates an ephemeral signing key at startup:
       # tokens stay verified but do not survive a restart, and replicas reject
       # each other's.
-      - JWT_SECRET=${JWT_SECRET}
+      - "JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required - set it in pythonProject/.env (at least 32 bytes); see .env.example}"
       - GROQ_MODEL=${GROQ_MODEL:-}
       # Optional egress allowlist for the http-api tool. Empty means "deny
       # private ranges only"; set it to enforce an explicit policy.
@@ -113,14 +130,17 @@ services:
       context: .
       dockerfile: ./ai-automation-system/Dockerfile
     container_name: ai-automation-system
+
+    mem_limit: 512m
     ports:
-      - "4001:4001"
+      - "127.0.0.1:4001:4001"
     environment:
-      - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
+      - DATABASE_URL=postgresql://ai:${POSTGRES_PASSWORD:-ai_secret}@postgres:5432/ai_platform
       - REDIS_URL=redis://redis:6379
       - GROQ_API_KEY=${GROQ_API_KEY}
       - RESEND_API_KEY=${RESEND_API_KEY:-}
       - TICKET_WEBHOOK_URL=${TICKET_WEBHOOK_URL:-}
+      - WEBHOOK_SECRET=${WEBHOOK_SECRET:-}
       # Auto-replies go to this single verified mailbox, never to the address the
       # model extracted from the document — otherwise anyone could submit
       # "From: victim@example.com" and have the service mail a stranger.
@@ -129,7 +149,7 @@ services:
       # Without this the service generates an ephemeral signing key at startup:
       # tokens stay verified but do not survive a restart, and replicas reject
       # each other's.
-      - JWT_SECRET=${JWT_SECRET}
+      - "JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required - set it in pythonProject/.env (at least 32 bytes); see .env.example}"
       - GROQ_MODEL=${GROQ_MODEL:-}
       # Second injection layer (Llama Prompt Guard 2); see the copilot's block.
       - PROMPT_GUARD_ENABLED=${PROMPT_GUARD_ENABLED:-}
@@ -154,10 +174,12 @@ services:
       context: .
       dockerfile: ./multimodal-intelligence-app/Dockerfile
     container_name: multimodal-intelligence-app
+
+    mem_limit: 4g
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
-      - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
+      - DATABASE_URL=postgresql://ai:${POSTGRES_PASSWORD:-ai_secret}@postgres:5432/ai_platform
       - GROQ_API_KEY=${GROQ_API_KEY}
       # Was missing, and its absence was not harmless. Without it `app/auth.py`
       # generates an ephemeral signing key per process: tokens stay fully signed
@@ -167,7 +189,7 @@ services:
       # only means something when every service shares one secret. With a
       # different key here, a rejected Node token proved nothing but a signature
       # mismatch.
-      - JWT_SECRET=${JWT_SECRET}
+      - "JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required - set it in pythonProject/.env (at least 32 bytes); see .env.example}"
       - GROQ_MODEL=${GROQ_MODEL:-}
       - EVAL_MODEL=${EVAL_MODEL:-}
       # Whisper size. `base` is the default and what the README documents.
@@ -219,10 +241,12 @@ services:
       context: .
       dockerfile: ./ai-decision-system/Dockerfile
     container_name: ai-decision-system
+
+    mem_limit: 512m
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     environment:
-      - DATABASE_URL=postgresql://ai:ai_secret@postgres:5432/ai_platform
+      - DATABASE_URL=postgresql://ai:${POSTGRES_PASSWORD:-ai_secret}@postgres:5432/ai_platform
       - REDIS_URL=redis://redis:6379
       # Was missing, along with the token issuer below — unsurprisingly, since
       # until recently this service had no authentication at all to configure.
@@ -234,7 +258,7 @@ services:
       # demonstrates anything when every service shares one secret; with a
       # different key here, a rejected token would prove nothing beyond a
       # signature mismatch.
-      - JWT_SECRET=${JWT_SECRET}
+      - "JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required - set it in pythonProject/.env (at least 32 bytes); see .env.example}"
       # The image sets NODE_ENV=production, which disables the demo token issuer
       # because it mints a token for any identity you ask for — including admin.
       # This compose file describes a local demo stack, and the documented curl

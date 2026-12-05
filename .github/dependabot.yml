@@ -39,7 +39,23 @@ updates:
       base-images:
         patterns: ["*"]
 
-  # Actions are pinned to commit SHAs; this keeps those pins current.
+  # The postgres and redis images in docker-compose.yml are pinned as
+  # tag@sha256:digest. Dependabot's `docker-compose` ecosystem shares the Docker
+  # updater, which rewrites the tag and the digest together.
+  - package-ecosystem: docker-compose
+    directory: /pythonProject
+    schedule:
+      interval: weekly
+    groups:
+      compose-images:
+        patterns: ["*"]
+
+  # Every `uses:` in .github/workflows/ is pinned to a full commit SHA with a
+  # trailing `# vX.Y.Z` comment. Dependabot updates both the SHA and the comment.
+  #
+  # Not covered by any entry in this file: the `services:` images in ci.yml
+  # (pgvector, redis). They are pinned by digest, so bump them by hand whenever
+  # the pins in docker-compose.yml change.
   - package-ecosystem: github-actions
     directory: /
     schedule:

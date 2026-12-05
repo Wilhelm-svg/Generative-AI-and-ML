@@ -132,6 +132,8 @@ export function selectModel(
 export interface RetryOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
+  /** Upper bound on any single backoff delay. Defaults to 30 seconds. */
+  maxDelayMs?: number;
   label?: string;
   /**
    * Decide whether an error is worth retrying. Defaults to retrying everything.
@@ -149,6 +151,7 @@ export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions =
   const {
     maxAttempts = 3,
     baseDelayMs = 500,
+    maxDelayMs = 30_000,
     label = "operation",
     shouldRetry = () => true,
     sleep = defaultSleep,
@@ -183,9 +186,12 @@ export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions =
         throw error;
       }
 
-      // Exponential backoff with full jitter, which avoids synchronised
-      // retries across concurrent callers hitting the same upstream.
-      const backoff = baseDelayMs * 2 ** (attempt - 1);
+      // Exponential backoff with equal jitter: half of the (capped) backoff is
+      // fixed and half is random, so the delay lies in [backoff/2, backoff].
+      // The jitter avoids synchronised retries across concurrent callers
+      // hitting the same upstream; the cap keeps the delay bounded however
+      // large maxAttempts is.
+      const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
       const delay = Math.round(backoff / 2 + Math.random() * (backoff / 2));
       console.warn(
         `[retry] ${label} attempt ${attempt}/${maxAttempts} failed, retrying in ${delay}ms`,
@@ -293,9 +299,16 @@ export async function circuitBreaker<T>(
 
   try {
     const result = await fn();
-    if (isTrial) console.info(`[circuit-breaker] '${name}' closed — upstream recovered`);
-    circuit.state = "closed";
-    circuit.consecutiveFailures = 0;
+    if (isTrial) {
+      console.info(`[circuit-breaker] '${name}' closed — upstream recovered`);
+      circuit.state = "closed";
+      circuit.consecutiveFailures = 0;
+    } else if (circuit.state === "closed") {
+      circuit.consecutiveFailures = 0;
+    }
+    // Otherwise this is a non-trial call that started before the circuit
+    // opened and finished while it is open or half-open. Its success is stale
+    // evidence and must not close the breaker; only the trial decides that.
     return result;
   } catch (error) {
     // Says nothing about the dependency, so neither count it nor close a trial
