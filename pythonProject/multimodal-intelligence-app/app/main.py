@@ -291,7 +291,7 @@ async def health() -> dict[str, Any]:
 
 
 @app.get("/status")
-async def status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Readiness, plus operational detail for admins only.
 
     Every value here is measured at request time. The previous service had no
@@ -366,10 +366,14 @@ async def token(req: TokenRequest, request: Request) -> dict[str, Any]:
 
 
 @app.post("/process", status_code=201)
-async def process_video(
+def process_video(
     req: ProcessRequest, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
     """Transcribe and summarise a video, and persist the session.
+
+    A plain `def`, not `async def`: every step here blocks (yt-dlp, Whisper, the
+    LLM call, psycopg2), and Starlette runs a sync handler in its threadpool. As
+    `async def` one request froze the event loop, `/health` included.
 
     `execute`, not `read`: this downloads a video, runs Whisper over it and spends
     model tokens. `readonly` cannot reach it.
@@ -457,10 +461,14 @@ async def process_video(
 
 
 @app.post("/qa")
-async def qa(
+def qa(
     req: QARequestBody, request: Request, authorization: str | None = Header(default=None)
 ) -> dict[str, Any]:
-    """Answer a question about an already-processed video."""
+    """Answer a question about an already-processed video.
+
+    A plain `def` for the same reason as `/process`: the session read and the
+    model call both block.
+    """
     principal = authorize(authorization, "execute")
     started = time.monotonic()
 
@@ -506,7 +514,7 @@ async def qa(
 
 
 @app.get("/telemetry")
-async def telemetry(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def telemetry(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """The request ledger. Admin only.
 
     An object, not a bare array — the other services answer an object here and the

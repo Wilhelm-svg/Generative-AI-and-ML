@@ -51,7 +51,7 @@ class AudioTooLargeError(ValueError):
     """
 
 
-def _ydl_options(output_template: str) -> dict[str, Any]:
+def _ydl_options(output_template: str, max_bytes: int = MAX_AUDIO_BYTES) -> dict[str, Any]:
     return {
         "format": "bestaudio/best",
         "outtmpl": output_template,
@@ -61,6 +61,9 @@ def _ydl_options(output_template: str) -> dict[str, Any]:
         "socket_timeout": env_int("YTDLP_SOCKET_TIMEOUT_S", 30),
         # A playlist URL would otherwise download every entry in it.
         "noplaylist": True,
+        # Stops the transfer at the ceiling instead of after it. Videos with no
+        # reported duration get past the duration check, so this is their bound.
+        "max_filesize": max_bytes,
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -133,13 +136,18 @@ def extract_audio(
 
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "audio.%(ext)s")
-        ydl_opts = _ydl_options(output_template)
+        ydl_opts = _ydl_options(output_template, byte_ceiling)
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 # Probe first. This is the whole point of the duration cap: an
                 # over-long video must cost a metadata call, not a full transfer.
                 probe = ydl.extract_info(url, download=False)
+                if isinstance(probe, dict) and probe.get("is_live"):
+                    # A live stream has no end, so neither ceiling can hold.
+                    raise AudioTooLargeError(
+                        "Live streams cannot be processed; the video must have a fixed length."
+                    )
                 duration = _duration_seconds(probe)
                 if duration is not None and duration > duration_ceiling:
                     raise AudioTooLargeError(

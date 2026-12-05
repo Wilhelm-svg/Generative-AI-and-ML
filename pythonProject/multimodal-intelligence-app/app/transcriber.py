@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
+import threading
 from typing import Any
 
 import whisper
@@ -43,6 +44,12 @@ from app.config import whisper_download_root, whisper_model_id
 # more, which is what the previous single-slot cache did.
 _models: dict[str, Any] = {}
 
+# `/process` runs in the threadpool, so several requests can reach this module at
+# once. The lock makes the load happen once per name; the semaphore keeps two
+# CPU-bound Whisper runs from competing for the same cores and memory.
+_models_lock = threading.Lock()
+_transcribe_slots = threading.BoundedSemaphore(2)
+
 
 def _get_model(model_name: str) -> Any:
     """Lazy-load and cache the Whisper model of the given size.
@@ -53,13 +60,18 @@ def _get_model(model_name: str) -> Any:
     """
     model = _models.get(model_name)
     if model is None:
-        root = whisper_download_root()
-        model = (
-            whisper.load_model(model_name, download_root=root)
-            if root
-            else whisper.load_model(model_name)
-        )
-        _models[model_name] = model
+        with _models_lock:
+            # Re-checked under the lock: another thread may have finished the
+            # load while this one waited.
+            model = _models.get(model_name)
+            if model is None:
+                root = whisper_download_root()
+                model = (
+                    whisper.load_model(model_name, download_root=root)
+                    if root
+                    else whisper.load_model(model_name)
+                )
+                _models[model_name] = model
     return model
 
 
@@ -93,7 +105,8 @@ def transcribe(audio: bytes, model_name: str | None = None) -> str:
         try:
             with os.fdopen(fd, "wb") as staged:
                 staged.write(audio)
-            result = model.transcribe(tmp_path)
+            with _transcribe_slots:
+                result = model.transcribe(tmp_path)
         finally:
             # Already-gone is success, not an error worth masking the real one.
             with contextlib.suppress(OSError):

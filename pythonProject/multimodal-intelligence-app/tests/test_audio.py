@@ -31,6 +31,7 @@ def _ydl_factory(
     files: dict[str, bytes],
     *,
     duration: float | None = 60.0,
+    is_live: bool = False,
     download_error: Exception | None = None,
     download_returns_none: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
@@ -57,7 +58,7 @@ def _ydl_factory(
         def extract_info(self, url: str, download: bool = False) -> dict[str, Any] | None:
             if not download:
                 calls["probe"] += 1
-                return {"id": "abc123", "duration": duration}
+                return {"id": "abc123", "duration": duration, "is_live": is_live}
 
             calls["download"] += 1
             if download_error is not None:
@@ -250,3 +251,26 @@ def test_size_limit_error_is_a_value_error_subclass() -> None:
     """Callers that only catch ValueError keep working; `/process` catches the
     subclass first so it can answer 413 instead of 400."""
     assert issubclass(AudioTooLargeError, ValueError)
+
+
+def test_live_stream_is_refused_before_downloading(patch_ydl: Any) -> None:
+    """A live stream has no duration and no end, so only an up-front refusal bounds it."""
+    calls = patch_ydl({"audio.mp3": b"data"}, duration=None, is_live=True)
+
+    with pytest.raises(AudioTooLargeError, match="Live"):
+        extract_audio("https://www.youtube.com/watch?v=live")
+
+    assert calls["probe"] == 1
+    assert calls["download"] == 0
+
+
+def test_byte_ceiling_is_passed_to_yt_dlp(patch_ydl: Any) -> None:
+    """Without `max_filesize` the whole file was on disk before the cap applied."""
+    from app.audio import _ydl_options
+    from app.config import MAX_AUDIO_BYTES
+
+    assert _ydl_options("out.%(ext)s")["max_filesize"] == MAX_AUDIO_BYTES
+
+    calls = patch_ydl({"audio.mp3": b"data"})
+    extract_audio("https://www.youtube.com/watch?v=x", max_bytes=1_234)
+    assert calls["opts"]["max_filesize"] == 1_234
