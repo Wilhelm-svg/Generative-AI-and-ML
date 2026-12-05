@@ -193,6 +193,43 @@ describe("execution outcomes", () => {
     expect(calls).toBe(3);
   });
 
+  it("attempts a failing http-api POST exactly once, since it may already have been applied", async () => {
+    let calls = 0;
+    const { executor } = harness({
+      name: "http-api",
+      invoke: async () => {
+        calls++;
+        throw new Error("socket hang up");
+      },
+    });
+
+    for (const method of ["POST", "put", "PATCH", "DELETE"]) {
+      calls = 0;
+      resetCircuit();
+      const result = await executor.execute(step("http-api", { url: "http://x", method }), {});
+      expect(result.success, method).toBe(false);
+      expect(calls, method).toBe(1);
+    }
+  });
+
+  it("still retries a failing http-api GET, explicit or by default", async () => {
+    let calls = 0;
+    const { executor } = harness({
+      name: "http-api",
+      invoke: async () => {
+        calls++;
+        throw new Error("timeout");
+      },
+    });
+
+    for (const params of [{ url: "http://x", method: "GET" }, { url: "http://x" }]) {
+      calls = 0;
+      resetCircuit();
+      await executor.execute(step("http-api", params), {});
+      expect(calls).toBe(3);
+    }
+  });
+
   it("succeeds once a flaky tool recovers", async () => {
     const name = uniqueName();
     let calls = 0;

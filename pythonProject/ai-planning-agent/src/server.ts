@@ -331,9 +331,13 @@ async function handleRun(
 
   const latencyMs = Date.now() - startedAt;
   // Detached: a failure to record the run must not fail the run itself.
-  void persistRun(context.requestId, token.userId, task, result, latencyMs, model);
+  // The run_id is minted here, never taken from the caller: it is UNIQUE, so a
+  // reused or pre-claimed X-Request-Id would otherwise silently drop the audit row.
+  const runId = randomUUID();
+  void persistRun(runId, context.requestId, token.userId, task, result, latencyMs, model);
 
   sendJSON(response, context, 200, {
+    runId,
     success: result.success,
     summary: result.summary,
     ...(result.error ? { error: result.error } : {}),
@@ -346,6 +350,7 @@ async function handleRun(
 }
 
 async function persistRun(
+  runId: string,
   requestId: string,
   userId: string,
   task: string,
@@ -361,9 +366,9 @@ async function persistRun(
           latency_ms, model_used, completed_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())`,
       [
-        // run_id is UNIQUE NOT NULL; the correlation id is already unique per
-        // request and makes the row findable from the caller's X-Request-Id.
-        requestId,
+        // run_id is UNIQUE NOT NULL and server-generated; the caller's correlation
+        // id goes in request_id only, so the row is still findable from it.
+        runId,
         requestId,
         userId,
         task,
@@ -377,7 +382,7 @@ async function persistRun(
       ],
     );
   } catch (error) {
-    console.error(`[agent] ${requestId} failed to persist run:`, (error as Error).message);
+    console.error(`[agent] ${requestId} failed to persist run ${runId}:`, (error as Error).message);
   }
 }
 

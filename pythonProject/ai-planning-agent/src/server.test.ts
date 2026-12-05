@@ -284,12 +284,44 @@ describe("POST /run", () => {
     );
     expect(insert).toBeDefined();
     const values = insert![1] as unknown[];
-    // run_id is UNIQUE NOT NULL in the schema; the correlation id fills it so the
-    // row is findable from the X-Request-Id the caller was given.
-    expect(values[0]).toBe(requestId);
+    // run_id is UNIQUE NOT NULL and server-generated; the row stays findable
+    // from the X-Request-Id the caller was given through request_id.
+    expect(values[0]).not.toBe(requestId);
+    expect(values[0]).toMatch(/^[0-9a-f-]{36}$/);
     expect(values[1]).toBe(requestId);
     expect(values[2]).toBe("bob");
     expect(values[4]).toBe("completed");
+  });
+
+  it("persists both runs when two requests reuse the same X-Request-Id", async () => {
+    // run_id is UNIQUE; taking it from the caller let a repeated or pre-claimed
+    // id make the second insert fail and the run go unaudited.
+    runAgent.mockResolvedValue(okResult);
+    const send = (): Promise<Response> =>
+      fetch(`${baseUrl}/run`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${tokenFor("user", "bob")}`,
+          "X-Request-Id": "claimed-id",
+        },
+        body: JSON.stringify({ task: "same id" }),
+      });
+
+    const first = (await (await send()).json()) as { runId: string };
+    const second = (await (await send()).json()) as { runId: string };
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(first.runId).not.toBe(second.runId);
+    const inserts = dbQuery.mock.calls.filter(([sql]) =>
+      String(sql).includes("INSERT INTO agent_runs"),
+    );
+    expect(inserts).toHaveLength(2);
+    const values = inserts.map(([, v]) => v as unknown[]);
+    // The persisted run_id is the one returned to the client; the caller's id
+    // is kept only as the correlation id.
+    expect(values.map((v) => v[0])).toEqual([first.runId, second.runId]);
+    expect(values.map((v) => v[1])).toEqual(["claimed-id", "claimed-id"]);
   });
 
   it("still answers when persistence fails", async () => {

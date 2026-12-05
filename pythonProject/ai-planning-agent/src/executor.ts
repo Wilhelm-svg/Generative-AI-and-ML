@@ -48,6 +48,17 @@ const DEFAULTS: Required<ExecutorOptions> = {
  */
 export const PREVIOUS_RESULT_TOKEN = "{{previous}}";
 
+/**
+ * Whether a failed call may be replayed. Every tool is side-effect free except
+ * http-api with a method other than GET/HEAD; the tool defaults to GET when no
+ * method is given, so an absent method is replayable.
+ */
+function isReplayable(toolName: string, params: Record<string, unknown>): boolean {
+  if (toolName !== "http-api") return true;
+  const method = typeof params["method"] === "string" ? params["method"].toUpperCase() : "GET";
+  return method === "GET" || method === "HEAD";
+}
+
 function validateStep(step: Step): string | null {
   if (typeof step.toolName !== "string" || step.toolName.length === 0) {
     return "Step missing toolName";
@@ -145,7 +156,9 @@ export class ToolExecutor implements Executor {
         `tool:${step.toolName}`,
         () =>
           withRetry(() => tool.invoke(params), {
-            maxAttempts: this.budget.maxAttempts,
+            // A POST/PUT/PATCH/DELETE that timed out or was reset may already
+            // have been applied remotely, so replaying it is not safe.
+            maxAttempts: isReplayable(step.toolName, params) ? this.budget.maxAttempts : 1,
             baseDelayMs: this.budget.baseDelayMs,
             label: `tool:${step.toolName}`,
           }),

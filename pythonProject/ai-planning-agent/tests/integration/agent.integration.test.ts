@@ -121,6 +121,7 @@ describeIntegration("run persistence", () => {
 
     const requestId = response.headers.get("x-request-id");
     expect(requestId).toBeTruthy();
+    const { runId } = (await response.json()) as { runId: string };
 
     // Persistence is detached from the response, so poll briefly for the row.
     const row = await waitForRun(requestId!);
@@ -134,7 +135,8 @@ describeIntegration("run persistence", () => {
 
     // run_id is UNIQUE NOT NULL and status is CHECK-constrained; a mismatch on
     // either would have rejected the insert outright.
-    expect(row.run_id).toBe(requestId);
+    expect(row.run_id).toBe(runId);
+    expect(row.request_id).toBe(requestId);
     expect(row.status).toBe("completed");
     expect(row.user_id).toBe(owner);
     // The audit trail has to survive the JSONB round trip.
