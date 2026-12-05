@@ -6,8 +6,10 @@ FROM python:3.11-slim
 
 # ffmpeg is a runtime requirement, not a build one: yt-dlp shells out to it to
 # transcode the downloaded stream. `git` was installed and never used.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
+# `upgrade` picks up Debian security fixes published after the base image was
+# built (openssl, zstd); the image scan fails on those otherwise.
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -21,7 +23,7 @@ WORKDIR /app
 # which is the sort of drift that produces "works in CI, not in the image".
 RUN pip install --no-cache-dir --timeout=600 --retries=10 \
     --extra-index-url https://download.pytorch.org/whl/cpu \
-    "torch~=2.5.0"
+    "torch~=2.10"
 
 # openai-whisper next, and deliberately not through requirements.txt.
 #
@@ -53,8 +55,12 @@ RUN pip install --no-cache-dir "setuptools<81" wheel \
 # also installed pytest and hypothesis into the production image.
 #
 # openai-whisper is already satisfied by the layer above, so pip skips it.
+#
+# setuptools is removed afterwards: it was only needed to build openai-whisper,
+# and the old version that build requires vendors packages with known CVEs.
 COPY multimodal-intelligence-app/requirements.txt ./
-RUN pip install --no-cache-dir --timeout=300 --retries=5 -r requirements.txt
+RUN pip install --no-cache-dir --timeout=300 --retries=5 -r requirements.txt \
+    && pip uninstall -y setuptools
 
 # Pre-download the sentence-transformers weights at build time so the first /qa
 # request with use_embeddings=true does not pay a ~90MB download, and so the
