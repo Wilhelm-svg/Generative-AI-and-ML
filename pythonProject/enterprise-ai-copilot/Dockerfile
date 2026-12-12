@@ -6,7 +6,7 @@
 # Node 24 "Krypton" — the Active LTS line, supported until 2028-04-30. Node 20
 # reached end of life on 2026-04-30, so the images were running on an unsupported
 # runtime; it is also below the floor vitest 5 requires.
-FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS builder
+FROM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS builder
 WORKDIR /workspace
 
 # Every workspace manifest, then the root lockfile.
@@ -31,7 +31,7 @@ COPY enterprise-ai-copilot/src ./enterprise-ai-copilot/src
 RUN npm run build --workspace=enterprise-ai-copilot
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
-FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54
+FROM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4
 WORKDIR /app
 ENV NODE_ENV=production
 
