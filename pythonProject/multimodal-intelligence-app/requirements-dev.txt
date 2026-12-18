@@ -10,4 +10,4 @@
 -r requirements.txt
 -r requirements-ci.txt
 
-pytest-asyncio~=0.25.0
+pytest-asyncio~=1.5.0
